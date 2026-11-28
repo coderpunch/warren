@@ -53,6 +53,28 @@ Results for warren:
 5. Because of F11, the result of `userNamespace: true` together with a Kata class is not defined. Refer to section 5.4.
 6. Because of F10, each sandbox uses more memory than its limit. A ResourceQuota for the sandbox namespace counts the overhead.
 
+### 3.1 The cluster of the owner: K3s on hardware
+
+The owner said on 2026-11-28 that the cluster is K3s on hardware with no hypervisor below it.
+
+Sources, read on 2026-11-28: `kata-containers.github.io/kata-containers/installation/` and `/helm-configuration/`, `docs.k3s.io/networking/networking-services`, and `docs.k3s.io/add-ons/storage`.
+
+| No. | Fact | Source |
+|---|---|---|
+| K1 | Kata operates on hardware, or in a virtual machine that permits a second level of virtual machines. The CPU must have its virtualization function on in the firmware, and the device `/dev/kvm` must exist on each node. | Kata installation guide |
+| K2 | The Helm chart of Kata has the value `k8sDistribution`. The value `k3s` is one of its values. K3s keeps the configuration of its container runtime in a different directory from usual Kubernetes. | Kata Helm configuration |
+| K3 | The installation starts the K3s unit of a node again (`k3s` or `k3s-agent`). | Same |
+| K4 | K3s has a network policy controller in its binary. It is on unless a server has the flag `--disable-network-policy`. | K3s documentation |
+| K5 | The default storage of K3s is the Local Path Provisioner. A pod with such a volume can operate only on the node that has the volume. | K3s documentation |
+
+Results for this cluster:
+
+1. Kata is possible (K1). Make sure of the firmware setting and of `/dev/kvm` on each node that gets sandboxes.
+2. Install Kata with `k8sDistribution: k3s` (K2). Plan the installation for a time with few users, because of K3.
+3. The test of the network plugin shows if the controller of K4 is on. If a different network plugin replaced the default one, that plugin must apply network policies.
+4. The Local Path Provisioner does not enforce the size of a volume (`policies.md`, section 7.2). With it, one sandbox can fill the disk of its node, and the sandbox of a user is on one node for all time. This is not a result of Kata. Use a storage class that enforces the size for a cluster with users.
+5. The cluster of the owner can do the cluster check of section 6.2.
+
 ## 4. Requirements
 
 | No. | Requirement |
@@ -148,6 +170,7 @@ The chart of specification 02 needs no new value. The installation document gets
 The kind cluster cannot do this check. It needs a cluster whose nodes can start virtual machines.
 
 - `test/cluster/run.sh` gets the variable `RUNTIME_CLASS`. With a value, the script puts it into `defaults.runtimeClassName` of the policy file.
+- The script copies its images into a kind cluster at this time. It gets a mode for a cluster that exists: the variable `KUBE_CONTEXT` selects the cluster, and `WARREN_IMAGE` is then an image in a registry that the cluster can get. The script uses two namespaces that have nothing else, and it removes them at its end.
 - The three scripts `lifecycle.py`, `storage.py`, and `isolation.py` run with no other change.
 - `isolation.py` gets one more check with `RUNTIME_CLASS`: the kernel version in the sandbox is different from the kernel version of the node.
 
@@ -193,12 +216,13 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 
 | No. | Item |
 |---|---|
-| O1 | Fact to get from the owner: the platform of the nodes. Kata needs nodes that can start virtual machines: hardware with no hypervisor below it, or virtual machines of a cloud that permit a second level of virtual machines. Some managed Kubernetes services have their own Kata product. The answer selects the installation method and the class. |
+| O1 | Answered on 2026-11-28: K3s on hardware. Refer to section 3.1. |
 | O2 | Decision of the owner: the hypervisor. The proposal is the class that the Kata documentation recommends for general use (F2). |
 | O3 | Decision of the owner: if the policies of one file have different runtime classes, the test of the network plugin covers one class. The alternative is one test for each class, which takes more time and more code. |
 | O4 | Fact to get from the cluster check: the result of F6 for a policy with ephemeral storage, with the Kata configuration of the cluster of the owner. |
 | O5 | Fact to get from the cluster check: if the default image and the default start command operate in a Kata virtual machine with no change. |
-| O6 | Fact to get from the Kata installation guide: the exact requirements of a node. This session did not read that page. |
+| O6 | Answered on 2026-11-28: fact K1 of section 3.1. |
+| O7 | Fact to get from the owner: the storage class of the cluster. If it is the Local Path Provisioner, result 4 of section 3.1 applies. |
 
 ## 10. Acceptance
 
