@@ -14,8 +14,8 @@ The gaps come from a review of the code against [feature-parity.md](../feature-p
 | 01 | [01-end-to-end-test.md](01-end-to-end-test.md) | A test of warren with a real Open WebUI | Medium | None |
 | 02 | [02-helm-chart-and-image.md](02-helm-chart-and-image.md) | The Helm chart and the release of the container image | Medium | None |
 | 03 | [03-limit-variables.md](03-limit-variables.md) | Variables that give the CPU limit and the memory limit to a sandbox | Small | None |
-| 04 | [04-maximum-lifetime.md](04-maximum-lifetime.md) | A maximum lifetime for a sandbox pod | Small | None |
-| 05 | [05-scheduled-reset.md](05-scheduled-reset.md) | A schedule that clears the files of the sandboxes of a policy | Medium | None |
+| 04 | [04-maximum-lifetime.md](04-maximum-lifetime.md) | A maximum lifetime for a sandbox pod, and a notice to open connections before each stop that warren decides | Medium | None |
+| 05 | [05-scheduled-reset.md](05-scheduled-reset.md) | A schedule that clears the files of the sandboxes of a policy | Medium | 04 |
 | 06 | [06-writable-templates.md](06-writable-templates.md) | Templates that a user makes and changes in Open WebUI | Large | 01 |
 | 07 | [07-kata-microvm.md](07-kata-microvm.md) | Sandboxes in Kata microVMs | Medium. It needs a runtime for sandboxes on the cluster, and a cluster with Kata for its check. | None |
 

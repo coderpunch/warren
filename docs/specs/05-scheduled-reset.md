@@ -172,6 +172,7 @@ It also does not remove their mark. If the policy comes back with the same sched
 ### 4.6 What a user sees
 
 The effects are those of `04-maximum-lifetime.md`, section 3.4, and the files of the home directory are gone also for a policy with persistent storage.
+The open connections get the notice of `04-maximum-lifetime.md`, section 3.7, with the text for a scheduled reset. Thus specification 04 comes before this work.
 The name of the policy in Open WebUI must tell the users about the schedule. The template data has no field for it (`protocol.md`, section 4.6).
 
 ### 4.7 Records
