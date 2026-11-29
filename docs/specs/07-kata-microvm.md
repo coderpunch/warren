@@ -53,27 +53,35 @@ Results for warren:
 5. Because of F11, the result of `userNamespace: true` together with a Kata class is not defined. Refer to section 5.4.
 6. Because of F10, each sandbox uses more memory than its limit. A ResourceQuota for the sandbox namespace counts the overhead.
 
-### 3.1 The cluster of the owner: K3s on hardware
+### 3.1 The cluster of the owner
 
 The owner said on 2026-11-28 that the cluster is K3s on hardware with no hypervisor below it.
+The owner gave the infrastructure repositories of the cluster as a reference. This section has only facts that the public repository `github.com/coderpunch/h3xinfra` shows, read on 2026-11-29. It has no addresses and no host names.
 
-Sources, read on 2026-11-28: `kata-containers.github.io/kata-containers/installation/` and `/helm-configuration/`, `docs.k3s.io/networking/networking-services`, and `docs.k3s.io/add-ons/storage`.
+Other sources, read on 2026-11-28: `kata-containers.github.io/kata-containers/installation/`.
 
 | No. | Fact | Source |
 |---|---|---|
 | K1 | Kata operates on hardware, or in a virtual machine that permits a second level of virtual machines. The CPU must have its virtualization function on in the firmware, and the device `/dev/kvm` must exist on each node. | Kata installation guide |
-| K2 | The Helm chart of Kata has the value `k8sDistribution`. The value `k3s` is one of its values. K3s keeps the configuration of its container runtime in a different directory from usual Kubernetes. | Kata Helm configuration |
-| K3 | The installation starts the K3s unit of a node again (`k3s` or `k3s-agent`). | Same |
-| K4 | K3s has a network policy controller in its binary. It is on unless a server has the flag `--disable-network-policy`. | K3s documentation |
-| K5 | The default storage of K3s is the Local Path Provisioner. A pod with such a volume can operate only on the node that has the volume. | K3s documentation |
+| K2 | The cluster already has Kata. A playbook installs a Kata release on selected nodes, with QEMU, `virtiofsd`, and the `runtime-rs` shim. It does not use `kata-deploy`. | `playbooks/01-k3s/kata-ci.yml` |
+| K3 | The playbook makes one runtime of the container runtime with the name `kata-ci`. It is for the pods of the CI system. | Same |
+| K4 | The Kata configuration of that runtime sets `emptydir_mode` to `block-plain`: an `emptyDir` is a disk image on the node. It also permits no pod annotation to change the virtual machine. | `playbooks/01-k3s/tasks/kata-ci.yml` |
+| K5 | The network plugin is Cilium. | `playbooks/02-cilium` |
+| K6 | The storage is Longhorn. | `playbooks/09-longhorn` |
+| K7 | The cluster has IPv4 and IPv6. The pods get public IPv6 addresses. | `inventory/production/group_vars/all/network.yml` |
 
 Results for this cluster:
 
-1. Kata is possible (K1). Make sure of the firmware setting and of `/dev/kvm` on each node that gets sandboxes.
-2. Install Kata with `k8sDistribution: k3s` (K2). Plan the installation for a time with few users, because of K3.
-3. The test of the network plugin shows if the controller of K4 is on. If a different network plugin replaced the default one, that plugin must apply network policies.
-4. The Local Path Provisioner does not enforce the size of a volume (`policies.md`, section 7.2). With it, one sandbox can fill the disk of its node, and the sandbox of a user is on one node for all time. This is not a result of Kata. Use a storage class that enforces the size for a cluster with users.
-5. The cluster of the owner can do the cluster check of section 6.2.
+1. Kata is possible, and it operates there at this time (K1, K2). The hypervisor is QEMU with the `runtime-rs` shim. This is the configuration that the Kata documentation recommends for general use (F2).
+2. Do not use the runtime `kata-ci` for sandboxes. Because of K4, fact F6 applies to it. A sandbox has an `emptyDir` for `/tmp`, and a policy with ephemeral storage has a second one for the home directory. The data of the disk image counts for the `ephemeral-storage` limit of the pod, which is `2Gi` by default. Kubernetes can then stop a sandbox that wrote no data.
+3. Thus the sandboxes need a second runtime with a Kata configuration that does not set a block mode for `emptyDir`, and a RuntimeClass object for it. This document uses the name `kata-sandbox` for the two. The work is in the infrastructure repository, not in warren. Refer to open item O2.
+4. A sandbox pod is not privileged, and it needs no container runtime of its own. The second configuration can thus be more strict than the configuration for the CI system.
+5. Cilium applies standard NetworkPolicy objects. The test of the network plugin shows the result at each start of warren. Warren cannot see the policies that are Cilium objects (`threat-model.md`, section 4.3).
+6. Longhorn makes a volume with a fixed size. Thus it enforces the size that `policies.md`, section 7.2, needs. Each policy must name the storage class, unless it is the default class of the cluster.
+7. Because of K7, the flag `--egress-blocked-cidrs` must have the IPv6 network of the site. Without it, warren stops at its start, because the address of its own pod is not in a blocked network (`isolation.md`, section 5). It also stops each sandbox with the reason `public_address` (`isolation.md`, section 7).
+8. If the sandbox namespace gets a network policy that warren did not make, for example a general policy of the cluster for each namespace, the flag `--accepted-network-policies` must name it (`isolation.md`, section 3.6). If not, warren starts no sandbox.
+9. If the cluster has nodes with different processor types, the RuntimeClass object must select the nodes that have Kata (F9), and the image of warren must exist for the processor type of the node of warren. The release of specification 02 makes the image for two types.
+10. The cluster of the owner can do the cluster check of section 6.2.
 
 ## 4. Requirements
 
@@ -94,22 +102,24 @@ No change of the policy file form. The three places for the value are:
 
 ```yaml
 defaults:
-  runtimeClassName: kata-qemu-runtime-rs   # all policies of the file
+  runtimeClassName: kata-sandbox   # all policies of the file
 
 policies:
   - id: personal
     name: Personal sandbox
     scope: user
-    runtimeClassName: kata-qemu-runtime-rs # one policy
+    runtimeClassName: kata-sandbox # one policy
 
 templates:
   base:
-    runtimeClassName: kata-qemu-runtime-rs # all templates of users (specification 06)
+    runtimeClassName: kata-sandbox # all templates of users (specification 06)
 ```
 
 A user cannot change the value of `templates.base`. A template of a user then always starts in a microVM.
 
-Put the node selector and the tolerations of the Kata nodes into the RuntimeClass object (F9), and not into each policy.
+The name is the name of a RuntimeClass object of the cluster. With `kata-deploy`, a usual name is `kata-qemu-runtime-rs` (F2). The examples use the name of section 3.1.
+
+Put the node selector and the tolerations of the Kata nodes into the RuntimeClass object (F9), and not into each policy. Put the overhead of a virtual machine there also (F10).
 
 ### 5.2 Test of the network plugin
 
@@ -217,12 +227,13 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 | No. | Item |
 |---|---|
 | O1 | Answered on 2026-11-28: K3s on hardware. Refer to section 3.1. |
-| O2 | Decision of the owner: the hypervisor. The proposal is the class that the Kata documentation recommends for general use (F2). |
+| O2 | Answered in part on 2026-11-29: the cluster has QEMU with the `runtime-rs` shim (section 3.1). Decision of the owner: a second runtime and a RuntimeClass object for sandboxes, in the infrastructure repository (section 3.1, results 2 to 4). |
 | O3 | Decision of the owner: if the policies of one file have different runtime classes, the test of the network plugin covers one class. The alternative is one test for each class, which takes more time and more code. |
-| O4 | Fact to get from the cluster check: the result of F6 for a policy with ephemeral storage, with the Kata configuration of the cluster of the owner. |
+| O4 | Answered in part on 2026-11-29: the runtime `kata-ci` of the cluster has a block mode for `emptyDir`, thus F6 applies to it (section 3.1). Fact to get from the cluster check: the result with the second runtime. |
 | O5 | Fact to get from the cluster check: if the default image and the default start command operate in a Kata virtual machine with no change. |
 | O6 | Answered on 2026-11-28: fact K1 of section 3.1. |
-| O7 | Fact to get from the owner: the storage class of the cluster. If it is the Local Path Provisioner, result 4 of section 3.1 applies. |
+| O7 | Answered on 2026-11-29: the storage is Longhorn (section 3.1). |
+| O8 | Fact to get from the cluster check: with Cilium, a sandbox in the `internet` mode cannot connect to a pod, a node, or a service of the cluster, over IPv4 and over IPv6. `isolation.py` examines this. |
 
 ## 10. Acceptance
 
