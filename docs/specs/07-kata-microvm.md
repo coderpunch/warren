@@ -2,6 +2,8 @@
 
 Status: proposal. The owner asked for this specification on 2026-11-28. The design and the open items of section 9 need the approval of the owner.
 
+The owner decided on 2026-11-29 that a specification describes the permanent design, and not a temporary one. Thus this document has no configuration that is only for a first test.
+
 ## 1. Purpose
 
 Without a runtime class, all sandboxes use the kernel of their node (`threat-model.md`, section 4.2).
@@ -74,7 +76,7 @@ Results for this cluster:
 
 1. Kata is possible, and it operates there at this time (K1, K2). The hypervisor is QEMU with the `runtime-rs` shim. This is the configuration that the Kata documentation recommends for general use (F2).
 2. Do not use the runtime `kata-ci` for sandboxes. Because of K4, fact F6 applies to it. A sandbox has an `emptyDir` for `/tmp`, and a policy with ephemeral storage has a second one for the home directory. The data of the disk image counts for the `ephemeral-storage` limit of the pod, which is `2Gi` by default. Kubernetes can then stop a sandbox that wrote no data.
-3. Thus the sandboxes need a second runtime with a Kata configuration that does not set a block mode for `emptyDir`, and a RuntimeClass object for it. This document uses the name `kata-sandbox` for the two. The work is in the infrastructure repository, not in warren. Refer to open item O2.
+3. Thus the sandboxes get a runtime of their own with a Kata configuration that does not set a block mode for `emptyDir`, and a RuntimeClass object for it. This document uses the name `kata-sandbox` for the two. The Kata release on the nodes is the same: only the runtime entry and its configuration file are new. The work is in the infrastructure repository, not in warren. Section 5.7 gives the requirements.
 4. A sandbox pod is not privileged, and it needs no container runtime of its own. The second configuration can thus be more strict than the configuration for the CI system.
 5. Cilium applies standard NetworkPolicy objects. The test of the network plugin shows the result at each start of warren. Warren cannot see the policies that are Cilium objects (`threat-model.md`, section 4.3).
 6. Longhorn makes a volume with a fixed size. Thus it enforces the size that `policies.md`, section 7.2, needs. Each policy must name the storage class, unless it is the default class of the cluster.
@@ -88,7 +90,8 @@ Results for this cluster:
 | No. | Requirement |
 |---|---|
 | R1 | An administrator can run the sandboxes of one policy, of all policies, and of all templates of users in Kata microVMs. No new policy key is necessary. |
-| R2 | The test of the network plugin uses the runtime class of the sandboxes. |
+| R2 | The test of the network plugin proves each runtime class that a policy uses. A sandbox starts only when its class has the proof. |
+| R7 | The sandboxes have a runtime class of their own. They do not share a runtime class with a different type of workload. |
 | R3 | When Kubernetes cannot start a pod with the runtime class of its policy, the log of warren gives the cause, and warren does not start and delete pods with no end. |
 | R4 | The cluster checks pass on a cluster with Kata, with a Kata class in `defaults`. |
 | R5 | The documents give the requirements, the configuration, and the limits. |
@@ -125,10 +128,18 @@ Put the node selector and the tolerations of the Kata nodes into the RuntimeClas
 
 At this time, the test pod gets the pull secrets, the node selector, and the tolerations of one policy (`internal/kube/canary.go`). It does not get the runtime class.
 Thus the test shows the network isolation of a usual container, also when all sandboxes are microVMs.
+A different runtime connects a pod to the network in a different way (F4). The proof for one runtime is not the proof for a different one.
 
-Change: the test pod also gets the `runtimeClassName` of the policy that the test selects.
+Change: warren does the test one time for each different value of `runtimeClassName` in the policies. No value is also one value.
 
-The rule that selects the policy stays. If the policies of a file have different runtime classes, one test covers one class. Refer to open item O3.
+- The test pod of a class gets that `runtimeClassName`. It gets the pull secrets, the node selector, and the tolerations of one policy of that class, with the rule of this time.
+- Warren keeps one result for each class, as it keeps one result at this time (`isolation.md`, section 4). The times are the same: each hour with a proof, each minute with no proof.
+- The tests of two classes do not operate at the same time. One test pod must not be the cause of a failure of the other test.
+- A sandbox starts only when the class of its policy has the proof. A request for a policy whose class has no proof gets the result that all requests get at this time when warren is not ready: the status 503, or the close code 1013.
+- A class with no proof does not stop the sandboxes of a class that has the proof. If the Kata nodes do not operate, the policies with no Kata class continue.
+- Warren is ready when one class or more has the proof. The readiness address gives the classes that have no proof, and the cause.
+- A new class in a changed policy file has no proof at first. Its sandboxes start after its first test.
+- The templates of users (specification 06) have the class of `templates.base`. That class is in the list also when no template exists.
 
 ### 5.3 A pod that fails immediately
 
@@ -163,13 +174,34 @@ The count is in the memory of warren, as the count of refused keys is.
 
 The chart of specification 02 needs no new value. The installation document gets one paragraph that refers to `isolation.md`.
 
+### 5.7 The runtime for sandboxes
+
+This section gives the requirements for the runtime that the sandboxes use. The administrator of the cluster makes it. Warren cannot examine most of these settings, thus the cluster check of section 6.2 must prove them.
+
+| No. | Requirement | Cause |
+|---|---|---|
+| S1 | The runtime and its RuntimeClass object are only for sandboxes (R7). | A change for a different workload must not change the sandboxes of the users. |
+| S2 | The Kata configuration sets no block mode for `emptyDir`. | F6. The size limits of `policies.md`, sections 6 and 7.3, must have their usual effect. |
+| S3 | No pod annotation can change the virtual machine. | A sandbox is hostile. Warren sets no such annotation, and a different client of the Kubernetes API must not get more than the policy gives. |
+| S4 | The configuration permits no privileged container and no device of the host. | A sandbox pod is never privileged (`isolation.md`, section 2). |
+| S5 | The guest has no debug console, and no second level of virtual machines. | Less code that a sandbox can get to. |
+| S6 | The RuntimeClass object selects the nodes that have the runtime (F9). | A pod on a node with no Kata fails (F8). |
+| S7 | The RuntimeClass object has an overhead that a measurement gives, with a margin (F10). | The scheduler and the ResourceQuota of the sandbox namespace then count the real memory. |
+| S8 | The memory overhead of S7 is in the sum that the ResourceQuota of the sandbox namespace permits. | `threat-model.md`, section 6, item 9. |
+
+On the cluster of the owner, the runtime `kata-ci` already has the settings S3 and S5 (K4, and the same file). The runtime for sandboxes keeps them, and it is different in S2 and S4.
+
 ## 6. Tests
 
 ### 6.1 Unit tests
 
 | Test | Package | What it shows |
 |---|---|---|
-| The test pod has the runtime class of the policy that the test selects, and no class when that policy has none. | `internal/kube` | R2, R6 |
+| Policies with two classes and one policy with no class: warren does three tests, one after the other. Each test pod has its class. | `internal/kube` | R2 |
+| The test of one class fails: a sandbox of that class does not start, and a sandbox of a different class starts. | `internal/kube` | R2 |
+| A changed policy file adds a class: its sandboxes start only after its test. | `internal/kube` | R2 |
+| The readiness address names the classes that have no proof. | `internal/kube`, `cmd/warren` | R2 |
+| A policy file with no runtime class: one test, with the behaviour of this time. | `internal/kube` | R6 |
 | A pod with the phase `Failed`: the log has the reason and the message one time. | `internal/kube` | R3 |
 | Three pods that fail in sequence: the third start waits, and the request gets an error with no new pod. | `internal/kube` | R3 |
 | After a pod that became ready, a failed pod does not cause a wait. | `internal/kube` | R3 |
@@ -190,7 +222,8 @@ The checks that matter most for Kata:
 |---|---|
 | The network rules of `isolation.py` | Result 2 of section 3 is an inference. |
 | A write to a persistent home directory, a stop, and a new start with the same files | The volume goes through `virtio-fs` (F7). The group of the files must be correct. |
-| A policy with ephemeral storage and a small size | F6 |
+| A policy with ephemeral storage and a small size: the sandbox operates for 30 minutes with no data, and Kubernetes stops it when it writes more than its size | S2 |
+| A pod in the sandbox namespace with an annotation that asks for more memory for the virtual machine gets no more memory | S3 |
 | The read-only root file system and the writes to `/tmp` | The security settings in the virtual machine |
 | The memory limit: what occurs when a process uses more, and if the sandbox stays usable | The limit is the size of the virtual machine. The result can be different from a usual container. |
 | A terminal WebSocket, the port proxy, and a file transfer of 64 MiB | The data path through the `tap` interface |
@@ -202,7 +235,7 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 
 | File | Change |
 |---|---|
-| `internal/kube/canary.go` | The runtime class of the test pod. |
+| `internal/kube/canary.go`, `internal/kube/manager.go` | One test and one result for each runtime class (section 5.2). The check of the class in the start of a sandbox. The readiness report. |
 | `internal/kube/manager.go` | The log record and the count for pods that fail (section 5.3). |
 | `internal/policy/policy.go` or `cmd/warren/main.go` | The warning of section 5.4. |
 | `test/cluster/run.sh`, `isolation.py`, `README.md` | The variable `RUNTIME_CLASS` and the kernel check. |
@@ -216,7 +249,7 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 
 1. What a microVM adds, and what it does not add. The network rules, the limits, and the rules for the response of a sandbox continue to be necessary.
 2. Requirements of the cluster: nodes that can start virtual machines, an installation of Kata, and a RuntimeClass object.
-3. Which class to use (F2), and why Firecracker is not the first selection (F3).
+3. Which class to use (F2), why Firecracker is not the first selection (F3), and the requirements for the runtime of the sandboxes (section 5.7).
 4. The three places for the key (section 5.1).
 5. Resources: the overhead (F10), the memory request, and the ResourceQuota.
 6. Limits: the user namespace (section 5.4), ephemeral storage (F6), and the functions that the cluster check did not prove.
@@ -227,8 +260,8 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 | No. | Item |
 |---|---|
 | O1 | Answered on 2026-11-28: K3s on hardware. Refer to section 3.1. |
-| O2 | Answered in part on 2026-11-29: the cluster has QEMU with the `runtime-rs` shim (section 3.1). Decision of the owner: a second runtime and a RuntimeClass object for sandboxes, in the infrastructure repository (section 3.1, results 2 to 4). |
-| O3 | Decision of the owner: if the policies of one file have different runtime classes, the test of the network plugin covers one class. The alternative is one test for each class, which takes more time and more code. |
+| O2 | Decided on 2026-11-29: the sandboxes get a runtime and a RuntimeClass object of their own (R7, section 5.7). The hypervisor is QEMU with the `runtime-rs` shim, as the cluster has it. This document does not describe the use of the CI runtime for sandboxes. The change in the infrastructure repository is necessary before the cluster check. |
+| O3 | Decided on 2026-11-29, from the rule of the owner for a permanent design: warren does one test for each runtime class (section 5.2). |
 | O4 | Answered in part on 2026-11-29: the runtime `kata-ci` of the cluster has a block mode for `emptyDir`, thus F6 applies to it (section 3.1). Fact to get from the cluster check: the result with the second runtime. |
 | O5 | Fact to get from the cluster check: if the default image and the default start command operate in a Kata virtual machine with no change. |
 | O6 | Answered on 2026-11-28: fact K1 of section 3.1. |
@@ -238,7 +271,7 @@ The check is manual. The CI does not have such a cluster. Record the Kata versio
 ## 10. Acceptance
 
 1. The unit tests of section 6.1 pass.
-2. On a cluster with Kata, the three cluster checks pass with `RUNTIME_CLASS`, and the kernel check shows a different kernel.
+2. On a cluster with Kata, the three cluster checks pass with `RUNTIME_CLASS` set to the class for sandboxes, and the kernel check shows a different kernel.
 3. On a cluster with no Kata, a policy with a Kata class gives one clear log record, an error for the user, and no sequence of pods with no end.
 4. `isolation.md` has the new section with the versions of the check.
 5. With no runtime class in the policy file, all tests of this time pass with no change.
