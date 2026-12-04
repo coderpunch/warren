@@ -1,0 +1,31 @@
+defaults:
+  env:
+    SHARED_SETTING: from-defaults
+policies:
+  - id: personal
+    name: Personal sandbox
+    scope: user
+    storage: {size: 1Gi, retention: 2m}
+  - id: by-chat
+    name: Chat sandbox
+    scope: chat
+  - id: team
+    name: Team sandbox
+    scope: shared
+  - id: chat-kept
+    name: Chat sandbox with files
+    scope: chat
+    storage: {type: persistent, size: 100Mi, retention: 1h}
+  - id: tuned
+    name: Tuned sandbox
+    scope: user
+    users: ["alice"]
+    idleTimeout: 45s
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {cpu: 0.5, memory: 512Mi, ephemeral-storage: 500Mi}
+    storage: {type: ephemeral, size: 200Mi}
+    env:
+      GREETING: "hello from the policy"
+      LITERAL: "$(OPEN_TERMINAL_API_KEY) $HOME"
+      OPEN_TERMINAL_EXECUTE_TIMEOUT: "120"

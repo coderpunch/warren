@@ -1,6 +1,6 @@
 # Specification 02: Helm chart and release of the container image
 
-Status: proposal. The owner of the project must approve it.
+Status: approved. The owner approved the start of the work on 2026-12-04, with the recommended option of each open item. Part A of section 12 is implemented. Part B (the release workflow) is not implemented.
 
 ## 1. Purpose
 
@@ -74,8 +74,9 @@ Rules for the names:
 
 - `<release>` is the name of the Helm release. The chart has no value that changes a name.
 - With the release name `warren`, the names are `warren`, `warren-self`, `warren-policies`, and `warren-metrics`.
-- The documents and the tests use the release name `warren` in the namespace `warren-system`.
+- The documents and the tests use the release name `warren` in the namespace `warren-system`. Render case RT15 is the exception (section 7.2).
 - Each object of the chart has the two labels of the warren pod (section 4.6).
+- The templates write each name, each namespace, and the label `app.kubernetes.io/instance` as a quoted text. Helm accepts a release name such as `1234`, and YAML reads `1234`, `true`, and `null` with no quotes as a number, a boolean, and null. Case RT15 of section 7.2 tests this rule.
 - The chart makes no Secret, no ClusterRole, and no ClusterRoleBinding. The Secret of the connection key is not an object of the chart (section 4.5).
 
 The permissions in the Role `<release>` must be the same as the list `requiredPermissions` in `internal/kube/network.go` for the configuration of the release.
@@ -142,8 +143,8 @@ The schema has the types of the table. These rules apply:
 | Type | Rule in the schema | What the chart writes |
 |---|---|---|
 | Time | A text in the form of a Go duration with the units `ms`, `s`, `m`, and `h`, for example `90s` or `1h30m`. The text `0` and the number `0` are also valid. The pattern is `^(0\|([0-9]+(\.[0-9]+)?(ms\|s\|m\|h))+)$`. | The text, with no change. |
-| Count | A whole number, 0 or more. | The number in decimal form, with no exponent. The template uses `int64` before `quote`. |
-| List of text, list of whole numbers | Each item has the type of the list. | The items with commas between them, in the sequence of the list. |
+| Count | A whole number from 0 to 2147483647. | The number in decimal form, with no exponent. For a whole number, the template uses `int64` before `quote`. The template writes each other value as text, with no change. |
+| List of text, list of whole numbers | Each item has the type of the list. A whole number of `network.dnsPorts` is not more than 2147483647. | The items with commas between them, in the sequence of the list. Each whole number has the form of a count. |
 | Map of text to text | Each value is a text. | `key=value` items with commas between them, in the sequence of the keys. |
 | Label selector | An object with only the keys `matchLabels` and `matchExpressions`, as the `LabelSelector` object of Kubernetes. | Refer to section 4.7. |
 
@@ -151,9 +152,11 @@ The schema has the types of the table. These rules apply:
 - A number that is not `0` is not valid for a time. The binary refuses a time with no unit.
 - `null` and `0` are different. With `null`, the chart does not write the variable, and the binary uses its default.
 - The value `0` is a value: the chart writes the variable with the value `0`. For the binary, `0` means "never" (`limits.idleTimeout`), "no limit" (the four counts), or "no delay" (`limits.volumeDeleteDelay`).
-- The schema refuses `0` for `limits.startTimeout`. The binary refuses a start time that is not more than 0.
+- The schema refuses `0` for `limits.startTimeout`. It also refuses each other time of 0, for example `0s`, `0ms`, and `0m0s`. The binary refuses a start time that is not more than 0.
+- Sprig `int64` changes a wrong count to a number with no error: a text gives `0`, a boolean gives `0` or `1`, and a fraction loses its decimal part. For a count, `0` means "no limit". Thus the template uses `int64` only for a whole number. With `--skip-schema-validation`, the chart writes a wrong count as text, and the binary refuses it at its start.
 - The template examines a `limits.*` value with `kindIs "invalid"`. It does not use `if`, `with`, `default`, or `required` on the value, because Helm sees `0` as empty in these functions.
 - For a `network.*` value, `null` and an empty list or map have the same result: the chart does not write the variable.
+- `limits: null`, `network: null`, and `metrics: null` in a values file remove the map. The templates then use the defaults. The templates use `default dict` on these maps. A map is not a boolean and not a `limits.*` value.
 - The templates do not use the function `default` on a boolean value. The file `values.yaml` gives each default.
 
 Specification 04 adds the value `limits.maxLifetime`. It is a time, and the rules of this section apply to it.
@@ -730,7 +733,7 @@ The render tests are a Go test: `test/chart/chart_test.go`.
 - The file has the build constraint `//go:build chart`. The command is `go test -tags chart ./test/chart/`.
 - Without the tag, `go test ./...` does not compile the file. Thus the usual tests need no Helm (`CONTRIBUTING.md`, section 5).
 - The job `chart` of `ci.yml` also runs `go vet` and Staticcheck with `-tags chart` for this package.
-- Each case runs `helm template warren deploy/helm/warren --namespace warren-system` with values files and `--set` options. It reads the exit status, the error text, and the objects.
+- Each case runs `helm template warren deploy/helm/warren --namespace warren-system` with values files and `--set` options. Case RT15 is the exception: it uses a different release name and namespace. Each case reads the exit status, the error text, and the objects.
 - The test fails when the program `helm` is absent. It does not skip.
 
 The schema check:
@@ -761,8 +764,8 @@ The `extraVolumes` item of `full-a.yaml` is a ConfigMap volume for the flag `--o
 | RT3 | `full-a.yaml`. Then `full-b.yaml`. | Success. The schema check passes. The test reads the file `values.yaml` of the chart: each value name of that file is in one of the two files. |
 | RT4 | One render for each fail condition: the sandbox namespace is the release namespace (4.3). No name of the key Secret (4.5). An item of `extraEnv` with the name `WARREN_LOG_LEVEL` (4.6). Conditions N1 to N3 (4.7). | Each render fails with the message of its condition. For N1, there is one render for each of these: no selector, only the pod selector, only the namespace selector, `{matchLabels: {}}`, and `{matchExpressions: []}`. For N2 and N3: the items `{}` and `{podSelector: {}}`. Each render fails with the same message also with the Helm flag `--skip-schema-validation`. |
 | RT5 | `minimal.yaml`. Then with two items in `metrics.allowFrom`. Then with `networkPolicy.enabled: false`. | First: the NetworkPolicy has exactly one ingress rule. The rule has the port 8080 and one peer with the two selectors of the values. No rule has the port 9090. Second: a second rule has the port 9090 and the two items. In the two renders, no rule has an empty or absent `from`, the field `policyTypes` is exactly `[Ingress]`, and the field `egress` is absent. Third: no NetworkPolicy. |
-| RT6 | Each of `limits.maxSandboxesPerUser: 0`, `limits.maxVolumesPerUser: 0`, `limits.volumeDeleteDelay: 0`, `limits.idleTimeout: 0`, and `limits.idleTimeout: "0"`. Then no `limits` value. Then `limits.maxVolumes: 1000000`. | Each variable is present with the value `"0"`. With no value, no `limits` variable is present. The last variable has the value `"1000000"`. |
-| RT7 | `limits.idleTimeout: 7d`. Then `limits.idleTimeout: 90`. Then `limits.startTimeout: 0`. Then a value name that the chart does not have. | Helm refuses each render with an error of the schema. |
+| RT6 | Each of `limits.maxSandboxesPerUser: 0`, `limits.maxVolumesPerUser: 0`, `limits.volumeDeleteDelay: 0`, `limits.idleTimeout: 0`, and `limits.idleTimeout: "0"`. Then no `limits` value. Then `limits.maxVolumes: 1000000`. Then, with `--skip-schema-validation`, the counts `abc`, `2.5`, and `true`, and the port `53.5`. Then each of `limits: null`, `network: null`, and `metrics: null`. | Each variable is present with the value `"0"`. With no value, no `limits` variable is present. The variable of `1000000` has the value `"1000000"`. Each wrong count or port is present as text with no change. Each null map gives the output of `minimal.yaml`, with no `limits` variable, no `network` variable, and no metrics object. |
+| RT7 | `limits.idleTimeout: 7d`. Then `limits.idleTimeout: 90`. Then `limits.startTimeout: 0`, `0s`, `0ms`, `0.0h`, and `0m0s`. Then the count and the DNS port 2147483648. Then a value name that the chart does not have. | Helm refuses each render with an error of the schema. |
 | RT8 | A list for `network.egressBlockedCIDRs` and `network.dnsPorts`, and a map with two keys for `network.dnsPodLabels`. Then empty lists. | The variables have the items with commas. The labels are in the sequence of the keys. With empty lists, the variables are absent. |
 | RT9 | `existingPolicyConfigMap` together with `policies`. Then the four rules of "Image reference" (section 4.2): `image.digest` together with `image.tag`; only `image.tag`; no image value; no image value and an empty annotation. For the first three renders, the test uses a copy of the chart with a digest in the annotation of `Chart.yaml`. | No ConfigMap. The volume of the pod names the given ConfigMap. The four image references are: the digest of the value and no tag; the tag of the value and no digest; the digest of the annotation; the tag `0.0.0-dev`. A render with `image.digest: abc` fails with an error of the schema. |
 | RT10 | `minimal.yaml`. Then `full-a.yaml`. | The Role `warren` has exactly the permissions of `kube.RequiredPermissions()` (section 4.1). The Role `warren-self` has only `get` on `pods`. The Deployment has the settings of the table of section 4.6: the strategy, the two times, the three probes with their numbers, the security context, the variables, and the mount paths. No mount has `subPath`. With `full-a.yaml`, the pod has the volume and the mount of `extraVolumes`, and the TLS variables. |
@@ -770,6 +773,7 @@ The `extraVolumes` item of `full-a.yaml` is a ConfigMap volume for the flag `--o
 | RT12 | The six rows of the table of section 4.9. The work of specification 06 adds this case. | The Role rule, the annotation, and the failure are as the table says. A change of the switch changes the pod template. A change of a different key of `policies` does not. |
 | RT13 | `policies` with the keys `defaults` and `policies`, two policies, the text value `"007"` in a variable of `env`, and the number `1000000` for `runAsUser`. | The test reads the key `policies.yaml` of the ConfigMap as YAML. The result is equal to the value. The text stays a text. The number has no exponent. `policy.Parse` accepts the content of the key. |
 | RT14 | `extraArgs` with `--log-level=debug` and the value `logLevel: info`. | The container has the argument, and the variable `WARREN_LOG_LEVEL` has the value `info`. The chart does not remove the variable (section 4.6). |
+| RT15 | The release name `1234` in the namespace `5678`, with the text values `sandboxNamespace.name: "null"`, `connectionKey.existingSecret.name: "0x10"`, `tls.existingSecret: "123"`, `existingPolicyConfigMap: "true"`, and `priorityClassName: "1e3"`, and the two `metrics` switches. This case does not use the release name `warren`. | The schema check passes. Each name, each namespace, and the label `app.kubernetes.io/instance` have the text of the values. The Role and the RoleBinding of the sandbox namespace are in the namespace `null`, not in the release namespace (section 4.1). |
 
 ### 7.3 Cluster checks with the chart
 
@@ -874,8 +878,8 @@ The test pods use the Open Terminal image that `run.sh` puts into the cluster. T
 | 6 | Run `helm upgrade` with `networkPolicy.enabled=true`. The `openWebUI` selectors name the namespace `wclient` (label `kubernetes.io/metadata.name`) and the label `app: client`. `metrics.allowFrom` has one peer: the namespace `wclient` and the label `app: scraper`. | The name of the warren pod does not change. The NetworkPolicy `warren` exists. |
 | 7 | Each pod of step 1 connects to the ports 8080 and 9090 again. The program tries for a maximum of 60 seconds, because a network plugin can apply a policy with a delay. | `client` in `wclient`: 8080 gets the status 200, and 9090 gets no connection. `scraper`: 9090 gets the status 200, and 8080 gets no connection. `other`: no connection to the two ports. The pod in `wother`: no connection to port 8080. |
 | 8 | Wait 60 seconds. | The warren pod is ready, and its restart count is 0. The probes of the kubelet pass with the policy. |
-| 9 | Run `helm uninstall warren`. | The namespace `warren-sandboxes` exists. The volume of `alice` exists. The Role `warren` in that namespace is gone. The sandbox pod of `alice` exists and has the UID of step 3: the removal stops no sandbox (section 4.3). |
-| 10 | Run `helm upgrade --install` with the same release name and the values of step 1. | The installation is successful. Helm takes the kept namespace back. Warren becomes ready. The volume of `alice` exists. |
+| 9 | Run `helm uninstall warren`. Record the UID of the namespace `warren-sandboxes`. | The namespace `warren-sandboxes` exists. The volume of `alice` exists. The Role `warren` in that namespace is gone. The sandbox pod of `alice` exists and has the UID of step 3: the removal stops no sandbox (section 4.3). |
+| 10 | Run `helm upgrade --install` with the same release name and the values of step 1. | The installation is successful. Helm takes the kept namespace back: the namespace has the UID of step 9 and the annotation `meta.helm.sh/release-name: warren`. Warren becomes ready. The volume of `alice` exists. |
 | 11 | Run `helm uninstall warren` again. Then run the command of step 2 of the removal procedure (section 4.3). | The namespace `warren-sandboxes` has no pod with the label `app.kubernetes.io/managed-by=warren`. The volume of `alice` exists. |
 | 12 | Run `helm install warren2` in the namespace `warren-system`, with the values of step 1. Then run `helm uninstall warren2 --ignore-not-found`. | The installation fails, because the kept namespace has a different owner. The program does not examine the error text. The Deployment `warren2` does not exist. |
 | 13 | Delete the namespaces `wclient` and `wother`. | The two namespaces are gone. |

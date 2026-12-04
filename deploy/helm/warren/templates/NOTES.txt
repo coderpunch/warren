@@ -1,0 +1,39 @@
+Warren is installed as the release {{ .Release.Name }} in the namespace {{ .Release.Namespace }}.
+
+1. The URL of warren for the connection in Open WebUI:
+
+   {{ if .Values.tls.existingSecret }}https{{ else }}http{{ end }}://{{ .Release.Name }}.{{ .Release.Namespace }}.svc:8080
+
+2. The connection needs the authentication type "bearer" and a key of the
+   entry "{{ .Values.connectionKey.existingSecret.key }}" of the Secret "{{ .Values.connectionKey.existingSecret.name }}".
+
+3. These commands show if warren is ready, and the cause if it is not ready.
+   The reply has the status 200, or the status 503 with the cause:
+
+   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ .Release.Name }} 9090:9090
+   curl -i http://127.0.0.1:9090/readyz
+
+   This command shows the log of warren:
+
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ .Release.Name }}
+{{- if not .Values.networkPolicy.enabled }}
+
+WARNING: networkPolicy.enabled is false. The chart made no network policy for
+warren. Each pod of the cluster can connect to warren.
+{{- end }}
+
+4. Open WebUI must know that the connection is an orchestrator. Open the
+   connection in the administrator settings of Open WebUI ("Settings >
+   Integrations"), and save it one time. For a connection from the environment
+   variable of Open WebUI, set "server_type": "orchestrator" in the JSON of the
+   connection. Without this step, warren refuses the connection.
+
+5. The image of the warren container:
+
+   {{ include "warren.image" . }}
+
+6. "helm uninstall" keeps the namespace {{ .Values.sandboxNamespace.name }}, its volumes, and
+   its sandboxes. After a removal of the release, this command stops the
+   sandboxes. Files that are not on a volume go away:
+
+   kubectl -n {{ .Values.sandboxNamespace.name }} delete pod -l app.kubernetes.io/managed-by=warren

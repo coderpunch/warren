@@ -1,0 +1,102 @@
+# The content of minimal.yaml, and each value that full-b.yaml does not set.
+# Together, the two files set each value of the chart.
+connectionKey:
+  existingSecret:
+    name: warren-key
+    key: keys.txt
+openWebUI:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: open-webui
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: open-webui
+
+image:
+  repository: registry.example/warren
+  tag: "1.2.3"
+imagePullSecrets:
+  - name: registry-credentials
+sandboxImage: registry.example/open-terminal:1
+policies:
+  defaults:
+    env:
+      TZ: Europe/Berlin
+  policies:
+    - id: personal
+      name: Personal sandbox
+      scope: user
+      storage: {size: 1Gi, retention: 2h}
+    - id: by-chat
+      name: Chat sandbox
+      scope: chat
+tls:
+  existingSecret: warren-tls
+limits:
+  idleTimeout: 45m
+  startTimeout: 5m
+  volumeDeleteDelay: 1h30m
+  maxSandboxesPerUser: 3
+  maxSandboxes: 100
+  maxVolumesPerUser: 10
+  maxVolumes: 500
+network:
+  egressBlockedCIDRs: [198.51.100.0/24, 203.0.113.7/32]
+  dnsCIDRs: [169.254.20.10/32]
+  acceptedNetworkPolicies: [allow-monitoring]
+  dnsPorts: [53, 5353]
+  dnsNamespace: openshift-dns
+  dnsPodLabels:
+    dns.operator.openshift.io/daemonset-dns: default
+logLevel: warn
+extraArgs:
+  - --openapi-file=/etc/warren/openapi/openapi.json
+extraEnv:
+  - name: GOMAXPROCS
+    value: "2"
+extraVolumes:
+  - name: openapi
+    configMap:
+      name: warren-openapi
+extraVolumeMounts:
+  - name: openapi
+    mountPath: /etc/warren/openapi
+    readOnly: true
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+nodeSelector:
+  kubernetes.io/os: linux
+tolerations:
+  - key: dedicated
+    operator: Equal
+    value: warren
+    effect: NoSchedule
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/arch
+              operator: In
+              values: [amd64, arm64]
+priorityClassName: system-cluster-critical
+podAnnotations:
+  example.com/team: platform
+metrics:
+  service:
+    enabled: true
+  serviceMonitor:
+    enabled: true
+  allowFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+    - ipBlock:
+        cidr: 192.0.2.0/24

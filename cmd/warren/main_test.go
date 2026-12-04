@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -55,6 +57,22 @@ func TestParseFlagsRejectsBadCommandLines(t *testing.T) {
 	c, err := parseFlags(append(append([]string{}, base...), "--allow-set-cookie=false"))
 	if err != nil || c.allowSetCookie {
 		t.Errorf("--allow-set-cookie=false: %+v, %v", c, err)
+	}
+}
+
+// The flag --version needs no other flag. The output is the version and
+// one line feed, with no other text.
+func TestVersionFlag(t *testing.T) {
+	if _, err := parseFlags([]string{"--version"}); !errors.Is(err, errVersion) {
+		t.Errorf("parseFlags(--version) error = %v, want errVersion", err)
+	}
+	old := version
+	version = "1.2.3"
+	defer func() { version = old }()
+	var out bytes.Buffer
+	printVersion(&out)
+	if got := out.String(); got != "1.2.3\n" {
+		t.Errorf("printVersion wrote %q, want %q", got, "1.2.3\n")
 	}
 }
 

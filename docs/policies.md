@@ -344,7 +344,8 @@ Warren makes these objects in the sandbox namespace. Each object has the label `
 The labels `warren.coderpunch.io/template`, `/scope`, and `/owner` give the policy, the scope, and a digest of the user ID.
 The annotations `warren.coderpunch.io/context-id` and `/created-by` give the context and the user that started the sandbox first.
 
-The service account of warren needs these permissions in the sandbox namespace:
+The service account of warren needs these permissions in the sandbox namespace.
+The Helm chart makes the Role and the RoleBinding with these permissions ([install.md](install.md), section 9.2):
 
 | Resource | Verbs |
 |---|---|
@@ -363,6 +364,7 @@ The network policies and the test pod of warren are in [isolation.md](isolation.
 | `warren_volumes` | The number of volumes at this time. |
 | `warren_volume_deletes_total{reason}` | Volumes that warren deleted. The reason is `api`, `retention`, `start_failed`, or `unbound`. |
 | `warren_sandbox_creates_total{result="volume_limit"}` | Starts that warren refused because of a volume limit. |
+| `warren_build_info{version}` | The version of the build of warren. The value is always 1. |
 | `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `api`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, and the reasons of [isolation.md](isolation.md), section 7. |
 
 Warren writes an audit record (`"log":"audit"`) when it makes a volume and when it deletes a volume. The record has the sandbox name, the policy, and the context.

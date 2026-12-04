@@ -1,0 +1,132 @@
+# Values of the warren chart. The installation document (docs/install.md)
+# describes each value. The file values.schema.json gives the types: Helm
+# refuses a value with a wrong type or an unknown name.
+
+image:
+  # The repository of the warren image.
+  repository: ghcr.io/coderpunch/warren
+  # The chart uses the first of these that applies: image.digest, image.tag,
+  # the image digest of the release, and appVersion of the chart as the tag.
+  tag: ""
+  digest: ""
+
+# Secrets that the warren pod uses to get its image, as [{name: <Secret>}].
+imagePullSecrets: []
+
+sandboxNamespace:
+  # The namespace of the sandboxes (--sandbox-namespace). It must not be
+  # the release namespace.
+  name: warren-sandboxes
+  # Make the namespace, with the labels of the Pod Security admission for
+  # the profile "restricted". Helm keeps the namespace after "helm
+  # uninstall", because it has the volumes of the users.
+  create: true
+
+# The container image of a sandbox for a policy that sets no image
+# (--sandbox-image). Empty means the default of the binary.
+sandboxImage: ""
+
+# The complete content of the policy file (docs/policies.md), with its
+# top-level keys. Give the complete values file with each "helm upgrade":
+# without it, this default replaces the policy file.
+policies:
+  policies:
+    - id: personal
+      name: Personal sandbox
+      scope: user
+
+# The name of a ConfigMap with the policy file in the key policies.yaml.
+# When it is not empty, the chart makes no ConfigMap and does not use the
+# value policies.
+existingPolicyConfigMap: ""
+
+connectionKey:
+  existingSecret:
+    # The Secret with the connection key, in the release namespace. This
+    # value is necessary. The chart makes no Secret for the key.
+    name: ""
+    # The entry of the Secret with the key file. Each line is one key.
+    key: key
+
+tls:
+  # A Secret of the type kubernetes.io/tls. When it is not empty, warren
+  # serves HTTPS on port 8080.
+  existingSecret: ""
+
+# The pods that can connect to port 8080 of warren. The two selectors are
+# necessary when networkPolicy.enabled is true. Each selector must have one
+# label or one expression or more.
+openWebUI:
+  namespaceSelector: {}
+  podSelector: {}
+
+networkPolicy:
+  # Make a NetworkPolicy for the warren pod. It permits port 8080 only for
+  # the pods of the openWebUI selectors, and port 9090 only for the sources
+  # of metrics.allowFrom.
+  enabled: true
+
+# Each value sets one flag of warren. null means the default of the binary.
+# 0 is a value: "never", "no limit", or "no delay". A time is a Go duration
+# with the units ms, s, m, and h, for example 90s or 1h30m.
+limits:
+  idleTimeout: null
+  startTimeout: null
+  volumeDeleteDelay: null
+  maxSandboxesPerUser: null
+  maxSandboxes: null
+  maxVolumesPerUser: null
+  maxVolumes: null
+
+# The network flags of warren (docs/isolation.md, section 6). null, an empty
+# list, and an empty map mean the default of the binary.
+network:
+  egressBlockedCIDRs: null
+  dnsCIDRs: null
+  acceptedNetworkPolicies: null
+  dnsPorts: null
+  dnsNamespace: null
+  dnsPodLabels: null
+
+# debug, info, warn, or error.
+logLevel: info
+
+# Arguments of the warren container, for a flag that has no value in the
+# chart. An argument has priority over a value of the chart for the same
+# flag.
+extraArgs: []
+
+# More environment variables of the warren container. An item must not have
+# the name of a variable that the chart writes.
+extraEnv: []
+
+# More volumes of the warren pod, and their mounts in the warren container,
+# for a flag that needs a file, for example --openapi-file.
+extraVolumes: []
+extraVolumeMounts: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+podAnnotations: {}
+
+metrics:
+  service:
+    # Make the Service <release>-metrics with port 9090.
+    enabled: false
+  serviceMonitor:
+    # Make a ServiceMonitor of the Prometheus operator, and the Service
+    # <release>-metrics. The cluster must have the ServiceMonitor resource.
+    enabled: false
+  # The sources that can connect to port 9090, as NetworkPolicyPeer objects.
+  # With no item, no pod can connect to port 9090. The probes of the kubelet
+  # continue to operate.
+  allowFrom: []

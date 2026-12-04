@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1536,5 +1538,47 @@ func TestFirstLeaseKeepsANodeAddressThatTheReaperWrote(t *testing.T) {
 				t.Error("bob has a lease, and its policy permits the address of node A, on which the sandbox of carol operates")
 			}
 		})
+	}
+}
+
+// RequiredPermissions must give the operations that MissingPermissions asks
+// for, and no other operation. The Role of the Helm chart has these rules.
+func TestRequiredPermissionsAgreeWithMissingPermissions(t *testing.T) {
+	type item struct{ group, resource, verb string }
+	asked := map[item]bool{}
+	client := fake.NewClientset()
+	client.PrependReactor("create", "selfsubjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		review := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview)
+		a := review.Spec.ResourceAttributes
+		asked[item{a.Group, a.Resource, a.Verb}] = true
+		return true, &authorizationv1.SelfSubjectAccessReview{Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true}}, nil
+	})
+	if missing, err := MissingPermissions(context.Background(), client, "sandboxes"); err != nil || len(missing) != 0 {
+		t.Fatalf("MissingPermissions = %v, %v", missing, err)
+	}
+	rules := RequiredPermissions()
+	if len(rules) != len(requiredPermissions) {
+		t.Errorf("RequiredPermissions has %d rules, want one for each of the %d items", len(rules), len(requiredPermissions))
+	}
+	given := map[item]bool{}
+	for _, r := range rules {
+		if len(r.APIGroups) != 1 || len(r.Resources) != 1 || len(r.ResourceNames) != 0 || len(r.NonResourceURLs) != 0 {
+			t.Errorf("rule %+v must have one API group, one resource, and no names or URLs", r)
+			continue
+		}
+		for _, verb := range r.Verbs {
+			if verb == "*" || r.Resources[0] == "*" {
+				t.Errorf("rule %+v has a *", r)
+			}
+			given[item{r.APIGroups[0], r.Resources[0], verb}] = true
+		}
+	}
+	if !maps.Equal(asked, given) {
+		t.Errorf("RequiredPermissions gives %v, MissingPermissions asks for %v", given, asked)
+	}
+	// The caller can change the result with no effect on the list.
+	rules[0].Verbs[0] = "changed"
+	if RequiredPermissions()[0].Verbs[0] == "changed" {
+		t.Error("RequiredPermissions returns the verbs of the list, not a copy")
 	}
 }

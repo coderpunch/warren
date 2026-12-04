@@ -1,0 +1,22 @@
+# The content of minimal.yaml, and the other member of each pair of
+# full-a.yaml: image.digest and existingPolicyConfigMap. Together, the two
+# files set each value of the chart.
+connectionKey:
+  existingSecret:
+    name: warren-key
+openWebUI:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: open-webui
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: open-webui
+
+image:
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+existingPolicyConfigMap: site-policies
+sandboxNamespace:
+  name: sandboxes
+  create: false
+networkPolicy:
+  enabled: false

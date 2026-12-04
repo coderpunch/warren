@@ -1,0 +1,16 @@
+{{- if .Values.sandboxNamespace.create }}
+{{- /*
+The namespace of the sandboxes. Helm keeps it after "helm uninstall",
+because it has the volumes of the users (resource-policy keep).
+*/}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.sandboxNamespace.name | quote }}
+  labels:
+    {{- include "warren.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}

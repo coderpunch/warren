@@ -1,6 +1,7 @@
 # Cluster checks
 
 These scripts test warren on a real Kubernetes cluster. They use a kind cluster on your computer, the published Open Terminal images, and a build of warren from this repository.
+They install warren with the Helm chart of `deploy/helm/warren`.
 
 The checks are manual. The CI of this repository does not run them. They call warren directly and do not use Open WebUI.
 
@@ -11,6 +12,7 @@ The checks are manual. The CI of this repository does not run them. They call wa
 | `lifecycle.py` | The start, the stop, the idle time, and the limits of a sandbox. The authentication of each request. |
 | `storage.py` | Volumes, the policy file, the instance operations, the retention time, and the user list of a policy. |
 | `isolation.py` | The network rules of a sandbox, the security settings of the pod, and the separation between two users. |
+| `chart.py` | The Helm chart: the value `policies`, the network policy of warren, the version of the build, `helm upgrade` with and without a rollout, and `helm uninstall`. |
 
 Each script prints one line for each check. A line starts with `PASS` or `FAIL`. The last line gives the list of the checks that failed.
 
@@ -18,8 +20,9 @@ Each script prints one line for each check. A line starts with `PASS` or `FAIL`.
 
 - Docker
 - kind 0.33 or later
+- Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml`.
 - Python 3.10 or later
-- The Python package `websockets`, for `lifecycle.py`
+- The Python package `websockets`, for `lifecycle.py` and `chart.py`
 - A network connection to `ghcr.io`, to `raw.githubusercontent.com`, and to the registry of the Calico images
 
 ## 3. Make the cluster
@@ -29,6 +32,13 @@ test/cluster/setup.sh
 ```
 
 The script makes a kind cluster with the name `warren-dev` and installs Calico. Calico is necessary because the default network plugin of kind does not enforce NetworkPolicy on all kernels. If a cluster does not enforce NetworkPolicy, warren does not become ready.
+
+An earlier version of `run.sh` installed warren with the file `manifests.yaml` and not with the chart. A cluster from that version has objects of warren that Helm does not own, and Helm refuses to install the chart. Delete such a cluster and make it again:
+
+```bash
+kind delete cluster --name warren-dev
+test/cluster/setup.sh
+```
 
 If your network cannot connect to `quay.io`, use the Calico images from Docker Hub:
 
@@ -44,10 +54,27 @@ test/cluster/run.sh
 
 The script does these steps:
 
-1. It builds the warren image from the repository.
-2. It copies the warren image and three Open Terminal images into the cluster.
-3. For each check, it removes all sandboxes, applies `manifests.yaml`, and starts warren again.
-4. It writes the output of each check to a file with the extension `.out` in this directory.
+1. It stops if Helm is absent or older than version 4.0.
+2. It writes a kubeconfig file for Helm into a temporary directory, with the address of the node. It sets `KUBECONFIG` for Helm and for `chart.py`.
+3. It builds the warren image from the repository, and copies it and three Open Terminal images into the cluster.
+4. For each check, it does these steps:
+   1. It deletes all pods and all volumes in the namespace `warren-sandboxes`.
+   2. It makes the namespace `warren-system` if it is absent.
+   3. It makes the ConfigMap `warren-test-policies` from `policies.yaml`, and applies `key.yaml`.
+   4. It runs `helm upgrade --install warren` with `values.yaml` and the values of the check (table below).
+   5. It applies `nodeport.yaml`.
+   6. It starts warren again with `kubectl rollout restart`, and waits for the rollout.
+5. It writes the output of each check to a file with the extension `.out` in this directory.
+
+| Check | More values |
+|---|---|
+| `isolation` | `limits.maxSandboxesPerUser=10`, and `network.egressBlockedCIDRs` with the address `PUBLIC_BLOCKED` of `isolation.py` |
+| `storage` | None |
+| `lifecycle` | `limits.maxSandboxesPerUser=2` |
+| `chart` | The file `values-chart.yaml` |
+
+With no argument, the script does the four checks in the sequence `isolation`, `storage`, `lifecycle`, `chart`.
+The Helm commands run on your computer. The `kubectl` commands run in the node container.
 
 To do only some checks, give their names:
 
@@ -55,7 +82,7 @@ To do only some checks, give their names:
 test/cluster/run.sh isolation storage
 ```
 
-The three checks together take approximately 30 minutes. Most of that time is waiting for an idle time or a retention time to end.
+The checks `isolation`, `storage`, and `lifecycle` together take approximately 30 minutes. Most of that time is a wait for the end of an idle time or a retention time. The check `chart` takes some more minutes.
 
 To use a warren image that Docker already has, give its name. The script then does not build an image:
 
@@ -79,4 +106,10 @@ kind delete cluster --name warren-dev
 
 - The cluster has one node. The checks do not cover a volume or a network rule across two nodes.
 - The default storage class of kind does not enforce the size of a volume.
-- The manifests in `manifests.yaml` are only for these checks. They use a fixed connection key and short times. Do not use them for a real installation.
+- The files of this directory are only for these checks. Do not use them for a real installation. [docs/install.md](../../docs/install.md) gives the installation.
+- `values.yaml` has the base values of the chart for all checks: short times, low limits, and the log level `debug`. It turns the network policy of warren off, because the checks connect from the host. The check `chart` turns it on.
+- `values-chart.yaml` has the values of the check `chart`. The chart then makes the policy ConfigMap from the value `policies`.
+- `policies.yaml` is the policy file of the other checks. It must keep exactly its five policies: `lifecycle.py` counts them, and `storage.py` and `isolation.py` find parts of its text.
+- `key.yaml` has the Secret `warren-key` with a fixed connection key. The check programs have the same key in the constant `KEY`.
+- `nodeport.yaml` has the Service `warren-test` with the node ports 30080 and 30090. It is not a part of the chart.
+- After the check `chart`, the cluster has no release of warren. The next check installs warren again.

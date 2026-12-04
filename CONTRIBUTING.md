@@ -57,7 +57,7 @@ go test -race ./...
 The tests need no cluster and no container runtime. They use a simulated Kubernetes client and a simulated Open Terminal server.
 The race detector needs a C compiler.
 
-Do these checks before each commit. The CI does these checks. It also builds the container image.
+Do these checks before each commit. The CI does these checks. It also builds the container image, and it does the checks of the Helm chart (section "Helm chart" below).
 
 ```bash
 gofmt -l .
@@ -77,11 +77,38 @@ go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
 `gofmt -l .` must show no files. `go mod tidy` must not change `go.mod` or `go.sum`.
 
-If you change the `Dockerfile`, or add a directory at the top level, build the image:
+If you add a directory at the top level that the image does not need, add it to `.dockerignore`.
+If you change the `Dockerfile` or `.dockerignore`, or add a directory at the top level, build the image:
 
 ```bash
 docker build -t warren:ci .
 ```
+
+### Helm chart
+
+The chart is in `deploy/helm/warren`. Its render tests are in `test/chart`. They need Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml`.
+The test file has the build tag `chart`. Thus `go test ./...` does not compile it and needs no Helm.
+
+If you change the chart, do these checks:
+
+```bash
+helm lint deploy/helm/warren -f test/chart/values/minimal.yaml
+```
+
+```bash
+go vet -tags chart ./test/chart/
+```
+
+```bash
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags chart ./test/chart/
+```
+
+```bash
+go test -tags chart ./test/chart/
+```
+
+The render tests fail when the program `helm` is absent. If you add a value to the chart, add it to `test/chart/values/full-a.yaml` or `full-b.yaml`, and to [docs/install.md](docs/install.md), section 9.1.
+The cluster checks of `test/cluster` install warren with the chart. Refer to [test/cluster/README.md](test/cluster/README.md).
 
 ### Development mode
 

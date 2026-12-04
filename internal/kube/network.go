@@ -15,6 +15,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -822,6 +823,21 @@ var requiredPermissions = []struct {
 	{"", "secrets", []string{"get", "list", "create", "delete", "patch"}},
 	{"", "persistentvolumeclaims", []string{"get", "list", "watch", "create", "delete", "patch"}},
 	{"networking.k8s.io", "networkpolicies", []string{"get", "list", "create", "update", "patch", "delete"}},
+}
+
+// RequiredPermissions returns the operations of requiredPermissions as the
+// rules of a Role, one rule for each resource. The Helm chart gives the Role
+// of warren these rules, and its render tests compare the two lists.
+func RequiredPermissions() []rbacv1.PolicyRule {
+	rules := make([]rbacv1.PolicyRule, 0, len(requiredPermissions))
+	for _, p := range requiredPermissions {
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups: []string{p.group},
+			Resources: []string{p.resource},
+			Verbs:     slices.Clone(p.verbs),
+		})
+	}
+	return rules
 }
 
 // MissingPermissions asks Kubernetes which of the necessary permissions the

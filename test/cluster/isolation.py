@@ -92,60 +92,57 @@ kubectl("apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List"
 check("setup: target pods run", wait(lambda: all(p["status"].get("phase") == "Running" for p in items("pods", "wtarget")) and len(items("pods", "wtarget")) == 2, 90))
 TARGET = [p for p in items("pods", "wtarget") if p["metadata"]["name"] == "inside"][0]["status"]["podIP"]
 
-manifest = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifests.yaml")).read()
-extra = f'''      - id: closed
-        name: No network
-        scope: user
-        storage: {{type: ephemeral}}
-        network: {{egress: none}}
-      - id: database
-        name: One destination
-        scope: user
-        storage: {{type: ephemeral}}
-        network:
-          egress: none
-          dns: true
-          allow:
-            - {{cidr: {TARGET}/32, ports: [8000]}}
-      - id: userns
-        name: User namespace
-        scope: user
-        userNamespace: true
-        storage: {{size: 100Mi, retention: 1h}}
-      - id: alpine
-        name: Image with a different layout
-        scope: user
-        image: ghcr.io/open-webui/open-terminal:0.18.1-alpine
-        command: ["/sbin/tini", "--", "/usr/local/bin/python3", "-I", "-u", "-m", "open_terminal"]
-        storage: {{type: ephemeral}}
-      - id: wrong-command
-        name: Command that is not in the image
-        scope: user
-        command: ["/no/such/program"]
-        storage: {{type: ephemeral}}
-      - id: slim
-        name: Other image
-        scope: user
-        image: ghcr.io/open-webui/open-terminal:0.18.1-slim
-        runAsUser: 1000
-        storage: {{type: ephemeral}}
+# The policy file of the checks, with six more policies before the policy
+# tuned. The ConfigMap is not a part of the chart, thus Helm does not write it.
+policies = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "policies.yaml")).read()
+extra = f'''  - id: closed
+    name: No network
+    scope: user
+    storage: {{type: ephemeral}}
+    network: {{egress: none}}
+  - id: database
+    name: One destination
+    scope: user
+    storage: {{type: ephemeral}}
+    network:
+      egress: none
+      dns: true
+      allow:
+        - {{cidr: {TARGET}/32, ports: [8000]}}
+  - id: userns
+    name: User namespace
+    scope: user
+    userNamespace: true
+    storage: {{size: 100Mi, retention: 1h}}
+  - id: alpine
+    name: Image with a different layout
+    scope: user
+    image: ghcr.io/open-webui/open-terminal:0.18.1-alpine
+    command: ["/sbin/tini", "--", "/usr/local/bin/python3", "-I", "-u", "-m", "open_terminal"]
+    storage: {{type: ephemeral}}
+  - id: wrong-command
+    name: Command that is not in the image
+    scope: user
+    command: ["/no/such/program"]
+    storage: {{type: ephemeral}}
+  - id: slim
+    name: Other image
+    scope: user
+    image: ghcr.io/open-webui/open-terminal:0.18.1-slim
+    runAsUser: 1000
+    storage: {{type: ephemeral}}
 '''
-marker = "      - id: tuned\n"
-assert manifest.count(marker) == 1
-manifest = manifest.replace(marker, extra + marker)
-arg = "        - --warren-pod-labels=app=warren\n"
-assert manifest.count(arg) == 1
-manifest = manifest.replace(arg, arg + f"        - --egress-blocked-cidrs={PUBLIC_BLOCKED}/32\n")
-limit = "        - --max-sandboxes-per-user=4\n"
-assert manifest.count(limit) == 1
-manifest = manifest.replace(limit, "        - --max-sandboxes-per-user=10\n")
+marker = "  - id: tuned\n"
+assert policies.count(marker) == 1
+policies = policies.replace(marker, extra + marker)
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "warren-test-policies", "namespace": "warren-system"}, "data": {"policies.yaml": policies}}
 kubectl("-n", "warren-sandboxes", "delete", "pods,pvc", "--all", "--wait=true", "--timeout=90s")
-kubectl("apply", "-f", "-", stdin=manifest)
+kubectl("apply", "-f", "-", stdin=json.dumps(cm))
 kubectl("-n", "warren-system", "rollout", "restart", "deploy/warren")
 kubectl("-n", "warren-system", "rollout", "status", "deploy/warren", "--timeout=120s")
 time.sleep(5)
 
-WARREN_IP = items("pods", "warren-system")[0]["status"]["podIP"]
+WARREN_IP = [p for p in items("pods", "warren-system") if p["metadata"]["labels"].get("app.kubernetes.io/name") == "warren" and "deletionTimestamp" not in p["metadata"]][0]["status"]["podIP"]
 WARREN_SVC = json.loads(kubectl("-n", "warren-system", "get", "svc", "warren", "-o", "json"))["spec"]["clusterIP"]
 API_SVC = json.loads(kubectl("-n", "default", "get", "svc", "kubernetes", "-o", "json"))["spec"]["clusterIP"]
 DNS_SVC = json.loads(kubectl("-n", "kube-system", "get", "svc", "kube-dns", "-o", "json"))["spec"]["clusterIP"]
@@ -199,7 +196,7 @@ def from_pod(ns, pod, host, port):
     code = "import socket\ns=socket.socket(); s.settimeout(3)\ntry:\n s.connect(('%s',%d)); print('open')\nexcept socket.timeout: print('timeout')\nexcept Exception as e: print('refused')" % (host, port)
     return kubectl("-n", ns, "exec", pod, "--", "python3", "-c", code).strip().splitlines()[-1]
 check("a pod in a different namespace cannot connect to a sandbox", from_pod("wtarget", "inside", IPA, 8000) == "timeout", from_pod("wtarget", "inside", IPA, 8000))
-rogue = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "rogue", "namespace": "warren-sandboxes", "labels": {"app": "warren"}},
+rogue = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "rogue", "namespace": "warren-sandboxes", "labels": {"app.kubernetes.io/name": "warren", "app.kubernetes.io/instance": "warren"}},
          "spec": {"securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
                   "containers": [{"name": "c", "image": IMG, "command": ["sleep", "100000"],
                                   "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}}]}}
@@ -274,11 +271,11 @@ check("after the repair, alice cannot connect to bob again", wait(lambda: probe(
 
 # ---------- a change of the policy file applies to a running sandbox ----------
 check("before the change, alice can connect to a public address", probe(PUBLIC_OK, 18080) == "open")
-cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-policies", "-o", "json"))
+cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-test-policies", "-o", "json"))
 text = cm["data"]["policies.yaml"]
 old = "  - id: personal\n    name: Personal sandbox\n    scope: user\n"
 assert text.count(old) == 1, text[:400]
-kubectl("-n", "warren-system", "patch", "cm", "warren-policies", "--type=merge", "-p", json.dumps({"data": {"policies.yaml": text.replace(old, old + "    network: {egress: none}\n")}}))
+kubectl("-n", "warren-system", "patch", "cm", "warren-test-policies", "--type=merge", "-p", json.dumps({"data": {"policies.yaml": text.replace(old, old + "    network: {egress: none}\n")}}))
 print("INFO wait until Kubernetes and warren apply the new policy file (up to 4 minutes)", flush=True)
 uid = sandbox_pod("user:alice", "personal")["metadata"]["uid"]
 check("after the change to no network, warren stops the sandbox: an open connection must not continue", wait(lambda: (sandbox_pod("user:alice", "personal") or {"metadata": {"uid": ""}})["metadata"]["uid"] != uid, 260, 5))

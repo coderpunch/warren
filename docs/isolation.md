@@ -288,6 +288,7 @@ Warren is not ready, and writes the cause to its log, in these conditions:
 | `--skip-network-policy-test` | Off | Do not test the network plugin. |
 
 Each flag has an environment variable: `WARREN_` and the name of the flag in upper-case letters, with `_` in place of `-`.
+The flag `--version` is an exception: it has no environment variable.
 The variables of the first two flags are `WARREN_NAMESPACE` and `WARREN_POD_LABELS`.
 
 ## 7. What stops a sandbox
@@ -359,13 +360,14 @@ kubectl -n <sandbox namespace> delete networkpolicy -l app.kubernetes.io/managed
 | NetworkPolicy | The name of the Secret of the same start | The same as its pod. |
 | Pod, NetworkPolicy | `warren-canary-` and 8 hexadecimal characters | Some seconds, during the test of the network plugin. |
 
-Permissions of the service account of warren in the sandbox namespace, in addition to the permissions of [policies.md](policies.md), section 12:
+Permissions of the service account of warren in the sandbox namespace, in addition to the permissions of [policies.md](policies.md), section 12.
+The Helm chart puts them in the Role `<release>` of the sandbox namespace ([install.md](install.md), section 9.2):
 
 | Resource | Verbs |
 |---|---|
 | `networkpolicies` (`networking.k8s.io`) | `get`, `list`, `create`, `update`, `patch`, `delete` |
 
-Optional permission in the namespace of warren, to let warren examine its own pod:
+Optional permission in the namespace of warren, to let warren examine its own pod. The Helm chart puts it in the Role `<release>-self` of the release namespace:
 
 | Resource | Verbs |
 |---|---|

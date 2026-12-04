@@ -51,13 +51,19 @@
       "matchPackageNames": ["ghcr.io/open-webui/open-terminal"],
       "groupName": "Open Terminal",
       "automerge": false
+    },
+    {
+      "description": "Helm of the workflows. Only Helm 4: the chart and its tests use Helm 4. Never automerge: change the checksum HELM_SHA256 next to HELM_VERSION by hand",
+      "matchPackageNames": ["helm/helm"],
+      "allowedVersions": "<5.0.0",
+      "automerge": false
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
       "description": "Open Terminal image: the default of --sandbox-image (Go source) and the images of the cluster checks",
-      "managerFilePatterns": ["/^cmd/warren/main\\.go$/", "/^test/cluster/run\\.sh$/", "/^test/cluster/isolation\\.py$/"],
+      "managerFilePatterns": ["/^cmd/warren/main\\.go$/", "/^test/cluster/run\\.sh$/", "/^test/cluster/isolation\\.py$/", "/^test/cluster/chart\\.py$/"],
       "matchStrings": ["(?<depName>ghcr\\.io/open-webui/open-terminal):(?<currentValue>\\d[\\w.-]*)"],
       "datasourceTemplate": "docker"
     },
@@ -67,6 +73,14 @@
       "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/", "/^CONTRIBUTING\\.md$/"],
       "matchStrings": ["go run (?<depName>honnef\\.co/go/tools)/cmd/staticcheck@(?<currentValue>v\\S+)"],
       "datasourceTemplate": "go"
+    },
+    {
+      "customType": "regex",
+      "description": "Helm of the workflows: the variable HELM_VERSION at the top of each workflow file that uses Helm",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["HELM_VERSION: \"?(?<currentValue>v\\d[^\"\\s]*)\"?"],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "helm/helm"
     },
     {
       "customType": "regex",

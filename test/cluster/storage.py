@@ -228,23 +228,23 @@ log = kubectl("-n", "warren-system", "logs", "deploy/warren")
 check("audit record for the deleted volume", '"msg":"volume deleted"' in log and '"reason":"retention"' in log, log[-300:])
 
 # ---- policy change with no restart ----
-warren_pod = kubectl("-n", "warren-system", "get", "pods", "-l", "app=warren", "-o", "jsonpath={.items[*].metadata.name}")
+warren_pod = kubectl("-n", "warren-system", "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}")
 s, out = run("echo team-data > /home/user/t.txt", template="team")
 check("shared sandbox with a volume", s == 200 and len(find(pvcs(), "default", "team")) == 1, out)
-cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-policies", "-o", "json"))
+cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-test-policies", "-o", "json"))
 text = cm["data"]["policies.yaml"]
 new = text.replace('users: ["alice"]', 'users: ["alice", "bob"]')
 a = new.index("  - id: team"); b2 = new.index("  - id: chat-kept")
 new = new[:a] + new[b2:]
 assert new != text and "id: team" not in new
 patch = json.dumps({"data": {"policies.yaml": new}})
-subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", "-n", "warren-system", "patch", "cm", "warren-policies", "--type=merge", "-p", patch], capture_output=True)
+subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", "-n", "warren-system", "patch", "cm", "warren-test-policies", "--type=merge", "-p", patch], capture_output=True)
 print("INFO wait until Kubernetes and warren read the new policy file (up to 3 minutes)", flush=True)
 def bob_ok():
     s, _, _ = call("GET", "/openapi.json", user="bob", template="tuned", timeout=10)
     return s == 200
 check("the new user list is in use with no restart", wait("reload", bob_ok, 200))
-check("warren did not start again", kubectl("-n", "warren-system", "get", "pods", "-l", "app=warren", "-o", "jsonpath={.items[*].metadata.name}") == warren_pod)
+check("warren did not start again", warren_pod != "" and kubectl("-n", "warren-system", "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}") == warren_pod, warren_pod)
 s, _, b = mgmt("GET", "team")
 check("the removed policy is not a template", s == 404, s)
 s, _, b = call("GET", "/files/cwd", template="team")

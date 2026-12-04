@@ -78,6 +78,11 @@ The administrator interface keeps the result in `server_type` (`AddTerminalServe
 
 Thus one URL cannot be an orchestrator connection and a plain connection at the same time. The reply to the first request decides the type.
 
+The public documentation tells the administrator to open the connection in "Settings > Integrations" and to save it one time.
+The cause, in the words of the page: "so Open WebUI detects it as an orchestrator".
+Source: `https://docs.openwebui.com/features/open-terminal/terminals/`, read on 2026-12-04.
+The installation document of warren gives this step (`install.md`, section 4).
+
 ### 3.2 Effects of `server_type: orchestrator`
 
 - A user cannot select the connection directly. Open WebUI replies with status 409 (`utils/terminals.py:335-336`).
@@ -586,7 +591,7 @@ Because the identity is in headers, warren must have these protections:
 1. Warren does not start without a connection key. The key must have a minimum of 32 characters.
 2. Warren compares the key in constant time.
 3. Warren can serve TLS 1.3, so that the key does not go through the cluster network as clear text.
-4. A NetworkPolicy permits connections to warren only from Open WebUI. Warren does not make this policy, and no file of the repository has it. Not in the code at this time: the Helm chart makes it (`specs/02-helm-chart-and-image.md`, section 4.7).
+4. A NetworkPolicy permits connections to warren only from Open WebUI. The Helm chart makes it (`install.md`, section 5.1).
 5. Warren never sends the connection key to a sandbox. Each sandbox has its own random key.
 6. Warren logs a warning at start-up. The warning says that warren trusts the identity headers of each client that has the key.
 

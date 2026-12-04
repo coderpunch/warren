@@ -1,0 +1,11 @@
+# More values for the check "chart" (chart.py). The chart makes the
+# ConfigMap warren-policies from the value policies.
+# chart.py adds a policy after the last line of this file: keep the list
+# policies.policies at the end.
+existingPolicyConfigMap: ""
+policies:
+  policies:
+    - id: personal
+      name: Personal sandbox
+      scope: user
+      storage: {type: persistent, size: 100Mi}

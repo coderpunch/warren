@@ -36,12 +36,13 @@ browser --> Open WebUI --> warren --> sandbox pod (Open Terminal)
 
 Warren is safe only if these statements are true:
 
-1. Only the Open WebUI server has the connection key, and only Open WebUI can connect to the port of warren. Use a network policy for the namespace of warren, and use TLS.
+1. Only the Open WebUI server has the connection key, and only Open WebUI can connect to the port of warren. Use a network policy for the namespace of warren, and use TLS. The Helm chart makes a network policy for the warren pod ([install.md](install.md), section 5.1). That policy does not stop a connection from the node of the warren pod.
 2. Open WebUI authenticates each user correctly.
 3. The network plugin of the cluster applies NetworkPolicy objects. Warren tests this (isolation.md, section 4).
 4. The sandbox namespace is only for sandboxes, and it enforces the "restricted" Pod Security Standard.
 5. The nodes and the container runtime have the current security corrections.
 6. Only the administrator can change the policy file, the Secret with the connection key, and the objects in the two namespaces.
+7. The image and the chart of warren are the image and the chart that the project released. For a release, the administrator also trusts the release workflow of the repository, the GitHub registry (`ghcr.io`), and Sigstore. The project has published no release at this time ([install.md](install.md), section 2).
 
 Warren does not trust a sandbox for a decision. The key of a pod is in the environment of the pod, and the user of the sandbox can read it.
 The server in a sandbox and the user have the same user ID. Thus the server of a sandbox is not a trusted program after its start.
@@ -53,9 +54,10 @@ The server in a sandbox and the user have the same user ID. Thus the server of a
 | Threat | Protection | What stays open |
 |---|---|---|
 | A client with no key sends a request with identity headers. | Each request needs the connection key. Warren compares it in constant time, and a key has a minimum of 32 characters. | |
-| A user sends identity headers through Open WebUI. | Open WebUI sets the identity headers on its server. Warren refuses a header that occurs two times and a header with control characters. | Warren trusts each client that has the connection key. A stolen key gives access to all sandboxes. Keep the key in a Secret, replace it regularly (warren reads a new key file with no restart), and limit the network access to warren. |
+| A user sends identity headers through Open WebUI. | Open WebUI sets the identity headers on its server. Warren refuses a header that occurs two times and a header with control characters. | Warren trusts each client that has the connection key. A stolen key gives access to all sandboxes. Keep the key in a Secret, replace it regularly (warren reads a new key file with no restart), and limit the network access to warren. The network policy of the Helm chart does not stop a connection from the node of the warren pod, or from a pod with `hostNetwork` on that node. |
 | A sandbox sends requests to warren with false headers. | A sandbox has no connection key, and its network policy does not permit a connection to warren. | |
 | A sandbox sends a response that makes Open WebUI send the connection key to a different address. | Warren removes or corrects redirects. For the routes of Open Terminal, it sends only permitted response headers. For the routes of an application in a sandbox, it uses a list of refused headers. It removes `Set-Cookie` and the headers that change the state of the browser for the full origin. Warren gives Open WebUI a tool list from a document that is part of warren. A sandbox can only remove tools from the list. | |
+| A person changes the image or the chart of warren in the registry, or between the registry and the cluster. A changed chart can name a different image and give more permissions. | Each release will sign the image and the chart with the identity of the release workflow, and will have attestations for the image ([install.md](install.md), section 2). The release workflow is not in the repository at this time. | The administrator trusts the release workflow, the GitHub registry, and Sigstore. A person who can change the release workflow and make a release tag can release a different image. |
 | A sandbox request gets to the management API. | The management API refuses each request that has an identity header. | |
 | A user sends the chat ID or the model ID of a different user. | Open WebUI examines the access to a saved chat and to a model. Warren uses the IDs that the Open WebUI server sends. | Open WebUI does not examine each model ID (protocol.md, section 6). All users who can send a model ID share the sandbox of that model. Use the scope `model` only for data that these users can share. |
 | A manager sends an instance operation with the user ID of a different user. | The operations stop, start, or delete a sandbox. They give no access to its files. A sandbox that a manager starts for a chat or a model is on the account of no user. | A manager can delete the files of each instance of the terminal. This is the function of the delete operation. |
@@ -132,3 +134,6 @@ The server in a sandbox and the user have the same user ID. Thus the server of a
 9. Set `podPidsLimit` on the nodes, and a ResourceQuota for the sandbox namespace.
 10. Use a storage class that enforces the size of a volume and deletes the data of a deleted volume.
 11. Set `egress: none` for policies whose data must not leave the cluster.
+
+The Helm chart does items 1, 2, 5, and 6, and the network part of item 4 ([install.md](install.md), section 5.10).
+TLS is on only when the value `tls.existingSecret` has a Secret. Item 2 applies only when the chart makes the sandbox namespace (`sandboxNamespace.create: true`).

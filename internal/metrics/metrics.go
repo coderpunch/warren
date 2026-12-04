@@ -24,8 +24,9 @@ type Metrics struct {
 	volumeDels  *prometheus.CounterVec
 }
 
-// New makes the metrics and their registry.
-func New() *Metrics {
+// New makes the metrics and their registry. The version of the build is the
+// label of the metric warren_build_info.
+func New(version string) *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
 		coldStart: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -58,7 +59,12 @@ func New() *Metrics {
 		Name: "warren_volume_deletes_total",
 		Help: "Volumes that warren deleted, by reason.",
 	}, []string{"reason"})
-	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels,
+	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "warren_build_info",
+		Help: "The version of the build of warren. The value is always 1.",
+	}, []string{"version"})
+	buildInfo.WithLabelValues(version).Set(1)
+	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels, buildInfo,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

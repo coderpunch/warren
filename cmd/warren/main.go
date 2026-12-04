@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -72,6 +73,18 @@ type config struct {
 	allowOtherPods  bool
 	skipNetworkTest bool
 	openAPIFile     string
+}
+
+// version is the version of the build. The build sets it with
+// -ldflags "-X main.version=<version>".
+var version = "dev"
+
+// errVersion is the result of parseFlags for the flag --version.
+var errVersion = errors.New("version flag")
+
+// printVersion writes the version of the build and one line feed.
+func printVersion(w io.Writer) {
+	fmt.Fprintln(w, version)
 }
 
 // defaultImage is the image variant of Open Terminal that needs no root
@@ -194,8 +207,14 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.devUpstreamKey, "dev-upstream-key-file", envDefault("WARREN_DEV_UPSTREAM_KEY_FILE", ""), "DEVELOPMENT ONLY: file with the API key of that server")
 	fs.StringVar(&c.logLevel, "log-level", envDefault("WARREN_LOG_LEVEL", "info"), "debug, info, warn, or error")
 	fs.BoolVar(&c.allowSetCookie, "allow-set-cookie", allowSetCookie, "let an application in a sandbox set browser cookies (not recommended)")
+	// The flag --version has no environment variable.
+	showVersion := fs.Bool("version", false, "print the version and stop")
 	if err := fs.Parse(args); err != nil {
 		return c, err
+	}
+	// The flag --version needs no other flag and no file.
+	if *showVersion {
+		return c, errVersion
 	}
 	// The flag package stops at the first argument that is not a flag and
 	// ignores all subsequent flags. Refuse such a command line.
@@ -533,6 +552,10 @@ func (l *certLoader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 
 func run(args []string) error {
 	c, err := parseFlags(args)
+	if errors.Is(err, errVersion) {
+		printVersion(os.Stdout)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -564,7 +587,7 @@ func run(args []string) error {
 		}
 	}
 
-	metric := metrics.New()
+	metric := metrics.New(version)
 	var sandboxes backend.Backend
 	var manager *kube.Manager
 	var instances api.Instances
@@ -675,7 +698,7 @@ func run(args []string) error {
 	}
 	go func() {
 		logger.Info("listen", "addr", c.listen, "tls", c.tlsCertFile != "",
-			"policies", len(policies.List()), "keys", keys.Len())
+			"policies", len(policies.List()), "keys", keys.Len(), "version", version)
 		if c.tlsCertFile != "" {
 			errc <- main.ListenAndServeTLS("", "")
 		} else {

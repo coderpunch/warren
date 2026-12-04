@@ -1,0 +1,16 @@
+{{- if not .Values.existingPolicyConfigMap }}
+{{- /*
+The policy file. The pod has no checksum annotation for it: warren reads a
+changed file with no restart (docs/policies.md, section 11).
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-policies" .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "warren.labels" . | nindent 4 }}
+data:
+  policies.yaml: |
+    {{- toYaml .Values.policies | nindent 4 }}
+{{- end }}
