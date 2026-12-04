@@ -6,7 +6,7 @@
     "helpers:pinGitHubActionDigests"
   ],
   "commitMessagePrefix": "chore(deps):",
-  "minimumReleaseAge": "3 days",
+  "minimumReleaseAge": "1 day",
   "platformAutomerge": false,
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
