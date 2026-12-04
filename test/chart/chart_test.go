@@ -577,7 +577,7 @@ metrics:
 }
 
 var limitVariables = []string{
-	"WARREN_IDLE_TIMEOUT", "WARREN_START_TIMEOUT", "WARREN_VOLUME_DELETE_DELAY",
+	"WARREN_IDLE_TIMEOUT", "WARREN_MAX_LIFETIME", "WARREN_START_TIMEOUT", "WARREN_VOLUME_DELETE_DELAY",
 	"WARREN_MAX_SANDBOXES_PER_USER", "WARREN_MAX_SANDBOXES", "WARREN_MAX_VOLUMES_PER_USER", "WARREN_MAX_VOLUMES",
 }
 
@@ -597,6 +597,7 @@ func TestRT6LimitValues(t *testing.T) {
 		{values(t, "limits: {volumeDeleteDelay: 0}"), "WARREN_VOLUME_DELETE_DELAY", "0"},
 		{values(t, "limits: {idleTimeout: 0}"), "WARREN_IDLE_TIMEOUT", "0"},
 		{values(t, `limits: {idleTimeout: "0"}`), "WARREN_IDLE_TIMEOUT", "0"},
+		{values(t, "limits: {maxLifetime: 0}"), "WARREN_MAX_LIFETIME", "0"},
 		{values(t, "limits: {maxVolumes: 1000000}"), "WARREN_MAX_VOLUMES", "1000000"},
 		{[]string{"--set", "limits.maxVolumes=1000000"}, "WARREN_MAX_VOLUMES", "1000000"},
 		{values(t, "limits: {maxVolumes: 2147483647}"), "WARREN_MAX_VOLUMES", "2147483647"},

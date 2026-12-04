@@ -22,6 +22,7 @@ type Metrics struct {
 	requests    *prometheus.CounterVec
 	websockets  prometheus.Gauge
 	volumeDels  *prometheus.CounterVec
+	resets      *prometheus.CounterVec
 }
 
 // New makes the metrics and their registry. The version of the build is the
@@ -59,12 +60,16 @@ func New(version string) *Metrics {
 		Name: "warren_volume_deletes_total",
 		Help: "Volumes that warren deleted, by reason.",
 	}, []string{"reason"})
+	m.resets = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "warren_scheduled_resets_total",
+		Help: "Entries of the queue of scheduled resets that a worker ended, by result.",
+	}, []string{"result"})
 	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "warren_build_info",
 		Help: "The version of the build of warren. The value is always 1.",
 	}, []string{"version"})
 	buildInfo.WithLabelValues(version).Set(1)
-	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels, buildInfo,
+	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels, m.resets, buildInfo,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -97,6 +102,26 @@ func (m *Metrics) SetVolumeCount(count func() int) {
 		Name: "warren_volumes",
 		Help: "Volumes with the home directory of a sandbox that exist at this time.",
 	}, func() float64 { return float64(count()) }))
+}
+
+// SetScheduledResetsDue registers the function that gives the number of
+// sandboxes that are due for a scheduled reset.
+func (m *Metrics) SetScheduledResetsDue(count func() int) {
+	if m == nil {
+		return
+	}
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "warren_scheduled_resets_due",
+		Help: "Sandboxes that the last run of the reaper found due for a scheduled reset.",
+	}, func() float64 { return float64(count()) }))
+}
+
+// ScheduledReset counts one entry of the queue of scheduled resets that a
+// worker ended. The result is done, dropped, or failed.
+func (m *Metrics) ScheduledReset(result string) {
+	if m != nil {
+		m.resets.WithLabelValues(result).Inc()
+	}
 }
 
 // VolumeDelete counts one volume that warren deleted.

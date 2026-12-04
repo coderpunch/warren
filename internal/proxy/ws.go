@@ -70,6 +70,14 @@ const (
 	// closeWait is the maximum time that warren waits for the reply to a
 	// close message.
 	closeWait = 3 * time.Second
+	// stopWait is the maximum time that warren waits for Done of a lease
+	// when the connection to the sandbox stops with no close code. The stop
+	// of a pod usually breaks the connection a short time before the pod
+	// cache shows the stop.
+	stopWait = time.Second
+	// stoppedPrefix starts the audit text of a connection that got the
+	// notice of a stop.
+	stoppedPrefix = "sandbox stopped: "
 )
 
 var upgrader = websocket.Upgrader{
@@ -231,14 +239,20 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	clientDone := make(chan closeInfo, 1)
 	go func() { clientDone <- s.pumpClient(sandboxReady, cancel) }()
 
-	// refuse stops a connection that has no sandbox connection.
-	refuse := func(code int, text, detail string) {
+	// refuseThen stops a connection that has no sandbox connection. It calls
+	// sent, if not nil, after the write of the close message, and before the
+	// wait for the reply of the client.
+	refuseThen := func(code int, text, detail string, sent func()) {
 		sandboxReady <- nil
 		info.Detail = detail
 		closeConn(conn, code, text)
+		if sent != nil {
+			sent()
+		}
 		_ = conn.NetConn().SetReadDeadline(time.Now().Add(closeWait))
 		<-clientDone
 	}
+	refuse := func(code int, text, detail string) { refuseThen(code, text, detail, nil) }
 
 	lease, err := p.opts.Backend.Acquire(ctx, backend.Request{Ref: rt.ref, UserID: rt.id.UserID, WebSocket: true})
 	if err != nil {
@@ -265,9 +279,34 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	}
 	defer lease.Release()
 	target := lease.Target()
+	s.lease = lease
+	// From here, the handler acts on Done of the lease. The handshake with
+	// the sandbox stops on Done: the sandbox controls its time.
+	go func() {
+		select {
+		case <-lease.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	// refuseStopped gives the notice of the stop to a client that has no
+	// relay. Notified comes immediately after the write of the close
+	// message.
+	refuseStopped := func() {
+		p.opts.Metrics.ProxyError("stopped")
+		cause := lease.Cause()
+		refuseThen(websocket.CloseServiceRestart, cause, stoppedPrefix+truncate(cause, maxErrorText), lease.Notified)
+	}
 
-	up, code, err := p.dialSandbox(ctx, r, rt, target)
+	up, status, code, err := p.dialSandbox(ctx, r, rt, target)
 	if err != nil {
+		// With no HTTP status from the sandbox, the cause can be the stop
+		// of the pod. A status of the sandbox keeps its code while Done is
+		// open.
+		if stopped(lease.Done(), status == 0) {
+			refuseStopped()
+			return
+		}
 		p.opts.Metrics.ProxyError("upstream")
 		refuse(code, "The terminal refused the connection", "dial sandbox: "+truncate(err.Error(), maxErrorText))
 		return
@@ -283,6 +322,10 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 		data, _ := json.Marshal(firstMessage)
 		_ = up.SetWriteDeadline(time.Now().Add(p.opts.WriteTimeout))
 		if err := up.WriteMessage(websocket.TextMessage, data); err != nil {
+			if stopped(lease.Done(), true) {
+				refuseStopped()
+				return
+			}
 			refuse(websocket.CloseInternalServerErr, "The terminal is not available",
 				"send first message: "+truncate(err.Error(), maxErrorText))
 			return
@@ -293,6 +336,27 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	go func() { sandboxDone <- s.copyMessages(conn, up, false, 0, nil) }()
 
 	info.Detail = s.finish(clientDone, sandboxDone)
+}
+
+// stopped reports whether done is closed. With wait, it waits a maximum of
+// stopWait for done.
+func stopped(done <-chan struct{}, wait bool) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if !wait {
+		return false
+	}
+	timer := time.NewTimer(stopWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func unauthorized(w http.ResponseWriter) {
@@ -359,8 +423,9 @@ func (c *budgetConn) Read(p []byte) (int, error) {
 }
 
 // dialSandbox opens the WebSocket to the sandbox. On a failure it returns
-// the close code for the client.
-func (p *Proxy) dialSandbox(ctx context.Context, r *http.Request, rt route, target backend.Target) (*websocket.Conn, int, error) {
+// the HTTP status of the sandbox, or 0 if the sandbox sent no status, and the
+// close code for the client.
+func (p *Proxy) dialSandbox(ctx context.Context, r *http.Request, rt route, target backend.Target) (*websocket.Conn, int, int, error) {
 	u := *target.URL
 	switch u.Scheme {
 	case "https":
@@ -382,15 +447,24 @@ func (p *Proxy) dialSandbox(ctx context.Context, r *http.Request, rt route, targ
 	}
 
 	var limited *budgetConn
+	// stopWatch ends the watch of the context. The library stops the
+	// handshake only at the deadline of the context, not at its end. Thus
+	// the watch closes the connection when the context ends: the sandbox
+	// controls the time of its reply, and Done of the lease ends the
+	// context.
+	var stopWatch func() bool
 	dialer := websocket.Dialer{
 		Proxy: nil,
-		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := p.dial(ctx, network, addr)
+		NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := p.dial(dialCtx, network, addr)
 			if err != nil {
 				return nil, err
 			}
 			limited = &budgetConn{Conn: conn}
 			limited.left.Store(maxHandshakeBytes)
+			// The library ends its own context when the handshake ends.
+			// Watch the context of the caller.
+			stopWatch = context.AfterFunc(ctx, func() { _ = conn.Close() })
 			return limited, nil
 		},
 		HandshakeTimeout: handshakeTimeout,
@@ -398,9 +472,15 @@ func (p *Proxy) dialSandbox(ctx context.Context, r *http.Request, rt route, targ
 		WriteBufferSize:  32 << 10,
 	}
 	up, resp, err := dialer.DialContext(ctx, u.String(), h)
+	if stopWatch != nil && !stopWatch() && err == nil {
+		// The context ended at the end of the handshake, and the watch
+		// closed the connection.
+		return nil, 0, websocket.CloseInternalServerErr, ctx.Err()
+	}
 	if err != nil {
-		code := websocket.CloseInternalServerErr
+		code, status := websocket.CloseInternalServerErr, 0
 		if resp != nil {
+			status = resp.StatusCode
 			switch resp.StatusCode {
 			case http.StatusUnauthorized:
 				code = closeAuth
@@ -411,18 +491,18 @@ func (p *Proxy) dialSandbox(ctx context.Context, r *http.Request, rt route, targ
 				code = closeNotFound
 			}
 		}
-		return nil, code, err
+		return nil, status, code, err
 	}
 	// Warren offers no extension and no subprotocol. The library accepts
 	// compression that a server selects with no offer, and the size limit
 	// then counts only compressed bytes.
 	if resp.Header.Get("Sec-WebSocket-Extensions") != "" || resp.Header.Get("Sec-WebSocket-Protocol") != "" {
 		_ = up.Close()
-		return nil, websocket.CloseInternalServerErr,
+		return nil, resp.StatusCode, websocket.CloseInternalServerErr,
 			errors.New("the sandbox selected an extension or a subprotocol that warren did not offer")
 	}
 	limited.left.Store(-1)
-	return up, 0, nil
+	return up, resp.StatusCode, 0, nil
 }
 
 // side is one end of a relay.
@@ -460,6 +540,9 @@ type session struct {
 	proxy   *Proxy
 	client  *websocket.Conn
 	sandbox *websocket.Conn
+	// lease is the lease on the sandbox. On its Done, the relay gives the
+	// notice of the stop to the client.
+	lease backend.Lease
 	// closing is true after warren sent a close message. The copy loops
 	// then read and discard, until the reply to the close message comes.
 	closing atomic.Bool
@@ -563,9 +646,14 @@ func (s *session) copyMessages(dst, src *websocket.Conn, fromClient bool, mt int
 	}
 }
 
-// finish waits until one side of a relay stops. It then sends the close
-// code to the other side, waits for the reply, and closes the connections.
-// It returns a text for the audit record.
+// finish waits until one side of a relay stops, or until Done of the lease
+// closes. It then sends the close code to the other side, waits for the
+// reply, and closes the connections. It returns a text for the audit record.
+//
+// On Done, the client gets the code 1012 and the text of the cause, and the
+// sandbox gets the code 1001. The relay calls Notified immediately after the
+// write to the client. Thus a sandbox that does not answer the close message
+// cannot delay the stop of its pod.
 func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	var first closeInfo
 	clientRunning, sandboxRunning := true, true
@@ -577,6 +665,8 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 			sandboxRunning = false
 		}
 	}
+	done := s.lease.Done()
+	stop := false
 	select {
 	case info := <-clientDone:
 		take(info, true)
@@ -584,12 +674,24 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 		take(info, false)
 	case <-s.proxy.closing:
 		first = closeInfo{side: sideWarren}
+	case <-done:
+		stop = true
 	}
 
+	// The two waits below use one timer. Together they are not longer than
+	// stopWait.
+	timer := time.NewTimer(stopWait)
+	defer timer.Stop()
+	expired := false
+
 	// A failed write says only that a side is gone. The reader of that
-	// side gets the close code. Wait a short time for it.
+	// side gets the close code. Wait a short time for it. If the sandbox
+	// side is gone, Done can give the cause.
 	if first.writeFailed {
-		timer := time.NewTimer(time.Second)
+		var doneWait <-chan struct{}
+		if first.side == sideSandbox {
+			doneWait = done
+		}
 		select {
 		case info := <-clientDone:
 			clientRunning = false
@@ -601,16 +703,44 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 			if !info.writeFailed {
 				first = info
 			}
+		case <-doneWait:
+			stop = true
 		case <-timer.C:
+			expired = true
 		}
-		timer.Stop()
+	}
+
+	// The sandbox side stopped first. If the backend stops the sandbox,
+	// the client gets the cause and not the code of the sandbox. With no
+	// close code of the sandbox, wait a short time for Done: the stop of a
+	// pod breaks the connection before the pod cache shows the stop.
+	if !stop && first.side == sideSandbox {
+		select {
+		case <-done:
+			stop = true
+		default:
+			if reserved(first.code) && !expired {
+				select {
+				case <-done:
+					stop = true
+				case <-timer.C:
+				}
+			}
+		}
 	}
 
 	s.closing.Store(true)
-	switch first.side {
-	case sideClient:
+	var cause string
+	switch {
+	case stop:
+		cause = s.lease.Cause()
+		closeConn(s.client, websocket.CloseServiceRestart, cause)
+		// The write returned, with a success or with a failure.
+		s.lease.Notified()
+		closeConn(s.sandbox, websocket.CloseGoingAway, "")
+	case first.side == sideClient:
 		closeConn(s.sandbox, clientCloseCode(first.code), first.text)
-	case sideSandbox:
+	case first.side == sideSandbox:
 		closeConn(s.client, sandboxCloseCode(first.code), first.text)
 	default:
 		closeConn(s.client, websocket.CloseServiceRestart, "The server restarts")
@@ -622,15 +752,15 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	deadline := time.Now().Add(closeWait)
 	_ = s.client.NetConn().SetReadDeadline(deadline)
 	_ = s.sandbox.NetConn().SetReadDeadline(deadline)
-	timer := time.NewTimer(closeWait + time.Second)
-	defer timer.Stop()
+	closeTimer := time.NewTimer(closeWait + time.Second)
+	defer closeTimer.Stop()
 	for clientRunning || sandboxRunning {
 		select {
 		case <-clientDone:
 			clientRunning = false
 		case <-sandboxDone:
 			sandboxRunning = false
-		case <-timer.C:
+		case <-closeTimer.C:
 			// A copy loop can wait in a write. Stop it.
 			_ = s.client.Close()
 			_ = s.sandbox.Close()
@@ -642,6 +772,9 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 			}
 			clientRunning, sandboxRunning = false, false
 		}
+	}
+	if stop {
+		return stoppedPrefix + truncate(cause, maxErrorText)
 	}
 	return fmt.Sprintf("closed by %s, code %d", first.side, first.code)
 }

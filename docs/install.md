@@ -221,10 +221,11 @@ Limits:
 Each `limits` value sets one flag of warren:
 
 - `null` is the default. With `null`, the chart does not write the variable, and warren uses the default of the binary.
-- `0` is a value, and it is different from `null`. For `idleTimeout`, `0` means "never". For the four counts, `0` means "no limit". For `volumeDeleteDelay`, `0` means "no delay".
+- `0` is a value, and it is different from `null`. For `idleTimeout`, `0` means "never". For `maxLifetime`, `0` means "no maximum lifetime". For the four counts, `0` means "no limit". For `volumeDeleteDelay`, `0` means "no delay".
 - A time is a Go duration with the units `ms`, `s`, `m`, and `h`, for example `90s` or `1h30m`. The unit `d` of the policy file is not valid here.
 - A number that is not `0` is not a valid time. Helm refuses a time with no unit.
 - `startTimeout` must be more than 0. Helm refuses `0`, `0s`, and each other time of 0 for this value.
+- `maxLifetime` is the age at which warren stops the pod of a sandbox, also during use ([policies.md](policies.md), section 4.2). The default of the binary is `0`. The minimum is `1m`. Helm accepts a smaller time, but warren then does not start. A policy can set its own value with the key `maxLifetime`.
 - A count is a whole number from 0 to 2147483647.
 
 For a `network` value, `null`, an empty list, and an empty map have the same result: warren uses the default of the binary.
@@ -286,6 +287,7 @@ An item of `extraEnv` must not have the name of a variable that the chart writes
 
 The grace period of the warren pod is 60 seconds. After the stop signal, warren serves for the shutdown delay (5 seconds).
 Then it closes its WebSockets with the code 1012, and waits a maximum of 15 seconds for open requests.
+In the same time, warren stops the scheduled resets that did not delete a volume, and waits a maximum of 45 seconds for each scheduled reset that deleted a volume ([policies.md](policies.md), section 4.3.5). Thus warren stops a maximum of 45 seconds after the signal.
 After the grace period, Kubernetes stops the process with no warning.
 
 The chart has no value for `--shutdown-delay`. Do not set a shutdown delay of more than 30 seconds with `extraArgs`.
@@ -372,6 +374,8 @@ helm rollback warren <revision> --namespace warren-system --wait --timeout 10m
 - A version of warren refuses a policy key that it does not know ([policies.md](policies.md), section 3). It does not start with such a file.
 - With `existingPolicyConfigMap`, Helm does not change the policy file. Remove the keys of the newer version from the file before the rollback.
 - If you do not remove them, the pod of the older version does not start. The pod of the newer version continues to serve, because `maxUnavailable` is 0.
+- A version of warren before the maximum lifetime refuses the policy key `maxLifetime`, in a policy and in `defaults`. Remove the key from the policy file before the rollback. With the value `policies` of the chart, the rollback puts the previous file back.
+- A version of warren before the scheduled reset refuses the policy key `reset`, in a policy and in `defaults`. Remove the key from the policy file before the rollback. With the value `policies` of the chart, the rollback puts the previous file back. The older version does not use the annotation `warren.coderpunch.io/reset-schedule` of the volumes and the pods, and does not remove it. After a new upgrade with the same schedule, warren finds these marks. It then does the resets of the times of the schedule that were in that period, after the delete delay ([policies.md](policies.md), section 4.3.3).
 
 The command `helm history warren --namespace warren-system` shows the revisions.
 
@@ -435,7 +439,7 @@ The file `values.schema.json` of the chart gives the types. Helm refuses a value
 | `tls.existingSecret` | Empty | A Secret of the type `kubernetes.io/tls`. Section 5.8. |
 | `openWebUI.namespaceSelector`, `openWebUI.podSelector` | `{}` | The pods that can connect to port 8080. Section 5.1. |
 | `networkPolicy.enabled` | `true` | The network policy of warren. Section 5.1. |
-| `limits.idleTimeout`, `limits.startTimeout`, `limits.volumeDeleteDelay` | `null` | The flags `--idle-timeout`, `--start-timeout`, and `--volume-delete-delay`. Section 5.2. |
+| `limits.idleTimeout`, `limits.maxLifetime`, `limits.startTimeout`, `limits.volumeDeleteDelay` | `null` | The flags `--idle-timeout`, `--max-lifetime`, `--start-timeout`, and `--volume-delete-delay`. Section 5.2. |
 | `limits.maxSandboxesPerUser`, `limits.maxSandboxes`, `limits.maxVolumesPerUser`, `limits.maxVolumes` | `null` | The flags `--max-sandboxes-per-user`, `--max-sandboxes`, `--max-volumes-per-user`, and `--max-volumes`. Section 5.2. |
 | `network.egressBlockedCIDRs`, `network.dnsCIDRs`, `network.acceptedNetworkPolicies` | `null` | Lists of text for the flags `--egress-blocked-cidrs`, `--dns-cidrs`, and `--accepted-network-policies` ([isolation.md](isolation.md), section 6). |
 | `network.dnsPorts` | `null` | A list of port numbers for the flag `--dns-ports`. |

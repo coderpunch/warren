@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"flag"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,7 +145,7 @@ func TestWatchPoliciesReplacesTheSet(t *testing.T) {
 	store := policy.NewStore(set)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, 30*time.Minute, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	has := func(id string) bool { _, ok := store.Get(id); return ok }
 	eventually := func(what string, cond func() bool) {
@@ -190,5 +193,241 @@ func TestPodName(t *testing.T) {
 	t.Setenv("WARREN_POD_NAME", "")
 	if c, err := parseFlags(append(append([]string{}, base...), "--pod-name", "warren-0")); err != nil || c.podName != "warren-0" {
 		t.Errorf("--pod-name: pod name = %q, %v", c.podName, err)
+	}
+}
+
+// The flag --max-lifetime has the time form of Go and a minimum of 1m. The
+// flag replaces the variable.
+func TestMaxLifetimeFlag(t *testing.T) {
+	c, err := parseFlags(base)
+	if err != nil || c.maxLifetime != 0 {
+		t.Errorf("default: maxLifetime = %s, %v, want 0", c.maxLifetime, err)
+	}
+	for _, value := range []string{"30s", "-1h", "59s", "7d"} {
+		if _, err := parseFlags(append(append([]string{}, base...), "--max-lifetime="+value)); err == nil {
+			t.Errorf("--max-lifetime=%s: parseFlags gave no error", value)
+		}
+	}
+	for value, want := range map[string]time.Duration{"0": 0, "1m": time.Minute, "8h": 8 * time.Hour} {
+		c, err := parseFlags(append(append([]string{}, base...), "--max-lifetime="+value))
+		if err != nil || c.maxLifetime != want {
+			t.Errorf("--max-lifetime=%s: maxLifetime = %s, %v, want %s", value, c.maxLifetime, err, want)
+		}
+	}
+	t.Setenv("WARREN_MAX_LIFETIME", "2h")
+	if c, err := parseFlags(base); err != nil || c.maxLifetime != 2*time.Hour {
+		t.Errorf("WARREN_MAX_LIFETIME=2h: maxLifetime = %s, %v", c.maxLifetime, err)
+	}
+	if c, err := parseFlags(append(append([]string{}, base...), "--max-lifetime=3h")); err != nil || c.maxLifetime != 3*time.Hour {
+		t.Errorf("WARREN_MAX_LIFETIME=2h and --max-lifetime=3h: maxLifetime = %s, %v, want 3h", c.maxLifetime, err)
+	}
+	for _, value := range []string{"30s", "-1h", "7d"} {
+		t.Setenv("WARREN_MAX_LIFETIME", value)
+		if _, err := parseFlags(base); err == nil {
+			t.Errorf("WARREN_MAX_LIFETIME=%s: parseFlags gave no error", value)
+		}
+	}
+}
+
+// shortLifetimeRecords returns the warnings of warnShortLifetime for a
+// policy file and the two flag values.
+func shortLifetimeRecords(t *testing.T, file string, idleTimeout, maxLifetime time.Duration) []map[string]any {
+	t.Helper()
+	set, err := policy.Parse([]byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	warnShortLifetime(slog.New(slog.NewJSONHandler(&out, nil)), set.List(), idleTimeout, maxLifetime)
+	return records(t, &out, shortLifetimeText)
+}
+
+const shortLifetimeText = "the maximum lifetime of a policy is less than its idle time. The idle time never applies."
+
+// records returns the JSON log records with the message msg.
+func records(t *testing.T, r io.Reader, msg string) []map[string]any {
+	t.Helper()
+	var list []map[string]any
+	dec := json.NewDecoder(r)
+	for dec.More() {
+		var rec map[string]any
+		if err := dec.Decode(&rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec["msg"] == msg {
+			list = append(list, rec)
+		}
+	}
+	return list
+}
+
+func TestShortLifetimeWarning(t *testing.T) {
+	const idle = 30 * time.Minute
+	list := shortLifetimeRecords(t, "policies:\n  - {id: a, name: A, scope: user, maxLifetime: 10m, idleTimeout: 30m}\n  - {id: b, name: B, scope: user}\n", idle, 0)
+	if len(list) != 1 || list[0]["policy"] != "a" || list[0]["maxLifetime"] != "10m0s" || list[0]["idleTimeout"] != "30m0s" || list[0]["level"] != "WARN" {
+		t.Errorf("maxLifetime 10m, idleTimeout 30m: records %v, want one warning for the policy a", list)
+	}
+	// A value in effect can come from a flag.
+	if list := shortLifetimeRecords(t, "policies:\n  - {id: a, name: A, scope: user, maxLifetime: 10m}\n", idle, 0); len(list) != 1 || list[0]["policy"] != "a" {
+		t.Errorf("maxLifetime 10m and the default idle time: records %v, want one warning", list)
+	}
+	if list := shortLifetimeRecords(t, "policies:\n  - {id: a, name: A, scope: user, idleTimeout: 2h}\n", idle, time.Hour); len(list) != 1 || list[0]["policy"] != "a" {
+		t.Errorf("idleTimeout 2h and --max-lifetime=1h: records %v, want one warning", list)
+	}
+	// A value in the defaults applies.
+	if list := shortLifetimeRecords(t, "defaults: {maxLifetime: 10m}\npolicies:\n  - {id: a, name: A, scope: user}\n", idle, 0); len(list) != 1 {
+		t.Errorf("defaults.maxLifetime 10m: records %v, want one warning", list)
+	}
+	for name, c := range map[string]struct {
+		file        string
+		maxLifetime time.Duration
+	}{
+		"default configuration": {"policies:\n  - {id: a, name: A, scope: user}\n", 0},
+		"maxLifetime 0":         {"policies:\n  - {id: a, name: A, scope: user, maxLifetime: 0}\n", time.Minute},
+		"idleTimeout 0":         {"policies:\n  - {id: a, name: A, scope: user, idleTimeout: 0, maxLifetime: 10m}\n", 0},
+		"longer maxLifetime":    {"policies:\n  - {id: a, name: A, scope: user, maxLifetime: 1h, idleTimeout: 30m}\n", 0},
+		"same times":            {"policies:\n  - {id: a, name: A, scope: user, maxLifetime: 30m}\n", 0},
+	} {
+		if list := shortLifetimeRecords(t, c.file, idle, c.maxLifetime); len(list) != 0 {
+			t.Errorf("%s: records %v, want no warning", name, list)
+		}
+	}
+}
+
+// After a change of the policy file, watchPolicies writes the warnings of
+// the new file.
+func TestWatchPoliciesWarnsShortLifetime(t *testing.T) {
+	old := reloadInterval
+	reloadInterval = 10 * time.Millisecond
+	defer func() { reloadInterval = old }()
+
+	path := filepath.Join(t.TempDir(), "policies.yaml")
+	first := "policies:\n  - {id: a, name: A, scope: user}\n"
+	if err := os.WriteFile(path, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set, err := policy.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := policy.NewStore(set)
+	out := &syncBuffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, 30*time.Minute, time.Hour, slog.New(slog.NewJSONHandler(out, nil)))
+	}()
+	second := "policies:\n  - {id: a, name: A, scope: user}\n  - {id: b, name: B, scope: user, maxLifetime: 10m}\n"
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := store.Get("b"); ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	list := records(t, strings.NewReader(out.String()), shortLifetimeText)
+	if len(list) != 1 || list[0]["policy"] != "b" {
+		t.Errorf("records %v, want one warning for the policy b", list)
+	}
+}
+
+// syncBuffer is a buffer that two goroutines can use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// fakeDrainer records the context of the Drain call. It returns the error
+// of the context at its end, or nil at once.
+type fakeDrainer struct {
+	wait     bool
+	deadline time.Time
+	calls    int
+}
+
+func (f *fakeDrainer) Drain(ctx context.Context) error {
+	f.calls++
+	f.deadline, _ = ctx.Deadline()
+	if !f.wait {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// drainResets calls Drain with a context that ends after the wait. The
+// channel closes after the return of Drain. A Drain that does not end in
+// that time gives a warning.
+func TestDrainResets(t *testing.T) {
+	const text = "some scheduled resets did not complete in time"
+	for _, wait := range []bool{false, true} {
+		var out syncBuffer
+		d := &fakeDrainer{wait: wait}
+		start := time.Now()
+		select {
+		case <-drainResets(d, 50*time.Millisecond, slog.New(slog.NewJSONHandler(&out, nil))):
+		case <-time.After(10 * time.Second):
+			t.Fatal("the channel did not close")
+		}
+		if d.calls != 1 {
+			t.Errorf("Drain calls = %d, want 1", d.calls)
+		}
+		if d.deadline.Before(start.Add(50*time.Millisecond)) || d.deadline.After(time.Now().Add(50*time.Millisecond)) {
+			t.Errorf("deadline of the context = %s after the call, want 50ms", d.deadline.Sub(start))
+		}
+		list := records(t, strings.NewReader(out.String()), text)
+		if wait && (len(list) != 1 || list[0]["level"] != "WARN") {
+			t.Errorf("Drain with an error: records %v, want one warning", list)
+		}
+		if !wait && len(list) != 0 {
+			t.Errorf("Drain with no error: records %v, want no warning", list)
+		}
+	}
+	if resetDrainWait != 45*time.Second {
+		t.Errorf("resetDrainWait = %s, want 45s", resetDrainWait)
+	}
+}
+
+// The help text of --volume-delete-delay names the scheduled reset.
+func TestVolumeDeleteDelayHelp(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	_, err = parseFlags([]string{"-h"})
+	os.Stderr = old
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	_ = r.Close()
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseFlags(-h) error = %v, want flag.ErrHelp", err)
+	}
+	const want = "after a start of warren and after a change of the policy file, delete no volume and do no scheduled reset for this time"
+	if !strings.Contains(string(out), "-volume-delete-delay duration\n    \t"+want+" (default ") {
+		t.Errorf("help text:\n%s\nwant the text %q for --volume-delete-delay", out, want)
 	}
 }

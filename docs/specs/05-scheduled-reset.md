@@ -1,6 +1,6 @@
 # Specification 05: scheduled reset
 
-Status: proposal. The owner of the project must approve it.
+Status: approved. The owner decided open items O1, O2, O3, O4, and O7 on 2026-11-28. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 7. The work is implemented, except two parts. The part for specification 01 is the key `timeout-minutes` of `e2e.yml`. The parts for specification 06 are the rules and the tests for the user templates (sections 3, 4.4, and 4.5).
 
 ## 1. Purpose
 
@@ -81,7 +81,7 @@ Rules for all values:
 
 Rules for one date and time:
 
-- The value has the form `YYYY-MM-DDThh:mm` or the form `YYYY-MM-DDThh:mm:ss`. After it comes nothing, `Z`, or an offset of the form `+hh:mm` or `-hh:mm`. The letters `T` and `Z` are upper-case letters.
+- The value has the form `YYYY-MM-DDThh:mm` or the form `YYYY-MM-DDThh:mm:ss`. After it comes nothing, `Z`, or an offset of the form `+hh:mm` or `-hh:mm`. The offset has the hours 00 to 23 and the minutes 00 to 59. The letters `T` and `Z` are upper-case letters.
 - Each other form is an error. Examples are a date with no time, a space in place of `T`, and a fraction of a second. More examples are the hour 24, and the offsets `+01` and `+0100`.
 - `time.Parse` accepts a fraction of a second that its layout does not have. Thus `Parse` examines the length and the characters of the value before it calls `time.Parse`.
 - A value with no offset is a local time in the time zone of `reset.timeZone`. A value with an offset or with `Z` is an exact time, and `reset.timeZone` has no effect.
@@ -314,6 +314,9 @@ type resetItem struct {
 	uid    types.UID // the UID of the due object
 	mark   string    // the value of its annotation reset-schedule
 	since  time.Time // the value of policiesSince() in the reaper run
+	// template is the label template of the object, for the warning and
+	// the error of section 4.3.4. The object can be gone at that time.
+	template string
 }
 ```
 
@@ -376,7 +379,11 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error
 ```
 
-`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time.
+`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time, with one exception:
+
+- While a scheduled reset of the sandbox holds `resetting`, `clear` with no entry waits for the end of that reset, as `startBy` waits after `errWait`. It then continues. The name of the sandbox in `resetActive` shows a scheduled reset.
+- A scheduled reset can hold `resetting` for a maximum of 70 seconds (section 4.3.4). Without the wait, the delete operation of a person gets an error in that time, and the scheduled reset then makes a new volume.
+- A different reset of the management API that is in progress still gives an error, as at this time.
 
 - `hadPod` is `true` when the pod loop of step 6 found a pod for which `usesVolume` returns `true`. `reapVolumes` uses the same rule for a volume in use.
 - `unusedSince` is the text of the annotation `unused-since` for the new volume. With an empty text, the new volume has no such annotation.
@@ -394,7 +401,7 @@ The worker calls the function `scheduledReset(ctx, item)`. For an entry of a vol
 | 5 | `remove`, before the first stop of a pod | Read the volume from the API server with `Get`. Return `errNotDue` if the volume is absent, if warren did not make it, or if `resetDue` is false. Return `errNotDue` if a pod of the sandbox has a deletion time. |
 | 6 | `remove`, the loop for the pods | Stop each pod of the sandbox for which `usesVolume` returns `true`, with the reason `scheduled_reset`. This includes a pod that started after the reaper run. Stop a pod that has its home directory in the pod only when `resetDue` is true for that pod with its own mark. If not, the pod continues, and `remove` does not wait for its end. `deletePod` gives the notice of specification 04, section 3.7. |
 | 7 | `remove`, the read before the delete request of the volume | Call `resetDue` again for the volume of this read. Return `errNotDue` if it is false. A volume that is in deletion at this read is not the work of this reset (C3). |
-| 8 | `remove`, the delete request of the volume | The request has the UID and the resource version of the read of step 7. On a conflict, do step 7 again. If the volume is absent, return `errNotDue`. After a successful request, write the record and the metric of section 4.7 with the time `D` of step 7. |
+| 8 | `remove`, the delete request of the volume | The request has the UID and the resource version of the read of step 7. On a conflict, do step 7 again. If the volume is absent, return `errNotDue`. After a successful request, write the record and the metric of section 4.7 with the time `D` of step 7. On a different error, read the volume again: the API server can delete the volume and still give an error. If the volume is absent, in deletion, or has a different UID, the request deleted it, and the reset continues as after a successful request. If not, or if the read gives an error, the entry fails. |
 | 9 | `remove` and `emptyVolume` | Wait for the removal of the old volume. Make the new volume. No examination comes after step 8: the reset must then complete (section 4.3.4). |
 
 A pod that has its home directory in the pod, in step 6:
@@ -467,7 +474,7 @@ Each entry ends with one of these results:
 |---|---|---|---|
 | `done` | The reset is complete. | The audit records of section 4.7. | The failure record of the sandbox goes away. |
 | `dropped` | The error is `errNotDue`. Or `Drain` ended the context before the delete request of the volume (section 4.3.5). | One debug record with the sandbox name. | Nothing. The next reaper run applies the rules again. |
-| `failed`, no file deleted | `Config.ResetPodWait` came to its end. Or Kubernetes gave an error for the stop of a pod, for the read of the volume, or for the delete request. Or step 2 found an error. | One warning: `a scheduled reset did not complete. No file was deleted. Warren tries again.` The fields are `sandbox`, `template`, `error`, `failures`, and `wait`. | The failure record of the sandbox gets one more failure. The mark stays, thus the sandbox stays due. |
+| `failed`, no file deleted | `Config.ResetPodWait` came to its end. Or Kubernetes gave an error for the stop of a pod, for the read of the volume, or for the delete request, and the volume stays (step 8). Or step 2 found an error. | One warning: `a scheduled reset did not complete. No file was deleted. Warren tries again.` The fields are `sandbox`, `template`, `error`, `failures`, and `wait`. | The failure record of the sandbox gets one more failure. The mark stays, thus the sandbox stays due. |
 | `failed`, files deleted | The error wraps `errAfterDelete`: Kubernetes did not remove the old volume or did not make the new volume before the limit. | One error: `a scheduled reset deleted the files, but warren cannot make the empty volume. The sandbox is not in the instance list.` The fields are `sandbox`, `template`, and `error`. | No second try is possible. No object has the record of the sandbox. |
 
 The failure record:
@@ -758,6 +765,8 @@ The simulated API server examines the resource version of a volume (`strictVolum
 | Two managers find one sandbox due. The result is one reset. A file that the user writes to the new volume stays after the second manager ends its entry. | Section 4.3.2, R4 |
 | The annotation `unused-since` of the volume changes between step 7 and step 8: the delete request gets a conflict, and the second request deletes the volume. | Section 4.3.2, step 8 |
 | The annotation `reset-schedule` of the volume changes between step 5 and step 7: the volume stays. | Section 4.3.2, C4 |
+| The delete request of the volume gives an error, and the API server deleted the volume: the log has the audit record, the new volume is there, and the result is `done`. The delete request gives an error, and the volume stays: the result is `failed` with no file deleted. | Section 4.3.2, step 8 |
+| The delete operation of the management API during a scheduled reset waits for the end of that reset. It then deletes the sandbox, and the sandbox is not in the instance list. | Section 4.3.2: the exception for `clear` |
 | An administrator removes the schedule while 20 sandboxes are in the queue: no more reset starts, and the marks go away in the next run. | R5, C2 |
 | An administrator changes the schedule while sandboxes are in the queue: no more reset starts, and each volume gets a new mark. | R5, C2 |
 | A different change of the policy file while sandboxes are in the queue: no more reset starts. After the delete delay, the reaper adds the sandboxes again, and warren resets them. | R8, C2 |

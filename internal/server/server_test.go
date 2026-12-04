@@ -1,15 +1,19 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"github.com/coderpunch/warren/internal/api"
 	"github.com/coderpunch/warren/internal/auth"
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/proxy"
 	"github.com/coderpunch/warren/internal/scope"
@@ -41,6 +46,26 @@ type fakeTerminal struct {
 	// openAPI is the document that the terminal sends. The default is
 	// hostileOpenAPI.
 	openAPI string
+	// hook, if not nil, is called for the request path "/openapi.json" and
+	// for the WebSocket message "stopclose".
+	hook func()
+	// written counts the bytes that the WebSocket route "flood" wrote.
+	written atomic.Int64
+}
+
+func (f *fakeTerminal) setHook(hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hook = hook
+}
+
+func (f *fakeTerminal) callHook() {
+	f.mu.Lock()
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 }
 
 func (f *fakeTerminal) setOpenAPI(doc string) {
@@ -140,6 +165,16 @@ func (f *fakeTerminal) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/openapi.json":
+		f.mu.Lock()
+		hook := f.hook
+		f.mu.Unlock()
+		if hook != nil {
+			// The sandbox stops in the read of its document.
+			hook()
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		f.mu.Lock()
 		doc := f.openAPI
@@ -188,6 +223,13 @@ func (f *fakeTerminal) handle(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(2 * time.Second):
 		}
 		io.WriteString(w, "second\n")
+	case "/slow":
+		// A request that takes a long time, with no response data.
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		io.WriteString(w, "late")
 	case "/files/upload":
 		body, _ := io.ReadAll(r.Body)
 		w.Write(body)
@@ -246,6 +288,16 @@ func (f *fakeTerminal) handleWS(w http.ResponseWriter, r *http.Request) {
 			websocket.FormatCloseMessage(4004, "gone"), time.Now().Add(time.Second))
 		return
 	}
+	if strings.Contains(r.URL.Path, "flood") {
+		// A sandbox that sends with no end. It stops when a write fails.
+		chunk := make([]byte, 64<<10)
+		for {
+			if err := conn.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
+				return
+			}
+			f.written.Add(int64(len(chunk)))
+		}
+	}
 	for {
 		mt, data, err := conn.ReadMessage()
 		if err != nil {
@@ -256,6 +308,28 @@ func (f *fakeTerminal) handleWS(w http.ResponseWriter, r *http.Request) {
 			f.mu.Lock()
 			f.wsClosed = append(f.wsClosed, code)
 			f.mu.Unlock()
+			return
+		}
+		switch text := string(data); {
+		case text == "break":
+			// The connection breaks with no close message.
+			conn.NetConn().Close()
+			return
+		case text == "stopclose":
+			// The backend decides the stop, and the sandbox closes with a
+			// code of its own.
+			f.callHook()
+			_ = conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(4004, "gone"), time.Now().Add(time.Second))
+			return
+		case strings.HasPrefix(text, "close:"):
+			// The sandbox closes with the code and the text of the message.
+			var code int
+			var reason string
+			if _, err := fmt.Sscanf(text, "close:%d:%s", &code, &reason); err == nil {
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(code, strings.ReplaceAll(reason, "_", " ")), time.Now().Add(time.Second))
+			}
 			return
 		}
 		if err := conn.WriteMessage(mt, append([]byte("echo:"), data...)); err != nil {
@@ -275,19 +349,101 @@ type mapBackend struct {
 	block chan struct{}
 	// errors has the error that Acquire returns for a sandbox name.
 	errors map[string]error
+	// leases has the open leases.
+	leases map[*mapLease]bool
 }
 
 type mapLease struct {
 	m      *mapBackend
+	name   string
 	target backend.Target
+	done   chan struct{}
+	// cause, stopped, calledNotified, and notifiedAt are guarded by m.mu.
+	cause   string
+	stopped bool
+	// calledNotified is true after a call of Notified. Release does not
+	// set it.
+	calledNotified bool
+	// notified closes at the first call of Notified or Release.
+	// notifiedAt is the time of that call.
+	notified    chan struct{}
+	notifiedAt  time.Time
+	notifyOnce  sync.Once
+	releaseOnce sync.Once
 }
 
 func (l *mapLease) Target() backend.Target { return l.target }
-func (l *mapLease) Release() {
+func (l *mapLease) Done() <-chan struct{}  { return l.done }
+
+func (l *mapLease) Cause() string {
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
-	l.m.open--
-	l.m.released++
+	return l.cause
+}
+
+func (l *mapLease) Notified() {
+	l.m.mu.Lock()
+	l.calledNotified = true
+	l.m.mu.Unlock()
+	l.notify()
+}
+
+func (l *mapLease) notify() {
+	l.notifyOnce.Do(func() {
+		l.m.mu.Lock()
+		l.notifiedAt = time.Now()
+		l.m.mu.Unlock()
+		close(l.notified)
+	})
+}
+
+func (l *mapLease) Release() {
+	l.notify()
+	l.releaseOnce.Do(func() {
+		l.m.mu.Lock()
+		defer l.m.mu.Unlock()
+		l.m.open--
+		l.m.released++
+		delete(l.m.leases, l)
+	})
+}
+
+// stop closes Done of each open lease of a sandbox, with a text, as the
+// manager does before it stops a pod. It returns these leases.
+func (m *mapBackend) stop(name, cause string) []*mapLease {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*mapLease
+	for l := range m.leases {
+		if l.name != name || l.stopped {
+			continue
+		}
+		l.cause, l.stopped = cause, true
+		close(l.done)
+		out = append(out, l)
+	}
+	return out
+}
+
+// leasesOf returns the open leases of a sandbox.
+func (m *mapBackend) leasesOf(name string) []*mapLease {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*mapLease
+	for l := range m.leases {
+		if l.name == name {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// notifiedTime returns the time of the first call of Notified or Release,
+// or the zero time. called is true if Notified was called.
+func (l *mapLease) notifiedTime() (at time.Time, called bool) {
+	l.m.mu.Lock()
+	defer l.m.mu.Unlock()
+	return l.notifiedAt, l.calledNotified
 }
 
 func (m *mapBackend) Acquire(ctx context.Context, req backend.Request) (backend.Lease, error) {
@@ -310,10 +466,15 @@ func (m *mapBackend) Acquire(ctx context.Context, req backend.Request) (backend.
 	if !ok {
 		return nil, backend.ErrNotReady
 	}
+	l := &mapLease{m: m, name: req.Ref.Name(), target: t, done: make(chan struct{}), notified: make(chan struct{})}
 	m.mu.Lock()
 	m.open++
+	if m.leases == nil {
+		m.leases = map[*mapLease]bool{}
+	}
+	m.leases[l] = true
 	m.mu.Unlock()
-	return &mapLease{m: m, target: t}, nil
+	return l, nil
 }
 
 func (m *mapBackend) callCount() int {
@@ -1079,4 +1240,514 @@ func TestWebSocketUsersGetDifferentSandboxes(t *testing.T) {
 	if got := e.alice.last().Header.Get("X-User-Id"); got != "alice" {
 		t.Errorf("X-User-Id for the sandbox = %q", got)
 	}
+}
+
+// --- Notice before a stop ---
+
+// stopText is a text of the cause of a stop, as the manager gives it.
+const stopText = "The terminal restarts: maximum lifetime"
+
+func sandboxName(user string) string {
+	return scope.Ref{TemplateID: "personal", Kind: scope.KindUser, Value: user}.Name()
+}
+
+// closeOf reads until the close message, and returns its code and text.
+func closeOf(t *testing.T, conn *websocket.Conn) (int, string) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, _, err := conn.ReadMessage()
+		if err == nil {
+			continue
+		}
+		if ce, ok := err.(*websocket.CloseError); ok {
+			return ce.Code, ce.Text
+		}
+		t.Fatalf("no close message: %v", err)
+	}
+}
+
+// oneLease waits until a sandbox has one open lease, and returns it.
+func (e *env) oneLease(name string) *mapLease {
+	e.t.Helper()
+	waitFor(e.t, "lease of "+name, func() bool { return len(e.resolver.leasesOf(name)) == 1 })
+	return e.resolver.leasesOf(name)[0]
+}
+
+// echoSocket opens an authenticated WebSocket of alice and waits until the
+// relay operates.
+func (e *env) echoSocket(t *testing.T, path string) *websocket.Conn {
+	t.Helper()
+	conn := e.authenticatedSocket(t, path, "alice")
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, data, err := conn.ReadMessage(); err != nil || string(data) != "echo:ping" {
+		t.Fatalf("echo = %q, %v", data, err)
+	}
+	return conn
+}
+
+func (e *env) waitLog(what, text string) {
+	e.t.Helper()
+	waitFor(e.t, what, func() bool { return strings.Contains(e.logs.String(), text) })
+}
+
+func metricsOf(m *metrics.Metrics) string {
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	return rec.Body.String()
+}
+
+// On Done, the client of a relay gets the code 1012 and the text of the
+// cause, and the sandbox gets the code 1001.
+func TestWebSocketNoticeOnDone(t *testing.T) {
+	e := newEnv(t)
+	conn := e.echoSocket(t, "/events")
+	l := e.oneLease(sandboxName("alice"))
+	e.resolver.stop(sandboxName("alice"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	waitFor(t, "close code of the sandbox", func() bool {
+		e.alice.mu.Lock()
+		defer e.alice.mu.Unlock()
+		return len(e.alice.wsClosed) == 1 && e.alice.wsClosed[0] == websocket.CloseGoingAway
+	})
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the relay did not call Notified")
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+}
+
+// A relay whose sandbox does not answer the close message: Notified comes
+// immediately after the write to the client, before the close wait.
+func TestWebSocketNoticeWithASandboxThatDoesNotAnswer(t *testing.T) {
+	e := newEnv(t)
+	conn := e.authenticatedSocket(t, "/execute/stall/status", "alice")
+	l := e.oneLease(sandboxName("alice"))
+	waitFor(t, "first message at the sandbox", func() bool {
+		e.alice.mu.Lock()
+		defer e.alice.mu.Unlock()
+		return len(e.alice.wsFirst) == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	e.resolver.stop(sandboxName("alice"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	waitFor(t, "Notified", func() bool { at, _ := l.notifiedTime(); return !at.IsZero() })
+	at, called := l.notifiedTime()
+	if !called || at.Sub(start) > time.Second {
+		t.Errorf("Notified called = %v, %v after Done; want a call before the close wait", called, at.Sub(start))
+	}
+}
+
+// A relay whose client does not read: Notified comes only after the write
+// to the client returns.
+func TestWebSocketNoticeWithAClientThatDoesNotRead(t *testing.T) {
+	e := newEnv(t)
+	e.authenticatedSocket(t, "/execute/flood/status", "alice")
+	l := e.oneLease(sandboxName("alice"))
+	// Wait until the relay waits in a write to the client.
+	last, same := int64(-1), 0
+	waitFor(t, "full buffers", func() bool {
+		n := e.alice.written.Load()
+		if n > 0 && n == last {
+			same++
+		} else {
+			same = 0
+		}
+		last = n
+		time.Sleep(100 * time.Millisecond)
+		return same >= 3
+	})
+	start := time.Now()
+	e.resolver.stop(sandboxName("alice"), stopText)
+	waitFor(t, "Notified", func() bool { at, _ := l.notifiedTime(); return !at.IsZero() })
+	at, called := l.notifiedTime()
+	// The write of the close message waits for the write that is in
+	// progress, for a maximum of 3 seconds.
+	if !called || at.Sub(start) < 2*time.Second {
+		t.Errorf("Notified called = %v, %v after Done; want a call after the write to the client", called, at.Sub(start))
+	}
+}
+
+// Done closes, and immediately after that the sandbox closes with a code of
+// its own: the client gets the code 1012 and the text, and not the code of
+// the sandbox. The relay sees Done first. The test of a relay whose sandbox
+// side stops first while Done is closed is in internal/proxy: only a test in
+// that package can make the two events ready before finish selects.
+func TestWebSocketDoneBeforeTheCloseOfTheSandbox(t *testing.T) {
+	e := newEnv(t)
+	conn := e.echoSocket(t, "/events")
+	l := e.oneLease(sandboxName("alice"))
+	// The sandbox closes with the code 4004 immediately after Done closed.
+	e.alice.setHook(func() { e.resolver.stop(sandboxName("alice"), stopText) })
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("stopclose")); err != nil {
+		t.Fatal(err)
+	}
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the relay did not call Notified")
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+}
+
+// The connection to the sandbox breaks, and Done closes 200 milliseconds
+// later: the client gets the code 1012 and the text. With no Done, the
+// client gets the code 1011 after 1 second.
+func TestWebSocketBrokenSandboxConnection(t *testing.T) {
+	e := newEnv(t)
+	conn := e.echoSocket(t, "/events")
+	l := e.oneLease(sandboxName("alice"))
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("break")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	e.resolver.stop(sandboxName("alice"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the relay did not call Notified")
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+
+	conn = e.echoSocket(t, "/events")
+	start := time.Now()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("break")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := closeOf(t, conn); code != websocket.CloseInternalServerErr {
+		t.Errorf("close with no Done = %d, want 1011", code)
+	}
+	if d := time.Since(start); d < 900*time.Millisecond || d > 3*time.Second {
+		t.Errorf("the code 1011 came after %v, want 1 second", d)
+	}
+}
+
+// wsSandbox is a sandbox that accepts each WebSocket. After each upgrade it
+// sends a value on accepted. Then it reads until the connection stops.
+func wsSandbox(t *testing.T, accepted chan<- struct{}) backend.Target {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := fakeUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		accepted <- struct{}{}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	return backend.Target{URL: u, APIKey: "pod-key-raw"}
+}
+
+// wait waits for a value of a channel.
+func wait[T any](t *testing.T, what string, ch <-chan T) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout: %s", what)
+	}
+}
+
+// The connection to the sandbox stops in the handshake with no HTTP reply,
+// and Done closes 200 milliseconds later: the client gets the code 1012 and
+// the text, and the metric has the kind stopped. With no Done, the client
+// gets the code 1011 after 1 second, and the metric has the kind upstream.
+func TestWebSocketHandshakeBreaksBeforeDone(t *testing.T) {
+	m := metrics.New("test")
+	e := newEnvWith(t, func(o *proxy.Options) { o.Metrics = m })
+	broken := make(chan struct{}, 2)
+	// The sandbox reads the upgrade request, and closes the connection
+	// with no reply.
+	e.useTarget("raw", rawSandbox(t, func(net.Conn) { broken <- struct{}{} }))
+	conn := e.authenticatedSocket(t, "/events", "raw")
+	l := e.oneLease(sandboxName("raw"))
+	wait(t, "handshake at the sandbox", broken)
+	time.Sleep(200 * time.Millisecond)
+	e.resolver.stop(sandboxName("raw"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the handler did not call Notified")
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+	text := metricsOf(m)
+	if !strings.Contains(text, `warren_proxy_errors_total{kind="stopped"} 1`) || strings.Contains(text, `kind="upstream"`) {
+		t.Errorf("the metric has not the kind stopped only:\n%s", text)
+	}
+
+	conn = e.authenticatedSocket(t, "/events", "raw")
+	wait(t, "handshake at the sandbox", broken)
+	start := time.Now()
+	if code, _ := closeOf(t, conn); code != websocket.CloseInternalServerErr {
+		t.Errorf("close with no Done = %d, want 1011", code)
+	}
+	if d := time.Since(start); d < 900*time.Millisecond || d > 3*time.Second {
+		t.Errorf("the code 1011 came after %v, want 1 second", d)
+	}
+	if !strings.Contains(metricsOf(m), `warren_proxy_errors_total{kind="upstream"} 1`) {
+		t.Errorf("the metric has not the kind upstream:\n%s", metricsOf(m))
+	}
+}
+
+// The write of the first message to the sandbox fails, and Done closes 200
+// milliseconds later: the client gets the code 1012 and the text, and the
+// metric has the kind stopped. A write time of 1 nanosecond makes each
+// write to the sandbox fail.
+func TestWebSocketFirstMessageFailsBeforeDone(t *testing.T) {
+	m := metrics.New("test")
+	e := newEnvWith(t, func(o *proxy.Options) {
+		o.Metrics = m
+		o.WriteTimeout = time.Nanosecond
+	})
+	accepted := make(chan struct{}, 1)
+	e.useTarget("raw", wsSandbox(t, accepted))
+	conn := e.authenticatedSocket(t, "/events", "raw")
+	l := e.oneLease(sandboxName("raw"))
+	wait(t, "upgrade at the sandbox", accepted)
+	time.Sleep(200 * time.Millisecond)
+	e.resolver.stop(sandboxName("raw"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the handler did not call Notified")
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+	text := metricsOf(m)
+	if !strings.Contains(text, `warren_proxy_errors_total{kind="stopped"} 1`) || strings.Contains(text, `kind="upstream"`) {
+		t.Errorf("the metric has not the kind stopped only:\n%s", text)
+	}
+}
+
+// A write of the relay to the sandbox fails, and Done closes 200
+// milliseconds later. The relay waits for Done after the failed write: the
+// client gets the code 1012 and the text when Done closes, and not at the
+// end of the wait of 1 second.
+func TestWebSocketFailedWriteToTheSandboxBeforeDone(t *testing.T) {
+	e := newEnvWith(t, func(o *proxy.Options) { o.WriteTimeout = time.Nanosecond })
+	accepted := make(chan struct{}, 1)
+	e.useTarget("raw", wsSandbox(t, accepted))
+	// A browser view route has no first message.
+	conn, _, err := e.dial("/browser/view/sid/tok/ws", "raw", http.Header{"Authorization": {"Bearer " + connectionKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	l := e.oneLease(sandboxName("raw"))
+	wait(t, "upgrade at the sandbox", accepted)
+	time.Sleep(100 * time.Millisecond)
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("input")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	e.resolver.stop(sandboxName("raw"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	at, called := l.notifiedTime()
+	if !called || at.Sub(start) > 500*time.Millisecond {
+		t.Errorf("Notified called = %v, %v after Done; want a call when Done closes", called, at.Sub(start))
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+}
+
+// A sandbox closes a WebSocket with the code 1012 and a text of its own,
+// and Done is open. The client gets that code and that text.
+func TestWebSocketSandboxCloseCodeWithDoneOpen(t *testing.T) {
+	e := newEnv(t)
+	conn := e.echoSocket(t, "/events")
+	l := e.oneLease(sandboxName("alice"))
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("close:1012:own_text")); err != nil {
+		t.Fatal(err)
+	}
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != "own text" {
+		t.Errorf("close = %d %q, want 1012 \"own text\"", code, text)
+	}
+	e.waitLog("audit record", `"detail":"closed by sandbox, code 1012"`)
+	if _, called := l.notifiedTime(); called {
+		t.Error("the relay called Notified with no Done")
+	}
+}
+
+// The sandbox does not complete the handshake, and Done closes: the client
+// gets the code 1012 and the text before the handshake limit. The metric
+// has the kind stopped.
+func TestWebSocketHandshakeStopsOnDone(t *testing.T) {
+	m := metrics.New("test")
+	e := newEnvWith(t, func(o *proxy.Options) { o.Metrics = m })
+	e.useTarget("raw", rawSandbox(t, func(conn net.Conn) {
+		// No answer. The read ends when warren closes the connection.
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	conn := e.authenticatedSocket(t, "/events", "raw")
+	l := e.oneLease(sandboxName("raw"))
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	e.resolver.stop(sandboxName("raw"), stopText)
+	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
+		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
+	}
+	at, called := l.notifiedTime()
+	if !called || at.Sub(start) > 2*time.Second {
+		t.Errorf("Notified called = %v, %v after Done; want a call before the handshake limit", called, at.Sub(start))
+	}
+	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
+	text := metricsOf(m)
+	if !strings.Contains(text, `warren_proxy_errors_total{kind="stopped"} 1`) || strings.Contains(text, `kind="upstream"`) {
+		t.Errorf("the metric has not the kind stopped only:\n%s", text)
+	}
+}
+
+// The handshake fails with the status 403 while Done is open: the client
+// gets the code 4004, as before.
+func TestWebSocketHandshakeRefusalWithDoneOpen(t *testing.T) {
+	m := metrics.New("test")
+	e := newEnvWith(t, func(o *proxy.Options) { o.Metrics = m })
+	conn := e.authenticatedSocket(t, "/api/terminals/unknown", "alice")
+	if code, _ := closeOf(t, conn); code != closeNotFoundCode {
+		t.Errorf("close = %d, want 4004", code)
+	}
+	if !strings.Contains(metricsOf(m), `warren_proxy_errors_total{kind="upstream"} 1`) {
+		t.Errorf("the metric has not the kind upstream:\n%s", metricsOf(m))
+	}
+}
+
+const closeNotFoundCode = 4004
+
+// sendRequest sends a request of alice in a goroutine.
+func (e *env) sendRequest(ctx context.Context, path string) <-chan *http.Response {
+	out := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, "GET", e.url+path, nil)
+		req.Header.Set("Authorization", "Bearer "+connectionKey)
+		req.Header.Set("X-User-Id", "alice")
+		req.Header.Set("X-Terminal-Template-Id", "personal")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			out <- nil
+			return
+		}
+		out <- resp
+	}()
+	return out
+}
+
+// waitPath waits until the terminal of alice got a request for a path.
+func (e *env) waitPath(path string) {
+	e.t.Helper()
+	waitFor(e.t, "request at the sandbox", func() bool {
+		for _, r := range e.alice.seen() {
+			if r.URL.Path == path {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// An HTTP request with no response data gets the status 503, the text, and
+// the header Retry-After on Done. It calls Notified.
+func TestHTTPRequestGetsTheNotice(t *testing.T) {
+	m := metrics.New("test")
+	e := newEnvWith(t, func(o *proxy.Options) { o.Metrics = m })
+	res := e.sendRequest(context.Background(), "/slow")
+	e.waitPath("/slow")
+	l := e.oneLease(sandboxName("alice"))
+	e.resolver.stop(sandboxName("alice"), stopText)
+	resp := <-res
+	if resp == nil {
+		t.Fatal("no response")
+	}
+	defer resp.Body.Close()
+	var msg map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "5" || msg["detail"] != stopText {
+		t.Errorf("reply = %d, Retry-After %q, %v; want 503, 5, and the text", resp.StatusCode, resp.Header.Get("Retry-After"), msg)
+	}
+	if _, called := l.notifiedTime(); !called {
+		t.Error("the request did not call Notified")
+	}
+	e.waitLog("audit record", `"status":503`)
+	if !strings.Contains(e.logs.String(), `"detail":"sandbox stopped: `+stopText+`"`) {
+		t.Errorf("the access record has not the detail:\n%s", e.logs)
+	}
+	if !strings.Contains(metricsOf(m), `warren_proxy_errors_total{kind="stopped"} 1`) {
+		t.Errorf("the metric has not the kind stopped:\n%s", metricsOf(m))
+	}
+}
+
+// An HTTP request whose client goes away while Done is open gets the status
+// 499 in the log, as before.
+func TestHTTPClientGoesAwayWithDoneOpen(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	res := e.sendRequest(ctx, "/slow")
+	e.waitPath("/slow")
+	cancel()
+	<-res
+	e.waitLog("access record", `"status":499`)
+	if !strings.Contains(e.logs.String(), `"detail":"client went away"`) || strings.Contains(e.logs.String(), "sandbox stopped") {
+		t.Errorf("the access record is not the record of a client that went away:\n%s", e.logs)
+	}
+}
+
+// An HTTP response is in progress on Done: the response stops, and the
+// client gets no second status.
+func TestHTTPResponseInProgressOnDone(t *testing.T) {
+	e := newEnv(t)
+	res := e.sendRequest(context.Background(), "/stream")
+	resp := <-res
+	if resp == nil {
+		t.Fatal("no response")
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	if line, err := br.ReadString('\n'); err != nil || line != "first\n" {
+		t.Fatalf("first line = %q, %v", line, err)
+	}
+	e.resolver.stop(sandboxName("alice"), stopText)
+	rest, err := io.ReadAll(br)
+	if err == nil {
+		t.Error("the response was complete after Done")
+	}
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(rest), "second") || strings.Contains(string(rest), stopText) {
+		t.Errorf("status = %d, rest of the body = %q", resp.StatusCode, rest)
+	}
+}
+
+// Done closes in the read of the document of the sandbox: the reply is the
+// complete tool list.
+func TestToolListWhenTheSandboxStops(t *testing.T) {
+	e := newEnv(t)
+	e.alice.setHook(func() { e.resolver.stop(sandboxName("alice"), stopText) })
+	resp := e.request("GET", "/openapi.json", "alice", nil)
+	var doc struct {
+		Paths map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(body(t, resp)), &doc); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, %v", resp.StatusCode, err)
+	}
+	if len(doc.Paths) < 10 || doc.Paths["/files/read"] == nil {
+		t.Errorf("the tool list has %d paths, want the complete list", len(doc.Paths))
+	}
+	waitFor(t, "release of the lease", func() bool { return e.resolver.openLeases() == 0 })
 }

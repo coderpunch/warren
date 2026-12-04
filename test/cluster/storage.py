@@ -1,6 +1,6 @@
 # Storage and policy checks for a warren deployment on the kind cluster of setup.sh.
 # Start this script with run.sh. The file README.md gives the procedure.
-import json, subprocess, sys, time, urllib.request, urllib.error
+import calendar, json, subprocess, sys, time, urllib.request, urllib.error
 
 NODE = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "warren-dev-control-plane"], capture_output=True, text=True).stdout.strip()
 W = f"http://{NODE}:30080"
@@ -17,6 +17,7 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def check(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + (" " + str(extra)[:300] if (not cond or extra) else ""), flush=True)
     if not cond: fails.append(name)
+    return cond
 
 def call(method, path, user="alice", body=None, template="personal", chat=None, timeout=70, key=KEY, base=W):
     h = {}
@@ -270,6 +271,124 @@ check("a request for the removed policy gets 404", s == 404, (s, b))
 check("warren stops the pod of the removed policy", wait("no_policy", lambda: not [x for x in items("pods") if ctx(x) == "default"], 90))
 check("warren keeps the volume of the removed policy", len(find(pvcs(), "default", "team")) == 1)
 kubectl("-n", "warren-sandboxes", "delete", "pvc", find(pvcs(), "default", "team")[0]["metadata"]["name"])
+
+# ---- scheduled reset (specification 05, section 6.3) ----
+# The policy "scheduled" has one date and time as its schedule: a schedule
+# has a maximum of one time in each hour. The user dave and the policy
+# "scheduled" are only for this part.
+SCHEDULED = "scheduled"
+DAVE = {"user_id": "dave", "chat_id": None, "model_id": None}
+
+def utc(text):
+    """The seconds of a UTC time in RFC 3339 form with Z, or None."""
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return None
+
+def dave_volumes():
+    return [x for x in find(pvcs(), "user:dave", SCHEDULED) if "deletionTimestamp" not in x["metadata"]]
+
+def mark(volume):
+    """The schedule text and the time of the mark of a volume."""
+    text, _, at = volume["metadata"]["annotations"].get(P + "reset-schedule", "").rpartition("|")
+    return text, utc(at)
+
+def records(log, msg):
+    """The JSON log records with the message msg."""
+    found = []
+    for line in log.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("msg") == msg:
+            found.append(r)
+    return found
+
+def scheduled_reset():
+    # Step 1: the time of the schedule is 8 minutes after now.
+    t = int(time.time()) + 8 * 60
+    T = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+    cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-test-policies", "-o", "json"))
+    text = cm["data"]["policies.yaml"].rstrip("\n") + "\n" + (
+        f"  - id: {SCHEDULED}\n"
+        "    name: Sandbox with a scheduled reset\n"
+        "    scope: user\n"
+        "    idleTimeout: 10m\n"
+        "    storage: {size: 100Mi}\n"
+        f'    reset: {{schedule: "{T}"}}\n')
+    patch = json.dumps({"data": {"policies.yaml": text}})
+    subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", "-n", "warren-system", "patch", "cm", "warren-test-policies", "--type=merge", "-p", patch], capture_output=True)
+    print(f"INFO the time of the schedule is {T}. Wait until warren reads the new policy file (up to 200 s)", flush=True)
+    if not check("S1 the policy with a schedule is a template", wait("reload", lambda: mgmt("GET", SCHEDULED)[0] == 200, 200)):
+        return
+
+    # Step 2: dave writes a file. The volume gets its mark at its creation.
+    s, out = run("echo old-data > /home/user/old.txt", user="dave", template=SCHEDULED)
+    v = dave_volumes()
+    if not check("S2 dave writes a file to a volume", s == 200 and len(v) == 1, (s, out, [x["metadata"]["name"] for x in v])):
+        return
+    name, old_uid = v[0]["metadata"]["name"], v[0]["metadata"]["uid"]
+
+    # Step 3: the mark has the schedule text and a time before the schedule.
+    old_mark = v[0]["metadata"]["annotations"].get(P + "reset-schedule")
+    text, at = mark(v[0])
+    check("S3 the volume has the mark of the schedule", text == T and at is not None, old_mark)
+    if not check("S3 the mark is before the time of the schedule", at is not None and at < t, "the mark came after the time of the schedule"):
+        return
+
+    # Step 4: a new warren process finds the mark of the previous process.
+    kubectl("-n", "warren-system", "rollout", "restart", "deploy/warren")
+    out = kubectl("-n", "warren-system", "rollout", "status", "deploy/warren", "--timeout=90s")
+    check("S4 the rollout is complete", "successfully rolled out" in out, out)
+    v = dave_volumes()
+    check("S4 the mark stays after a restart of warren", len(v) == 1 and v[0]["metadata"]["uid"] == old_uid and v[0]["metadata"]["annotations"].get(P + "reset-schedule") == old_mark, v and v[0]["metadata"]["annotations"])
+
+    # Step 5: the pod of dave operates at the time of the schedule.
+    if not check("S5 the preparation ended before the time of the schedule minus 30 seconds", time.time() < t - 30, "the preparation took too much time"):
+        return
+    time.sleep(max(0, t - 30 - time.time()))
+    s, out = run("echo before-reset", user="dave", template=SCHEDULED)
+    check("S5 the sandbox of dave operates before the reset", s == 200 and "before-reset" in out and len(find(pods(), "user:dave", SCHEDULED)) == 1, (s, out))
+
+    # Step 6: the volume is new.
+    print("INFO wait for the scheduled reset (up to 180 s after the time of the schedule)", flush=True)
+    new = lambda: [x for x in dave_volumes() if x["metadata"]["uid"] != old_uid]
+    if not check("S6 the scheduled reset replaces the volume", wait("reset", lambda: len(new()) == 1, max(1, t + 180 - time.time())), [(x["metadata"]["uid"], x["metadata"].get("deletionTimestamp")) for x in find(pvcs(), "user:dave", SCHEDULED)]):
+        return
+    nv = new()[0]
+    new_uid = nv["metadata"]["uid"]
+
+    # Step 7: the sandbox stays in the instance list as a stopped instance.
+    check("S7 the scheduled reset stopped the pod of dave", not [x for x in items("pods") if ctx(x) == "user:dave"])
+    s, _, b = mgmt("GET", SCHEDULED + "/instances")
+    inst = {i["context_id"]: i["status"] for i in json.loads(b)} if s == 200 else {}
+    check("S7 the instance stays in the list as stopped", inst.get("user:dave") == "stopped", (s, b))
+    check("S7 the new volume stays on the account of dave", nv["metadata"]["annotations"].get(P + "created-by") == "dave", nv["metadata"]["annotations"])
+    log = kubectl("-n", "warren-system", "logs", "deploy/warren")
+    deleted = [r for r in records(log, "volume deleted") if r.get("sandbox") == name and r.get("reason") == "scheduled_reset"]
+    check("S7 audit record of the deleted volume with the time of the schedule", len(deleted) == 1 and deleted[0].get("schedule_time") == T, deleted)
+    stopped = [r for r in records(log, "sandbox deleted") if r.get("sandbox") == name and r.get("reason") == "scheduled_reset"]
+    check("S7 audit record of the stopped pod", len(stopped) >= 1, log[-300:])
+
+    # Step 8: the home directory is empty.
+    s, out = run("ls -A /home/user; echo new-data > /home/user/new.txt", user="dave", template=SCHEDULED)
+    check("S8 after the scheduled reset, the old file is absent", s == 200 and "old.txt" not in out, (s, out))
+
+    # Step 9: one time of the schedule gives one reset.
+    print("INFO wait 70 s: no second reset", flush=True)
+    time.sleep(70)
+    s, out = run("cat /home/user/new.txt", user="dave", template=SCHEDULED)
+    v = dave_volumes()
+    at = mark(v[0])[1] if len(v) == 1 else None
+    check("S9 the volume of the reset stays, with a mark after the time of the schedule", len(v) == 1 and v[0]["metadata"]["uid"] == new_uid and at is not None and at > t, v and v[0]["metadata"]["annotations"])
+    check("S9 a file after the reset stays", s == 200 and "new-data" in out, (s, out))
+
+scheduled_reset()
+# Step 10.
+s, _, b = mgmt("DELETE", SCHEDULED + "/instance", DAVE)
+check("S10 delete the instance of dave", s == 200, (s, b))
 
 print("FAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

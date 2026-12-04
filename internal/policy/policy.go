@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/coderpunch/warren/internal/schedule"
 	"github.com/coderpunch/warren/internal/scope"
 )
 
@@ -57,7 +58,10 @@ type Spec struct {
 	Env map[string]string
 	// IdleTimeout is the time after which warren stops a sandbox that had
 	// no use. Nil means the default of warren. Zero means never.
-	IdleTimeout  *time.Duration
+	IdleTimeout *time.Duration
+	// MaxLifetime is the maximum age of a pod. Warren then stops the pod,
+	// also during use. Nil means the default of warren. Zero means never.
+	MaxLifetime  *time.Duration
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
 	// Network has the network connections that the sandbox can open.
@@ -72,6 +76,11 @@ type Spec struct {
 	// of the sandbox are then different user IDs on the node, and different
 	// for each sandbox. The cluster must support it. Nil means no.
 	UserNamespace *bool
+	// Reset is the schedule of the scheduled reset
+	// (docs/specs/05-scheduled-reset.md). Nil means that the file sets no
+	// key "reset". A policy with a nil schedule, or with the value "none",
+	// has no schedule.
+	Reset *schedule.Schedule
 }
 
 // EgressMode says which connections a sandbox can open by default.
@@ -322,6 +331,10 @@ func (s Spec) clone() Spec {
 		d := *s.IdleTimeout
 		out.IdleTimeout = &d
 	}
+	if s.MaxLifetime != nil {
+		d := *s.MaxLifetime
+		out.MaxLifetime = &d
+	}
 	out.NodeSelector = cloneMap(s.NodeSelector)
 	if s.Network.DNS != nil {
 		b := *s.Network.DNS
@@ -341,6 +354,10 @@ func (s Spec) clone() Spec {
 	if s.UserNamespace != nil {
 		b := *s.UserNamespace
 		out.UserNamespace = &b
+	}
+	if s.Reset != nil {
+		r := *s.Reset
+		out.Reset = &r
 	}
 	if s.Tolerations != nil {
 		out.Tolerations = make([]corev1.Toleration, len(s.Tolerations))
@@ -413,6 +430,9 @@ func (s *Spec) overlay(src Spec) {
 	if src.IdleTimeout != nil {
 		s.IdleTimeout = src.IdleTimeout
 	}
+	if src.MaxLifetime != nil {
+		s.MaxLifetime = src.MaxLifetime
+	}
 	if src.NodeSelector != nil {
 		s.NodeSelector = src.NodeSelector
 	}
@@ -443,6 +463,12 @@ func (s *Spec) overlay(src Spec) {
 	}
 	if src.UserNamespace != nil {
 		s.UserNamespace = src.UserNamespace
+	}
+	// The schedule and the time zone go together: a policy with the key
+	// "reset" replaces the two values of the defaults. A "none" schedule
+	// also replaces them, and turns the schedule of the defaults off.
+	if src.Reset != nil {
+		s.Reset = src.Reset
 	}
 }
 
@@ -573,6 +599,10 @@ func CPUText(q resource.Quantity) string {
 // the time to take its volume back.
 const MinRetention = time.Minute
 
+// MinMaxLifetime is the minimum maximum lifetime of a pod. The reaper runs
+// each 30 seconds, thus a smaller value has no exact effect.
+const MinMaxLifetime = time.Minute
+
 func (s Spec) validate() error {
 	if s.Image != "" && (len(s.Image) > 512 || !imagePattern.MatchString(s.Image)) {
 		return fmt.Errorf("image: %q is not an image reference", s.Image)
@@ -603,6 +633,9 @@ func (s Spec) validate() error {
 	}
 	if s.IdleTimeout != nil && *s.IdleTimeout < 0 {
 		return errors.New("idleTimeout is negative")
+	}
+	if s.MaxLifetime != nil && (*s.MaxLifetime < 0 || (*s.MaxLifetime != 0 && *s.MaxLifetime < MinMaxLifetime)) {
+		return fmt.Errorf("maxLifetime must be 0 (no maximum lifetime) or a minimum of %s", MinMaxLifetime)
 	}
 	for k, v := range s.NodeSelector {
 		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {

@@ -207,6 +207,9 @@
         "idleTimeout": {
           "$ref": "#/definitions/time"
         },
+        "maxLifetime": {
+          "$ref": "#/definitions/time"
+        },
         "startTimeout": {
           "description": "A Go duration with the units ms, s, m, and h, more than 0. 0 and 0s are not valid. null means the default of the binary.",
           "oneOf": [

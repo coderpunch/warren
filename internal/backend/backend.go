@@ -30,11 +30,23 @@ type Request struct {
 }
 
 // Lease is the permission to use a sandbox for one request or connection.
-// While a lease is open, the backend must not stop the sandbox.
+// While a lease is open, the backend must not stop the sandbox because it is
+// idle. Before each other stop, the backend closes Done.
 type Lease interface {
 	Target() Target
-	// Release ends the lease. The caller must call it one time.
+	// Release ends the lease. The caller must call it one time. Release
+	// also counts as Notified: a holder that ends has no client to tell.
 	Release()
+	// Done returns a channel that closes when the sandbox stops, or when the
+	// backend decides to stop it. The holder of the lease must then end its
+	// use of the sandbox.
+	Done() <-chan struct{}
+	// Cause returns a short text for the client. It is valid after Done
+	// closes. It has no data of a user and no name of a Kubernetes object.
+	Cause() string
+	// Notified tells the backend that the holder gave the notice to its
+	// client. The holder calls it one time, after Done closes.
+	Notified()
 }
 
 // Errors that a backend can return. The proxy changes them into an HTTP
@@ -68,8 +80,15 @@ type Static struct {
 
 type staticLease struct{ target Target }
 
-func (l staticLease) Target() Target { return l.target }
-func (staticLease) Release()         {}
+// never is a channel that never closes. The development backend never stops
+// its server.
+var never = make(chan struct{})
+
+func (l staticLease) Target() Target      { return l.target }
+func (staticLease) Release()              {}
+func (staticLease) Done() <-chan struct{} { return never }
+func (staticLease) Cause() string         { return "" }
+func (staticLease) Notified()             {}
 
 // Acquire returns a lease on the one server.
 func (s Static) Acquire(context.Context, Request) (Lease, error) {

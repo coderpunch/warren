@@ -19,7 +19,9 @@ func TestErrorsOfAPolicyHaveLineNumbers(t *testing.T) {
 		"chat with no end": {"policies:\n  - {id: a, name: A, scope: chat, storage: {type: persistent}}\n", "line 2"},
 		"request above a default limit": {
 			"defaults:\n  resources:\n    limits: {cpu: 1}\npolicies:\n  - id: a\n    name: A\n    scope: user\n    resources:\n      requests: {cpu: 2}\n", "line 5"},
-		"error in the defaults": {"defaults:\n  image: \"bad image\"\npolicies:\n  - {id: a, name: A, scope: user}\n", "line 2"},
+		"error in the defaults":  {"defaults:\n  image: \"bad image\"\npolicies:\n  - {id: a, name: A, scope: user}\n", "line 2"},
+		"reset with no schedule": {"policies:\n  - {id: a, name: A, scope: user}\n  - {id: b, name: B, scope: user, reset: {timeZone: UTC}}\n", "line 3"},
+		"reset in the defaults":  {"defaults:\n  image: x\n  reset: {schedule: \"0 4 * * 1\", timeZone: Local}\npolicies:\n  - {id: a, name: A, scope: user}\n", "line 3"},
 	}
 	for name, c := range cases {
 		_, err := Parse([]byte(c.file))

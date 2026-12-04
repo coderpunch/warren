@@ -96,6 +96,7 @@ func newTestEnv(t *testing.T, mod func(*Config)) *testEnv {
 	e.client.PrependReactor("create", "networkpolicies", stamp)
 	e.strictVolumes()
 	e.strictNetworkPolicies()
+	e.strictPodPatches()
 
 	cfg := Config{
 		Client:    e.client,
@@ -110,9 +111,11 @@ func newTestEnv(t *testing.T, mod func(*Config)) *testEnv {
 		CanaryPause:  5 * time.Millisecond,
 		IdleTimeout:  30 * time.Minute,
 		StartTimeout: 5 * time.Minute,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Now:          e.clock.Now,
-		Port:         18000,
+		// The wait for the notice uses real time.
+		NoticeWait: 20 * time.Millisecond,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:        e.clock.Now,
+		Port:       18000,
 		Verify: func(_ context.Context, target backend.Target) error {
 			e.mu.Lock()
 			defer e.mu.Unlock()
@@ -133,14 +136,26 @@ func newTestEnv(t *testing.T, mod func(*Config)) *testEnv {
 
 func (e *testEnv) newManager(cfg Config) *Manager {
 	e.t.Helper()
+	return e.startManager(cfg, true)
+}
+
+// startManager makes a manager as newManager does. With workers false, the
+// manager has no workers of the scheduled resets: its queue keeps each entry
+// until the test calls startResetWorkers.
+func (e *testEnv) startManager(cfg Config, workers bool) *Manager {
+	e.t.Helper()
 	m, err := New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.t.Cleanup(cancel)
-	// Run the pod cache, but not the reaper timer. The tests call Reap.
+	// Run the pod cache and the workers of the scheduled resets, but not
+	// the reaper timer. The tests call Reap.
 	m.factory.Start(ctx.Done())
+	if workers {
+		m.startResetWorkers(ctx)
+	}
 	// Run makes the network policy of the namespace before the first start.
 	if err := m.ensureDefaultDeny(ctx); err != nil {
 		e.t.Fatal(err)

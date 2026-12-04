@@ -1,10 +1,10 @@
 #!/bin/bash
 # Build warren, put it into the cluster of setup.sh, install it with the Helm
 # chart, and do the cluster checks.
-# Use: run.sh [isolation] [storage] [lifecycle] [chart]   (default: all four)
+# Use: run.sh [isolation] [storage] [lifecycle] [lifetime] [chart]   (default: all five)
 # Set WARREN_IMAGE to use a warren image that Docker already has.
-# Necessary programs: docker, kind, Helm 4, python3. The checks lifecycle and
-# chart also need the Python package "websockets".
+# Necessary programs: docker, kind, Helm 4, python3. The checks lifecycle,
+# lifetime, and chart also need the Python package "websockets".
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -14,7 +14,7 @@ PYTHON="${PYTHON:-python3}"
 TERMINAL=ghcr.io/open-webui/open-terminal:0.18.1
 CHART=../../deploy/helm/warren
 checks=("$@")
-[ ${#checks[@]} -eq 0 ] && checks=(isolation storage lifecycle chart)
+[ ${#checks[@]} -eq 0 ] && checks=(isolation storage lifecycle lifetime chart)
 
 # The chart needs Helm 4.0 or later.
 helm_version="$(helm version --template '{{.Version}}' 2>/dev/null)"
@@ -51,7 +51,7 @@ deploy() {
   $K -n warren-sandboxes delete pods,pvc --all --wait=true --timeout=120s >/dev/null 2>&1 </dev/null
   $K get namespace warren-system >/dev/null 2>&1 </dev/null || $K create namespace warren-system >/dev/null </dev/null || exit 1
   # The policy file is in a ConfigMap that Helm does not own. The checks
-  # storage and isolation change it.
+  # storage, isolation, and lifetime change it.
   "$PYTHON" -c 'import json, sys; print(json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
     "metadata": {"name": "warren-test-policies", "namespace": "warren-system"},
     "data": {"policies.yaml": open(sys.argv[1]).read()}}))' policies.yaml | $K apply -f - >/dev/null || exit 1
@@ -82,6 +82,9 @@ for check in "${checks[@]}"; do
   case "$check" in
     # The lifecycle check tests the sandbox limit of a user with a limit of 2.
     lifecycle) deploy --set limits.maxSandboxesPerUser=2 ;;
+    # The lifetime check adds a policy with a maximum lifetime of 2 minutes.
+    # The base values set no maximum lifetime.
+    lifetime) deploy ;;
     storage) deploy ;;
     # The address is the constant PUBLIC_BLOCKED of isolation.py.
     isolation) deploy --set limits.maxSandboxesPerUser=10 --set 'network.egressBlockedCIDRs={203.0.113.20/32}' ;;

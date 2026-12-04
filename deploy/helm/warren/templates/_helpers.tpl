@@ -98,7 +98,7 @@ defaults of the binary then apply.
 */}}
 {{- $limits := .Values.limits | default dict }}
 {{- $network := .Values.network | default dict }}
-{{- range $name, $variable := dict "idleTimeout" "WARREN_IDLE_TIMEOUT" "startTimeout" "WARREN_START_TIMEOUT" "volumeDeleteDelay" "WARREN_VOLUME_DELETE_DELAY" }}
+{{- range $name, $variable := dict "idleTimeout" "WARREN_IDLE_TIMEOUT" "maxLifetime" "WARREN_MAX_LIFETIME" "startTimeout" "WARREN_START_TIMEOUT" "volumeDeleteDelay" "WARREN_VOLUME_DELETE_DELAY" }}
 {{- $value := index $limits $name }}
 {{- if not (kindIs "invalid" $value) }}
 - name: {{ $variable }}

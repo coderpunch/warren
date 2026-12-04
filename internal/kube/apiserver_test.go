@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
@@ -190,6 +191,36 @@ func (e *testEnv) strictNetworkPolicies() {
 		np.ResourceVersion = cur.ResourceVersion
 		if !apiequality.Semantic.DeepEqual(np, cur) {
 			np.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
+		}
+		return false, nil, nil
+	})
+}
+
+var podResource = corev1.SchemeGroupVersion.WithResource("pods")
+
+// strictPodPatches makes the simulated API server do for the patch of a pod
+// what the API server of Kubernetes does, and what the simulated cluster of
+// client-go does not do: a patch whose metadata.uid is not the UID of the
+// pod gets the status 422. Without this rule, a test cannot find a patch
+// that marks a new pod with the same name.
+func (e *testEnv) strictPodPatches() {
+	e.client.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch := action.(k8stesting.PatchAction)
+		obj, err := e.client.Tracker().Get(podResource, testNamespace, patch.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		var change struct {
+			Metadata struct {
+				UID *string `json:"uid"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(patch.GetPatch(), &change); err != nil {
+			return true, nil, err
+		}
+		if uid := obj.(*corev1.Pod).UID; change.Metadata.UID != nil && types.UID(*change.Metadata.UID) != uid {
+			return true, nil, apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), patch.GetName(),
+				field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), *change.Metadata.UID, "field is immutable")})
 		}
 		return false, nil, nil
 	})

@@ -10,7 +10,8 @@ The checks are manual. The CI of this repository does not run them. They call wa
 | Script | Subject |
 |---|---|
 | `lifecycle.py` | The start, the stop, the idle time, and the limits of a sandbox. The authentication of each request. |
-| `storage.py` | Volumes, the policy file, the instance operations, the retention time, and the user list of a policy. |
+| `lifetime.py` | The maximum lifetime of a sandbox pod, and the notice to an open terminal before the stop. |
+| `storage.py` | Volumes, the policy file, the instance operations, the retention time, the user list of a policy, and the scheduled reset. |
 | `isolation.py` | The network rules of a sandbox, the security settings of the pod, and the separation between two users. |
 | `chart.py` | The Helm chart: the value `policies`, the network policy of warren, the version of the build, `helm upgrade` with and without a rollout, and `helm uninstall`. |
 
@@ -22,7 +23,7 @@ Each script prints one line for each check. A line starts with `PASS` or `FAIL`.
 - kind 0.33 or later
 - Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml`.
 - Python 3.10 or later
-- The Python package `websockets`, for `lifecycle.py` and `chart.py`
+- The Python package `websockets`, for `lifecycle.py`, `lifetime.py`, and `chart.py`
 - A network connection to `ghcr.io`, to `raw.githubusercontent.com`, and to the registry of the Calico images
 
 ## 3. Make the cluster
@@ -71,9 +72,10 @@ The script does these steps:
 | `isolation` | `limits.maxSandboxesPerUser=10`, and `network.egressBlockedCIDRs` with the address `PUBLIC_BLOCKED` of `isolation.py` |
 | `storage` | None |
 | `lifecycle` | `limits.maxSandboxesPerUser=2` |
+| `lifetime` | None |
 | `chart` | The file `values-chart.yaml` |
 
-With no argument, the script does the four checks in the sequence `isolation`, `storage`, `lifecycle`, `chart`.
+With no argument, the script does the five checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `chart`.
 The Helm commands run on your computer. The `kubectl` commands run in the node container.
 
 To do only some checks, give their names:
@@ -82,7 +84,7 @@ To do only some checks, give their names:
 test/cluster/run.sh isolation storage
 ```
 
-The checks `isolation`, `storage`, and `lifecycle` together take approximately 30 minutes. Most of that time is a wait for the end of an idle time or a retention time. The check `chart` takes some more minutes.
+The checks `isolation`, `storage`, and `lifecycle` together take approximately 40 minutes. Most of that time is a wait for the end of an idle time, a retention time, or the time of a reset schedule. The part of `storage` for the scheduled reset takes approximately 10 minutes. The checks `lifetime` and `chart` take some more minutes.
 
 To use a warren image that Docker already has, give its name. The script then does not build an image:
 
@@ -109,7 +111,9 @@ kind delete cluster --name warren-dev
 - The files of this directory are only for these checks. Do not use them for a real installation. [docs/install.md](../../docs/install.md) gives the installation.
 - `values.yaml` has the base values of the chart for all checks: short times, low limits, and the log level `debug`. It turns the network policy of warren off, because the checks connect from the host. The check `chart` turns it on.
 - `values-chart.yaml` has the values of the check `chart`. The chart then makes the policy ConfigMap from the value `policies`.
-- `policies.yaml` is the policy file of the other checks. It must keep exactly its five policies: `lifecycle.py` counts them, and `storage.py` and `isolation.py` find parts of its text.
+- `policies.yaml` is the policy file of the other checks. It must keep exactly its five policies: `lifecycle.py` counts them, and `storage.py`, `isolation.py`, and `lifetime.py` find parts of its text.
+- `lifetime.py` adds the policy `short-life` with `maxLifetime: 2m` to the ConfigMap, and uses the user `erin`. No other check uses that policy or that user. The base values set no maximum lifetime, thus no pod of a different check stops because of its age.
+- At its end, `storage.py` adds the policy `scheduled` to the ConfigMap, and uses the user `dave`. The schedule of the policy is one date and time, 8 minutes after the start of that part. No other check uses that policy or that user.
 - `key.yaml` has the Secret `warren-key` with a fixed connection key. The check programs have the same key in the constant `KEY`.
 - `nodeport.yaml` has the Service `warren-test` with the node ports 30080 and 30090. It is not a part of the chart.
 - After the check `chart`, the cluster has no release of warren. The next check installs warren again.

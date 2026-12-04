@@ -216,6 +216,7 @@ A second warren process can do its test at the same time, for example during a r
 While warren is not ready, it continues to stop idle sandboxes and to repair the network policies of the sandboxes that operate.
 The management API of warren still stops and deletes sandboxes. A start and a restart are not possible.
 Warren also refuses each new request to a sandbox, also when the sandbox operates. A terminal that is open stays open.
+There is one exception: a stop that warren decides also applies while warren is not ready, for example the maximum lifetime ([policies.md](policies.md), section 4.2). An open terminal of such a pod closes with the notice of section 7.2. The sandbox starts again only when warren is ready.
 
 - An HTTP request gets the status 503.
 - A new WebSocket does not get the status 503. Warren accepts it with the status 101, and then closes it with the close code 1013. The browser client of Open WebUI tries again after that code. The log record `access` of the WebSocket has the status 101 and the detail `sandbox not ready`.
@@ -298,7 +299,7 @@ Warren stops a pod in these conditions, in addition to the conditions of [polici
 | Reason in the log and the metrics | Condition |
 |---|---|
 | `network_changed` | The policy file removed a network permission of the sandbox. Section 7.1 gives the changes that remove a permission. A network plugin can let an open connection continue, thus only a stop closes it. |
-| `no_policy` | The policy of the sandbox is not in the file, or it has a different scope. Warren does not wait for open connections. |
+| `no_policy` | The policy of the sandbox is not in the file, or it has a different scope. An open connection does not prevent the stop. It gets the notice of section 7.2. |
 | `unreachable` | The pod is ready, and the key check of warren fails for more than 60 seconds. In the key check, warren sends one request with the key of the pod to the pod. Warren makes the check only when a request needs the sandbox. It makes the check at the first use of the pod, and again after a restart of warren or of the container. A time of more than 60 seconds with no check starts the count again. A refused key is not such a failure: warren stops that pod immediately with the reason `bad_key`. After a successful check, warren makes no new check, and a connection that fails does not stop the pod. An HTTP request then gets the status 502 or 504. Each such request is a use of the sandbox, thus the idle time starts only when the requests stop. |
 | `start_error` | The container cannot start, for example because the command is not in the image. The log has the message of Kubernetes. Warren stops the pod when the condition stays for 2 minutes. An image that Kubernetes cannot pull is not such a condition: warren writes the message, and the 2 minutes start at the first cause that is such a condition. |
 | `public_address` | An address of the pod is not in a blocked network. |
@@ -336,6 +337,42 @@ allow:
   - cidr: 203.0.113.0/24
     ports: [8443]
 ```
+
+### 7.2 Notice before a stop
+
+Before each stop that warren decides, warren gives a notice to the open connections of the pod. This applies to each reason: the reasons of this section, of [policies.md](policies.md), section 13, and the instance operations.
+An idle pod has no open connection in the warren process that stops it.
+
+- An open WebSocket closes with the code 1012 and a text that gives the cause. Warren then sends the code 1001 to the sandbox.
+- A WebSocket for which warren has a ready pod, and that does not relay messages yet, gets the same code and text. In that time, warren connects to the sandbox and sends the first message.
+- An HTTP request in progress gets the status 503, the header `Retry-After: 5`, and the same text, if warren sent no part of the response. If warren sent a part of the response, the response stops.
+- The log record `access` and the audit text of the WebSocket have the detail `sandbox stopped: ` and the text. The metric `warren_proxy_errors_total` counts the kind `stopped`.
+- Warren waits a maximum of 2 seconds for the notice, and then deletes the pod. A client that does not read cannot keep the pod. One run of the reaper waits a maximum of 2 seconds for all pods that it stops.
+
+| Reason | Text for the client |
+|---|---|
+| `max_lifetime` | The terminal restarts: maximum lifetime |
+| `scheduled_reset` | The terminal restarts: scheduled reset |
+| `api` | The terminal stops: a management operation |
+| `api_restart` | The terminal restarts: a management operation |
+| `no_policy`, `network_changed` | The terminal stops: its configuration changed |
+| Each other reason. Also a pod that a person or Kubernetes deleted. | The terminal stops |
+
+The texts have no data of a user and no name of a Kubernetes object.
+
+Before the delete request, warren writes the reason to the annotation `warren.coderpunch.io/stop-reason` on the pod. The idle stop writes no annotation.
+In a rollout, two warren processes operate for a short time. Each process gives the notice to its own connections when its pod cache shows the annotation or the deletion time of the pod.
+A process that reads a reason that it does not know uses the text "The terminal stops", and the reason `other` in the metrics and in the audit record.
+Warren gives no new connection to a pod with the annotation. If the delete request fails, the next run of the reaper sends it again.
+A sandbox cannot write the annotation, because its pod has no credential for Kubernetes (section 2).
+
+Limit for a connection of a different warren process: the process that decides the stop does not wait for that connection.
+If the sandbox closes the connection with a close code before the pod cache of the other process shows the stop, the client gets the code of the sandbox.
+If the connection to the sandbox breaks, the other process waits 1 second for its pod cache. After that second, the client gets the code 1011.
+
+The code and the text are information for the user. They are not proof that warren decided a stop.
+Warren passes a close code and a text of a sandbox to the client. Thus a sandbox can also send the code 1012 with each text.
+The proof for an administrator is the log of warren. The audit text of a WebSocket starts with `sandbox stopped: ` for a notice, and with `closed by sandbox` for a close message of the sandbox.
 
 ## 8. Upgrade from a version with no network policies
 

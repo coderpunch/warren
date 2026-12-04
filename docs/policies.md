@@ -83,6 +83,8 @@ If the file is not valid, warren does not start.
 | `storage` | No | Refer to section 7 | The home directory of the sandbox. |
 | `env` | No | None | Environment variables. Refer to section 8. |
 | `idleTimeout` | No | The flag `--idle-timeout` | Warren stops a sandbox after this time with no use. `0` means never. |
+| `maxLifetime` | No | The flag `--max-lifetime` | Warren stops the pod of a sandbox at this age, also during use. `0` means no maximum lifetime. Refer to section 4.2. |
+| `reset` | No | None | A schedule. At each time of the schedule, warren deletes the files of all sandboxes of the policy. Refer to section 4.3. |
 | `nodeSelector` | No | None | Node labels that the pod of the sandbox requires. |
 | `tolerations` | No | None | A list of tolerations with the keys `key`, `operator`, `value`, `effect`, and `tolerationSeconds`. |
 | `network` | No | Refer to section 14 | The connections that the sandbox can open. |
@@ -101,6 +103,211 @@ A policy uses a value of `defaults` when it does not set that value.
 - `env` and the resources merge by name. A policy adds to the variables of `defaults` or replaces them.
 - `nodeSelector`, `tolerations`, `imagePullSecrets`, and `command` do not merge. The value of the policy replaces the value of `defaults`.
 - `network`: refer to section 14.3.
+- `reset` does not merge. A policy that sets `reset` replaces the two values of `defaults`: it does not get the time zone of `defaults`. A policy turns the schedule of `defaults` off with `reset: {schedule: "none"}`. The value `none` is also permitted in `defaults`. It has no effect there.
+
+### 4.2 Maximum lifetime
+
+The key `maxLifetime` gives each pod of the policy an end. Warren stops the pod when it is older than this time, also during use.
+Open requests and open WebSockets do not prevent the stop. Before the stop, warren gives a notice to the open connections ([isolation.md](isolation.md), section 7.2).
+The volume stays. The next request starts a new pod with the current image, the current policy, and a clean container file system.
+
+Rules for the value:
+
+- The value is a time in the form of this section. The minimum is `1m`. A negative value, or a value that is not `0` and is less than `1m`, is an error. The error has the line of the policy, or the line of `defaults`.
+- `0` means no maximum lifetime for the policy, also when the flag has a value.
+- A policy with no value uses the value of `defaults`. With no value there, it uses the flag `--max-lifetime` (variable `WARREN_MAX_LIFETIME`).
+- The flag has the time form of Go, as `--idle-timeout`: the units are `s`, `m`, and `h`. The unit `d` is not valid. The same minimum applies. With a negative value, or a value that is more than `0` and less than `1m`, warren does not start.
+- The default of the flag is `0`. An installation that does not set a value gets no stop because of the age of a pod.
+
+The age of a pod is the time since the creation of the pod (`metadata.creationTimestamp`). Kubernetes keeps this time.
+
+- A restart of warren does not change the age. A restart of the container in the pod does not change the age.
+- A restart operation, an idle stop, and each other stop make a new pod. The age then starts again.
+- A sandbox cannot change the creation time. Thus a sandbox cannot make its pod younger.
+- The reaper of warren runs each 30 seconds, and the notice adds a maximum of 2 seconds. Thus the stop can be a maximum of 32 seconds late.
+
+The age includes the time before the pod is ready. In that time, Kubernetes selects a node, pulls the image, and starts the container. Thus the time of use is shorter than the value.
+The value must be more than the time that a pod needs to start. Warren does not examine this when it reads the file, because it does not know that time.
+With a smaller value, each pod stops before its first use, and the next request starts a new pod.
+When warren stops a pod that is not ready at its maximum lifetime, it writes this warning with the fields `sandbox` and `template`:
+
+```text
+warren stopped a sandbox at its maximum lifetime before the sandbox was ready. The maximum lifetime of the policy is too short.
+```
+
+The reasons `start_error` and `not_ready` come first. A pod that stops for one of these reasons keeps that reason.
+
+If the maximum lifetime of a policy is less than its idle time, the idle time never applies. This is not an error. Warren writes one warning for each such policy, with the fields `policy`, `maxLifetime`, and `idleTimeout`:
+
+```text
+the maximum lifetime of a policy is less than its idle time. The idle time never applies.
+```
+
+- The comparison uses the values in effect: the value of the policy after `defaults` apply, or else the value of the flag.
+- Warren writes the warning only when the two values are more than `0`.
+- Warren writes the warnings at its start, and again after each change of the policy file that it accepts.
+
+The template data of the management API shows the two values in effect, in minutes ([protocol.md](protocol.md), section 4.6).
+
+### 4.3 Scheduled reset
+
+```yaml
+policies:
+  - id: classroom
+    name: Classroom sandbox (the files are deleted each Monday at 04:00)
+    scope: user
+    storage: {size: 5Gi, retention: 30d}
+    reset:
+      schedule: "0 4 * * 1"
+      timeZone: Europe/Berlin
+```
+
+The key `reset` gives a policy a schedule. At each time of the schedule, warren stops each sandbox of the policy and deletes its files. Open requests and open WebSockets do not prevent this.
+
+| Key | Necessary | Default | Function |
+|---|---|---|---|
+| `reset.schedule` | Yes, if `reset` is there | | `@weekly`, `@monthly`, a cron expression with 5 fields, one date and time, or `none`. |
+| `reset.timeZone` | No | `UTC` | A name of the IANA time zone database, for example `Europe/Berlin`. |
+
+The key `reset` with no key `schedule` is an error. An unknown key in `reset` is an error.
+The key `reset` is also possible in `defaults`. Refer to section 4.1.
+
+#### 4.3.1 Values of the schedule
+
+| Value | Meaning |
+|---|---|
+| `@weekly` | Sunday at 00:00. The same as `0 0 * * 0`. |
+| `@monthly` | Day 1 of the month at 00:00. The same as `0 0 1 * *`. |
+| Cron expression | Five fields: minute, hour, day of the month, month, day of the week. |
+| One date and time | One reset at that time, for example `"2027-01-04T04:00"`. |
+| `none` | No schedule. The time zone has no effect. |
+
+Put each value in quotation marks:
+
+- Without quotation marks, YAML refuses `@weekly` and `@monthly`. The character `@` cannot start a value with no quotation marks.
+- Without quotation marks, YAML reads a date and time with seconds and with `Z` or an offset as a time value. Warren refuses that value, and its message tells you to add the quotation marks.
+- A cron expression and the value `none` are valid with quotation marks and without them.
+
+Rules for a cron expression:
+
+- A field is `*`, a number, a list with `,`, a range with `-`, or a step with `/`. Names of months and days are not permitted.
+- The numbers of a field must be in its range: minute 0 to 59, hour 0 to 23, day of the month 1 to 31, month 1 to 12, day of the week 0 to 7. The numbers 0 and 7 are Sunday.
+- The minute field must be one number. Thus a schedule has a maximum of one time in each hour.
+- A day field is open only when its text is `*`. Each other form is a restricted field, also `*/2` and `1-31`. Some cron programs read `*/2` as an open field. Warren does not.
+- If the two day fields are restricted, a day agrees when one of the two fields agrees. If one day field is open, the other day field decides. Thus `0 4 */2 * 1` gives each odd day of the month and each Monday.
+- An expression that has no time in the calendar is an error, for example `0 0 30 2 *`.
+
+Rules for one date and time:
+
+- The value has the form `YYYY-MM-DDThh:mm` or the form `YYYY-MM-DDThh:mm:ss`. After it comes nothing, `Z`, or an offset of the form `+hh:mm` or `-hh:mm`. The offset has the hours 00 to 23 and the minutes 00 to 59. The letters `T` and `Z` are upper-case letters.
+- Each other form is an error. Examples are a date with no time, a space in place of `T`, a fraction of a second, the hour 24, and the offsets `+01` and `+0100`.
+- A value with no offset is a local time in the time zone of `reset.timeZone`. A value with an offset or with `Z` is an exact time, and `reset.timeZone` has no effect.
+- A time that is in the past when warren reads the policy the first time causes no reset.
+
+Rules for the time zone:
+
+- An unknown name is an error. The name `Local` and an empty name are errors.
+- Warren contains a copy of the time zone database. It uses the copy only when its image has no database. When the image has a database, the rules of a zone come from the image.
+- A local time that does not exist on a day, because the clocks go forward, moves later by the size of the change. For example, 02:30 becomes 03:30 when the clocks go from 02:00 to 03:00.
+- A local time that occurs two times on a day, because the clocks go back, is one time of the schedule: the first one.
+
+#### 4.3.2 What a reset does
+
+A scheduled reset does the steps of the reset operation (section 10):
+
+- A sandbox with a volume: warren stops each pod of the sandbox, deletes the volume, and makes a new, empty volume with the settings of the policy. The sandbox stays in the instance list as a stopped instance, on the account of the same user. Warren does not start the sandbox again. The next request of a user starts it with an empty home directory.
+- A sandbox that has its home directory in the pod (section 7.3): warren stops the pod. The files go away with the pod, and the sandbox is not in the instance list.
+- A volume of a policy whose storage type changed from persistent to ephemeral: warren deletes the volume, and makes no new volume (section 11).
+- The open connections get the notice of [isolation.md](isolation.md), section 7.2, with the text "The terminal restarts: scheduled reset".
+- When the sandbox had no pod at the time of the reset, the new volume gets the `unused-since` value of the old volume. Thus the retention time continues to count for a sandbox that no person uses.
+
+If warren cannot make the new volume, the result is that of the delete operation (section 10). Warren writes an error to its log.
+
+#### 4.3.3 When the schedule applies to a sandbox
+
+Warren writes the time from which the schedule applies to an object in the annotation `warren.coderpunch.io/reset-schedule` (the mark).
+Each volume has the mark, and each pod that has its home directory in the pod. A pod that uses a volume has no mark: the volume has it.
+The value is the text of the schedule, the character `|`, and a time in UTC. An example is `0 4 * * 1 Europe/Berlin|2027-01-04T03:00:10Z`.
+
+- Warren writes the mark when it makes the object. The reaper writes the mark on an object that has none, for example an object from the time before the schedule. The reaper runs each 30 seconds.
+- An object is due when a time of the schedule is after the time of its mark. Thus warren never resets an object for a time of the schedule that is before its creation, and one time of the schedule causes a maximum of one reset.
+- When you add or change a schedule, the reaper writes new marks. No file goes away before the first time of the new schedule that comes after the change.
+- The text of the schedule has a normal form. Two values with the same meaning give the same text, for example `@weekly` and `0 0 * * 0`. A change between them is not a change of the schedule.
+- Do not change the mark. A mark that has no valid form, the text of a different schedule, or a time more than 1 minute in the future is not correct. An object with no correct mark is not due. The reaper replaces such a mark with a mark of the present time.
+- When the policy has no schedule, or when you set `none`, the reaper removes the marks of its objects.
+
+A reset can be late. It then deletes also the files that a user wrote after the time of the schedule. A reset is late in these conditions:
+
+- No warren process operated at the time of the schedule. Warren does the reset after its start, also when the reset is many days late.
+- The delete delay applied (section 4.3.4).
+- A pod of the sandbox stays in deletion (section 7.5). Warren resets the sandbox after the pod is gone.
+- A reset failed (section 4.3.5).
+
+#### 4.3.4 The delete delay and the warnings
+
+After its start, and after each change of the policy file, warren does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). The same delay applies to the delete of volumes (section 7.1).
+In the first run of the reaper after each start and after each change of the policy file, warren writes this warning for each policy that has a schedule:
+
+```text
+a schedule clears the files of sandboxes. If this is not correct, change the policy file.
+```
+
+The fields are `policy`, `schedule` (the text of the schedule), `next` (the next time of the schedule, or `none`), and `sandboxes` (the number of volumes and pods of the policy).
+
+In the delay, warren writes this warning for each policy that has due sandboxes, when their number changes:
+
+```text
+sandboxes are due for a scheduled reset. Warren resets them after the delay. If this is not correct, change the policy file in that time.
+```
+
+The fields are `policy`, `sandboxes` (the number of due objects), `schedule_time` (the time of the schedule), and `delay_end` (the end of the delay).
+
+With the value `0` for `--volume-delete-delay`, there is no delay, and warren does not write the second warning.
+
+Read the two warnings after each change of a schedule. If a time or a number is not correct, correct the file before the end of the delay.
+The delay gives no protection against a wrong new schedule. The first time of a new schedule can come in the delay or immediately after it. The first warning gives that time. Warren asks for no confirmation.
+
+#### 4.3.5 Limits and failures
+
+- A maximum of 4 scheduled resets operate at the same time. Warren resets first the sandboxes that have a pod.
+- Each reset has two time limits. The stop of the pods must end in 30 seconds. Kubernetes must remove the old volume and make the new volume in 40 seconds after the delete request.
+
+| Result | Condition | Log record |
+|---|---|---|
+| The reset is complete. | | The audit records of section 13 with the reason `scheduled_reset`. |
+| The reset did not start. | A client, a second warren process, or a change of the policy file changed the sandbox first. | A debug record. The next run of the reaper examines the sandbox again. |
+| The reset failed, and no file went away. | The pods did not stop in 30 seconds. Or Kubernetes gave an error for the stop of a pod, for the read of the volume, or for the delete request of the volume, and the volume stays. Or the annotation `warren.coderpunch.io/context-id` of the volume does not agree with its name and its labels. | The warning `a scheduled reset did not complete. No file was deleted. Warren tries again.` with the fields `sandbox`, `template`, `error`, `failures`, and `wait`. |
+| The reset failed after the delete request of the volume. | Kubernetes did not remove the old volume or did not make the new volume in 40 seconds. | The error `a scheduled reset deleted the files, but warren cannot make the empty volume. The sandbox is not in the instance list.` with the fields `sandbox`, `template`, and `error`. |
+
+- Kubernetes can delete the volume and still give an error for the delete request, for example when the time for the reply ends. Warren then reads the volume again. If the volume is gone or in deletion, the reset continues and makes the new volume.
+- After a failure with no deleted file, the mark stays, and warren tries again after 1 minute. Each subsequent failure doubles the wait, to a maximum of 30 minutes. Warren keeps the failures in memory only. After a restart, warren tries again after the delete delay.
+- After a failure with deleted files, the result is that of the delete operation (section 10). No second try is possible.
+- The metric `warren_scheduled_resets_due` gives the sandboxes that are due and that warren did not reset (section 13). A value that stays above 0 shows a problem.
+- At a stop signal, warren starts no new scheduled reset. It stops each reset that did not send the delete request of its volume: that reset occurs after the next start. It waits a maximum of 45 seconds for each reset that deleted a volume. The grace period of the pod of the chart includes this wait ([install.md](install.md), section 5.6).
+- If the process stops with no warning between the delete of a volume and the new volume, the result is that of the delete operation (section 10). This applies to a maximum of 4 sandboxes.
+
+#### 4.3.6 Volumes with no use
+
+Each time of the schedule resets each volume of the policy, also a volume that no pod used after the last reset. Warren keeps no record that a volume is empty.
+
+- For each such volume, one time of the schedule gives one delete request, one create request, and two audit records.
+- With the volume binding mode `WaitForFirstConsumer`, such a volume has no storage (section 7.2). The work is then only in the Kubernetes API server.
+- With no retention time, this work has no end. Warren then keeps one empty volume for each sandbox that a user started one time.
+
+Set a retention time (section 7) together with a schedule.
+
+#### 4.3.7 Two warren processes
+
+In a rollout, two warren processes operate for a short time. Kubernetes changes the mounted policy file of each pod at a different time (section 11).
+
+- When the two processes have different texts for one schedule, each process replaces the mark of the other process at each run. Thus no object is due, and warren does no reset for a time of the schedule in that period. The period is usually one to two minutes. It has no limit when a rollout does not complete.
+- The audit record `sandbox deleted` of one scheduled reset can occur two times, once from each process. Count the two records as one stop. The record `volume deleted` occurs one time.
+
+#### 4.3.8 What the users see
+
+Open WebUI does not show the schedule: the template data has no field for it ([protocol.md](protocol.md), section 4.6).
+Thus the name of the policy must tell the users about the schedule, as in the example of this section. Tell the users about a schedule of `defaults` in the name of each policy that uses it.
+A user who has an open terminal at the time of the reset gets the notice with the text "The terminal restarts: scheduled reset".
 
 ## 5. Scopes
 
@@ -171,12 +378,13 @@ Warren deletes a volume in these conditions only:
 - No sandbox used the volume for the retention time of its policy.
 - A start made the volume, and the same start did not make the pod. That volume is empty.
 - The volume never got storage, and its storage class or size is different from the policy. That volume is empty. Warren deletes it at the next start, and makes a new volume with the settings of the policy.
+- A time of the reset schedule of the policy comes. Refer to section 4.3.
 
 The retention time starts when warren finds that the volume has no pod. Warren writes that time to the annotation `warren.coderpunch.io/unused-since` of the volume. A start of the sandbox removes the annotation.
 
 Warren uses the retention time of the policy file at that moment.
 If you make the retention time shorter, the new time applies immediately to the volumes that are already not in use.
-After its start, and after each change of the policy file, warren deletes no volume for the time of the flag `--volume-delete-delay` (default 10 minutes). In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back.
+After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
 
 ### 7.2 Requirements for the StorageClass
 
@@ -195,6 +403,8 @@ A volume has the access mode `ReadWriteOnce`. Warren does not change the size of
 The home directory is in the pod. Kubernetes deletes it when the pod stops, also after the idle time.
 The size of the home directory adds to the `ephemeral-storage` limit of the pod.
 If the sandbox writes more than the size, Kubernetes stops the pod and deletes the files.
+
+Warning: with ephemeral storage, the maximum lifetime (section 4.2) deletes the files of the user during use. Each stop deletes the home directory, also a stop of a sandbox with an open terminal.
 
 ### 7.4 Limits for volumes
 
@@ -314,7 +524,9 @@ The two operations do not start the sandbox.
 - After a delete, the sandbox is not in the instance list, and its volume does not count for the limits.
 - A sandbox that has no volume is not in the instance list after a stop, a reset, or a delete. A sandbox with ephemeral storage usually has no volume.
 - If the storage type of a policy changed from persistent to ephemeral, a sandbox can have a volume from the time before the change (section 11). That sandbox stays in the instance list as a stopped instance until a reset or a delete removes the volume. A reset makes no new volume for it.
-- A reset first deletes the old volume, then makes the new volume. If the warren process stops between the two steps, the result is that of a delete: the sandbox is not in the instance list. Warren has no second record to repair this.
+- A scheduled reset (section 4.3) has the result of the reset operation. When the sandbox had no pod at the time of the reset, the new volume also keeps the `unused-since` value of the old volume. Thus the retention time continues to count.
+- A reset and a scheduled reset first delete the old volume, then make the new volume. If the warren process stops between the two steps, the result is that of a delete: the sandbox is not in the instance list. Warren has no second record to repair this.
+- At a stop signal, warren waits a maximum of 45 seconds for each scheduled reset that deleted a volume (section 4.3.5). Thus for a scheduled reset, this result occurs only when the process stops with no warning.
 - The result is also that of a delete, and the operation gets an error, in two conditions. Kubernetes refuses the new volume for 30 seconds. Or the client goes away, and Kubernetes does not remove the old volume in 30 seconds.
 
 Open WebUI 0.13.4 has no control for the reset operation. A client of the management API can send it.
@@ -323,10 +535,22 @@ The instance list shows a sandbox that has a volume and no pod as stopped.
 A sandbox stays on the account of the user that started it first, also when a different person starts it again.
 If a manager starts a new sandbox of the scope `chat`, `model`, or `shared`, the sandbox is on the account of no user. It does not count for the limits of a user.
 A start or restart operation waits while warren deletes the volume of the sandbox.
+A delete or reset operation waits while a scheduled reset of the sandbox is in progress, a maximum of 70 seconds (section 4.3.5). It then operates on the new volume of that reset.
+
+The stop, restart, delete, and reset operations give a notice to the open connections of the sandbox before warren deletes the pod ([isolation.md](isolation.md), section 7.2).
+
+- An open WebSocket closes with the code 1012. The text is "The terminal stops: a management operation". For the restart operation, the text is "The terminal restarts: a management operation".
+- An HTTP request in progress gets the status 503 with the same text, if warren sent no part of the response.
+- The restart operation has the reason `api_restart` in the metrics and in the audit record. The other three operations have the reason `api`.
+
+A stop operation does not prevent the next start. The next request of a user starts the sandbox again.
+The browser client of Open WebUI possibly connects again after the code 1012, and the new connection starts a new pod. Thus a stop operation on a sandbox with an open terminal has a short effect only.
+After a delete or a reset, the new pod has an empty home directory.
+A WebSocket of a terminal session does not operate on the new pod, because the session was in the memory of the old pod. It closes with the code 4004, and the user opens a new terminal session.
 
 ## 11. Changes of the policy file
 
-Warren reads the file again each 30 seconds. A restart is not necessary, and open terminals stay open.
+Warren reads the file again each 30 seconds. A restart is not necessary. Open terminals stay open, but a change of `maxLifetime`, of the network permissions, or of the policy list can stop a sandbox with an open terminal (table below).
 Kubernetes can take one to two minutes to change the file of a mounted ConfigMap.
 If the new file is not valid, warren writes an error to its log and continues with the previous policies.
 
@@ -334,12 +558,14 @@ If the new file is not valid, warren writes an error to its log and continues wi
 |---|---|
 | Image, resources, storage, environment, runtime class, node selector, tolerations, command, user ID, user namespace | Applies to pods that start after the change. A pod that operates keeps its settings. Send a restart operation to apply the change. |
 | Network: a new permission. This is a new item of `allow`, `egress` from `none` to `internet`, or `dns` from `false` to `true`. | Applies a maximum of 30 seconds after warren reads the file, also to the pods that operate. |
-| Network: a removed permission. This is `egress` from `internet` to `none`, `dns` from `true` to `false`, or an item of `allow` that you remove or change. | Warren stops the sandboxes of the policy. The next request starts them again with the new settings. A network plugin can let an open connection continue after a change, thus only a stop closes it. Warren compares complete items of `allow`. Thus each change of `ports`, `cidr`, `namespace`, or `podLabels` of an item stops the sandboxes, also a change that makes the item wider. To add a port or a network with no stop, add a second item. Refer to [isolation.md](isolation.md), section 7.1. |
+| Network: a removed permission. This is `egress` from `internet` to `none`, `dns` from `true` to `false`, or an item of `allow` that you remove or change. | Warren stops the sandboxes of the policy. An open connection gets the notice ([isolation.md](isolation.md), section 7.2), and the stop comes a maximum of 2 seconds later because of the notice. The next request starts them again with the new settings. A network plugin can let an open connection continue after a change, thus only a stop closes it. Warren compares complete items of `allow`. Thus each change of `ports`, `cidr`, `namespace`, or `podLabels` of an item stops the sandboxes, also a change that makes the item wider. To add a port or a network with no stop, add a second item. Refer to [isolation.md](isolation.md), section 7.1. |
 | Idle time | Applies immediately, also to the pods that operate. |
+| Maximum lifetime | Applies immediately, also to the pods that operate. At the next run of the reaper, warren stops each pod that is older than the new value, also a pod with an open terminal. The open connections get the notice ([isolation.md](isolation.md), section 7.2). |
 | Retention time | Applies immediately, also to the volumes that exist. Refer to section 7.1. |
 | User list | Applies to the next request. A terminal that is open stays open. Refer to section 9. |
-| Storage type from persistent to ephemeral | New pods do not use the volume. The volume stays until its retention time, or until a person deletes the instance. |
-| You remove a policy | Each chat that uses the terminal gets an error. Warren stops the pods of the policy a maximum of 30 seconds after it reads the file, also a pod with an open terminal. Warren keeps the volumes. |
+| Storage type from persistent to ephemeral | New pods do not use the volume. The volume stays until its retention time, until a person deletes the instance, or until a scheduled reset (section 4.3). A scheduled reset deletes the volume and makes no new volume. A pod that has its home directory in the pod stops at a scheduled reset only when the time of the schedule is after the mark of that pod, thus after its creation (section 4.3.3). |
+| Reset schedule (`reset`) | Applies at the next run of the reaper, also to the sandboxes that exist. No file goes away before the first time of the new schedule that comes after the change. Refer to section 4.3.3. |
+| You remove a policy | Each chat that uses the terminal gets an error. Warren stops the pods of the policy a maximum of 32 seconds after it reads the file, also a pod with an open terminal. The 2 more seconds are for the notice. An open connection gets the notice ([isolation.md](isolation.md), section 7.2). Warren keeps the volumes. |
 | The scope of a policy changes | Warren does the same as for a removed policy, for the pods and volumes of the previous scope. The retention time of the policy does not apply to the volumes of the previous scope. |
 
 ### 11.1 Volumes of a removed policy
@@ -349,6 +575,9 @@ Rule: the removal of a policy from the file never deletes data. Only an explicit
 Warren keeps the volumes that have no policy, and writes their number to its log after each change of the file.
 The retention time does not apply to these volumes. Open WebUI does not show them, because the template does not exist.
 If you put the policy back, its sandboxes find their volumes again.
+
+Warren removes the mark of the scheduled reset (section 4.3.3) from a volume and a pod that have no policy. The same applies when the scope of the policy is different from the scope of the object.
+Thus a policy that comes back into the file adds its schedule again as a new schedule. Warren does not reset its volumes before the first time of the schedule after the return. It does not do the resets that were due while the policy was not in the file.
 
 The cleanup operation is a command of the administrator. It deletes all volumes of one policy:
 
@@ -371,6 +600,8 @@ Warren makes these objects in the sandbox namespace. Each object has the label `
 
 The labels `warren.coderpunch.io/template`, `/scope`, and `/owner` give the policy, the scope, and a digest of the user ID.
 The annotations `warren.coderpunch.io/context-id` and `/created-by` give the context and the user that started the sandbox first.
+The annotation `warren.coderpunch.io/stop-reason` on a pod means that warren decided to stop the pod. The value is the reason of the stop. Warren writes it before the delete request, for each stop that is not an idle stop ([isolation.md](isolation.md), section 7.2). A different warren process reads it and gives the notice to its own connections. Warren gives no new connection to a pod with this annotation.
+The annotation `warren.coderpunch.io/reset-schedule` on a volume, and on a pod that has its home directory in the pod, is the mark of the scheduled reset (section 4.3.3). Warren writes it only for a policy that has a schedule.
 
 The service account of warren needs these permissions in the sandbox namespace.
 The Helm chart makes the Role and the RoleBinding with these permissions ([install.md](install.md), section 9.2):
@@ -390,13 +621,20 @@ The network policies and the test pod of warren are in [isolation.md](isolation.
 | Metric | Meaning |
 |---|---|
 | `warren_volumes` | The number of volumes at this time. |
-| `warren_volume_deletes_total{reason}` | Volumes that warren deleted. The reason is `api`, `retention`, `start_failed`, or `unbound`. |
+| `warren_volume_deletes_total{reason}` | Volumes that warren deleted. The reason is `api`, `retention`, `start_failed`, `unbound`, or `scheduled_reset`. `scheduled_reset` is the scheduled reset (section 4.3). |
 | `warren_sandbox_creates_total{result="volume_limit"}` | Starts that warren refused because of a volume limit. |
 | `warren_build_info{version}` | The version of the build of warren. The value is always 1. |
-| `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `api`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, and the reasons of [isolation.md](isolation.md), section 7. |
+| `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `max_lifetime`, `scheduled_reset`, `api`, `api_restart`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, `other`, and the reasons of [isolation.md](isolation.md), section 7. `max_lifetime` is the maximum lifetime (section 4.2). `scheduled_reset` is the scheduled reset (section 4.3). `api_restart` is the restart operation (section 10). `other` is the stop of a pod whose annotation `warren.coderpunch.io/stop-reason` has a reason that warren does not know, for example from a different version of warren. |
+| `warren_scheduled_resets_total{result}` | Scheduled resets that ended. The result is `done`, `dropped` (the reset did not start), or `failed`. Refer to section 4.3.5. |
+| `warren_scheduled_resets_due` | The sandboxes that the last run of the reaper found due for a scheduled reset. This includes the sandboxes that wait for the delete delay, for a pod in deletion, or for a worker, and the resets in progress. |
+| `warren_proxy_errors_total{kind}` | Requests that warren could not send to a sandbox. The kinds are `limit`, `not_ready`, `backend`, `upstream`, and `stopped`. `stopped` is a request or a WebSocket that got the notice of a stop ([isolation.md](isolation.md), section 7.2). |
 
 Warren writes an audit record (`"log":"audit"`) when it makes a volume and when it deletes a volume. The record has the sandbox name, the policy, and the context.
 The record of a new volume also has the user and the size. The record of a deleted volume also has the reason.
+
+- The record `volume created` has the field `reason` when warren makes the volume in place of a deleted volume. The reason is `reset` (the reset operation), `unbound` (section 7.1), or `scheduled_reset`. The record of the first volume of a sandbox has no reason.
+- The record `volume deleted` of a scheduled reset also has the field `schedule_time`: the time of the schedule in RFC 3339 form.
+- The record `sandbox deleted` of a pod that a scheduled reset stopped has the reason `scheduled_reset`.
 
 ## 14. Network
 

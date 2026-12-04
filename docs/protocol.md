@@ -319,6 +319,27 @@ Fields of template `data` that the Open WebUI user interface sends (`UserTermina
 | `network_profile` | Name of a network profile, or null. |
 | `env` | Object of environment variables, or null. The user interface gives special fields to `OPEN_TERMINAL_START_DIR` and `OPEN_TERMINAL_SETUP_SCRIPT` (`UserTerminalsModal.svelte:56-57`). |
 
+Fields of template `data` that the documentation names, and that the dialog of Open WebUI does not send:
+
+| Field | Meaning |
+|---|---|
+| `idle_timeout_minutes` | The idle time of the template, in minutes. The value 0 turns the idle stop off for that template. |
+| `max_lifetime_minutes` | The maximum lifetime of the template, in minutes. The value 0 turns the maximum lifetime off for that template. |
+
+The source is the public documentation: `docs.openwebui.com/features/open-terminal/terminals/orchestration/`, section "Idle Cleanup, Lifetime and Scheduled Resets", read on 2026-11-28 and on 2026-12-04.
+The page `docs.openwebui.com/features/open-terminal/terminals/orchestration/creating-terminals` lists the fields of the dialog. The two fields are not in that list (read on 2026-12-04).
+The documentation does not give the place of the fields in a reply.
+The documentation names no field of the template data for the reset schedule (read on 2026-12-04). Warren gives no field for it ([policies.md](policies.md), section 4.3.8).
+
+Warren gives the two fields in the `data` of each template of the two template read calls. This place is a decision of warren.
+
+- Each field is a JSON integer, and it is never null. It shows the value in effect: the value of the policy after the `defaults` of the policy file apply, or else the value of the flag `--idle-timeout` or `--max-lifetime`. This is the value that the reaper uses.
+- Warren rounds a time up to the next minute. The value 0 means that the function is off.
+- The two fields are output only.
+
+No recorded fact says that Open WebUI and its user interface accept a field in `data` that they do not know. This is open item O5 of `specs/04-maximum-lifetime.md`.
+The cases E2, E3, and E10 of the end-to-end test (`specs/01-end-to-end-test.md`) must give the answer. Until then, the answer is not known.
+
 Open WebUI keeps the access grants for a template in its own database (`routers/templates.py:87-89`, `:131-145`). The orchestrator does not get them.
 A user cannot call the management API through path A, because Open WebUI blocks the `api/v1/...` prefixes (section 4.1, step 8).
 
@@ -567,6 +588,7 @@ The owner of the project made these decisions on 2026-11-25. The rule for all de
 | 4 | Verification of a user token | Not in warren. The current protocol sends no user token on an orchestrator connection (section 9.1, item 9). |
 | 5 | Groups | Warren has no group data. An administrator gives a template to users and groups with the access grants of Open WebUI. |
 | 6 | Management API | Warren implements the template read calls, the status call, and the instance calls. Templates are read-only. An administrator defines them in the warren configuration. The owner changed this decision on 2026-11-28. Refer to the paragraph below the table. |
+| 7 | Notice before a stop | Decision of 2026-11-29. Before each stop that warren decides, warren closes the open WebSockets of the pod with the code 1012 and a text that gives the cause. An HTTP request in progress gets the status 503 with the same text, if warren sent no part of the response. Refer to `isolation.md`, section 7.2. The result of the code 1012 in Open WebUI is open item O3 of `specs/04-maximum-lifetime.md`. Section 4.2.3 has no rule for this code. |
 
 Note for decision 5: no test proves the access grants for a template that the warren configuration defines.
 Open WebUI keeps the access grants of a template in its own database (section 4.6), and Open WebUI did not make such a template.

@@ -20,6 +20,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	// The binary has a copy of the time zone database for the reset
+	// schedules of the policies. Go uses it only when the system has no
+	// database (docs/specs/05-scheduled-reset.md, section 3.1).
+	_ "time/tzdata"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -53,6 +57,7 @@ type config struct {
 	sandboxNamespace string
 	sandboxImage     string
 	idleTimeout      time.Duration
+	maxLifetime      time.Duration
 	startTimeout     time.Duration
 	maxPerUser       int
 	maxSandboxes     int
@@ -86,6 +91,11 @@ var errVersion = errors.New("version flag")
 func printVersion(w io.Writer) {
 	fmt.Fprintln(w, version)
 }
+
+// resetDrainWait is the maximum wait for the scheduled resets after a stop
+// signal: the 40 seconds of kube.Config.ResetVolumeWait and 5 seconds for
+// the records. The grace period of the warren pod includes it.
+const resetDrainWait = 45 * time.Second
 
 // defaultImage is the image variant of Open Terminal that needs no root
 // privilege (docs/open-terminal-api.md, section 8.5).
@@ -144,6 +154,10 @@ func parseFlags(args []string) (config, error) {
 	if err != nil {
 		return c, err
 	}
+	maxLifetime, err := envDuration("WARREN_MAX_LIFETIME", 0)
+	if err != nil {
+		return c, err
+	}
 	startTimeout, err := envDuration("WARREN_START_TIMEOUT", 10*time.Minute)
 	if err != nil {
 		return c, err
@@ -177,12 +191,13 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.sandboxNamespace, "sandbox-namespace", envDefault("WARREN_SANDBOX_NAMESPACE", ""), "namespace for the sandbox pods")
 	fs.StringVar(&c.sandboxImage, "sandbox-image", envDefault("WARREN_SANDBOX_IMAGE", defaultImage), "container image of a sandbox, for a policy that sets no image")
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", idle, "stop a sandbox after this time with no use, for a policy that sets no time (0 = never)")
+	fs.DurationVar(&c.maxLifetime, "max-lifetime", maxLifetime, "stop a sandbox pod at this age, also during use, for a policy that sets no time (0 = never)")
 	fs.DurationVar(&c.startTimeout, "start-timeout", startTimeout, "delete a sandbox that is not ready after this time")
 	fs.IntVar(&c.maxPerUser, "max-sandboxes-per-user", maxPerUser, "maximum number of sandboxes that one user can start (0 = no limit)")
 	fs.IntVar(&c.maxSandboxes, "max-sandboxes", maxSandboxes, "maximum number of sandboxes (0 = no limit)")
 	fs.IntVar(&c.maxVolumes, "max-volumes-per-user", maxVolumes, "maximum number of volumes of the chat scope and the model scope that one user can have (0 = no limit)")
 	fs.IntVar(&c.maxVolumesTotal, "max-volumes", maxVolumesTotal, "maximum number of volumes (0 = no limit)")
-	fs.DurationVar(&c.volumeDelay, "volume-delete-delay", volumeDelay, "after a start of warren, delete no volume for this time")
+	fs.DurationVar(&c.volumeDelay, "volume-delete-delay", volumeDelay, "after a start of warren and after a change of the policy file, delete no volume and do no scheduled reset for this time")
 	fs.StringVar(&c.warrenNamespace, "warren-namespace", envDefault("WARREN_NAMESPACE", ownNamespace()), "namespace of the warren pods (the default is the namespace of this pod)")
 	fs.StringVar(&c.podName, "pod-name", envDefault("WARREN_POD_NAME", ""), "name of this pod, from the field metadata.name (the default is the host name, which is not the pod name for a pod with hostNetwork)")
 	fs.StringVar(&c.warrenPodLabels, "warren-pod-labels", envDefault("WARREN_POD_LABELS", "app.kubernetes.io/name=warren"), "labels of the warren pods, as key=value with commas. Only these pods can connect to a sandbox.")
@@ -233,8 +248,11 @@ func parseFlags(args []string) (config, error) {
 	if c.devUpstreamURL == "" && c.sandboxNamespace == "" {
 		return c, errors.New("--sandbox-namespace is necessary")
 	}
-	if c.idleTimeout < 0 || c.startTimeout <= 0 || c.maxPerUser < 0 || c.maxSandboxes < 0 || c.maxVolumes < 0 || c.maxVolumesTotal < 0 || c.volumeDelay < 0 || c.shutdownDelay < 0 {
+	if c.idleTimeout < 0 || c.maxLifetime < 0 || c.startTimeout <= 0 || c.maxPerUser < 0 || c.maxSandboxes < 0 || c.maxVolumes < 0 || c.maxVolumesTotal < 0 || c.volumeDelay < 0 || c.shutdownDelay < 0 {
 		return c, errors.New("a time or a limit has a negative value")
+	}
+	if c.maxLifetime > 0 && c.maxLifetime < policy.MinMaxLifetime {
+		return c, fmt.Errorf("--max-lifetime must be 0 (no maximum lifetime) or a minimum of %s", policy.MinMaxLifetime)
 	}
 	return c, nil
 }
@@ -303,6 +321,7 @@ func kubeBackend(c config, policies *policy.Store, logger *slog.Logger, m *metri
 		Image:             c.sandboxImage,
 		Policies:          policies,
 		IdleTimeout:       c.idleTimeout,
+		MaxLifetime:       c.maxLifetime,
 		StartTimeout:      c.startTimeout,
 		MaxPerUser:        c.maxPerUser,
 		MaxTotal:          c.maxSandboxes,
@@ -470,7 +489,10 @@ func watchKeys(ctx context.Context, path string, keys *auth.Keys, logger *slog.L
 // last is the digest of the file content that is in use. The caller gives
 // it, thus a change between the first read and the start of this function
 // is not lost.
-func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, store *policy.Store, logger *slog.Logger) {
+//
+// idleTimeout and maxLifetime are the values of the flags, for the warnings
+// of warnShortLifetime.
+func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, store *policy.Store, idleTimeout, maxLifetime time.Duration, logger *slog.Logger) {
 	digest := func() ([sha256.Size]byte, []byte, error) {
 		data, err := os.ReadFile(path)
 		return sha256.Sum256(data), data, err
@@ -499,6 +521,28 @@ func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, sto
 		}
 		store.Replace(set)
 		logger.Info("policies replaced", "policies", len(set.List()))
+		warnShortLifetime(logger, set.List(), idleTimeout, maxLifetime)
+	}
+}
+
+// warnShortLifetime writes one warning for each policy whose maximum
+// lifetime is less than its idle time: the idle time of such a policy never
+// applies. It compares the values in effect. A value of 0 turns a function
+// off, thus it gives no warning. idleTimeout and maxLifetime are the values
+// of the flags, for a policy that sets no value.
+func warnShortLifetime(logger *slog.Logger, policies []policy.Policy, idleTimeout, maxLifetime time.Duration) {
+	for _, p := range policies {
+		idle, life := idleTimeout, maxLifetime
+		if p.IdleTimeout != nil {
+			idle = *p.IdleTimeout
+		}
+		if p.MaxLifetime != nil {
+			life = *p.MaxLifetime
+		}
+		if idle > 0 && life > 0 && life < idle {
+			logger.Warn("the maximum lifetime of a policy is less than its idle time. The idle time never applies.",
+				"policy", p.ID, "maxLifetime", life.String(), "idleTimeout", idle.String())
+		}
 	}
 }
 
@@ -576,6 +620,7 @@ func run(args []string) error {
 		return fmt.Errorf("policy file %s: %w", c.policyFile, err)
 	}
 	policies := policy.NewStore(policySet)
+	warnShortLifetime(logger, policySet.List(), c.idleTimeout, c.maxLifetime)
 	tools := openapi.Default()
 	if c.openAPIFile != "" {
 		data, err := os.ReadFile(c.openAPIFile)
@@ -620,11 +665,20 @@ func run(args []string) error {
 		OpenAPI:        tools,
 		Metrics:        metric,
 	})
+	// The template data shows the times in effect. A policy that sets no
+	// time has the time of the flag.
+	management := &api.Handler{
+		Policies:     policies,
+		Instances:    instances,
+		DefaultImage: c.sandboxImage,
+		IdleTimeout:  c.idleTimeout,
+		MaxLifetime:  c.maxLifetime,
+	}
 	main := &http.Server{
 		Addr: c.listen,
 		Handler: &server.Server{
 			Keys:    keys,
-			API:     &api.Handler{Policies: policies, Instances: instances, DefaultImage: c.sandboxImage},
+			API:     management,
 			Proxy:   px,
 			Logger:  logger,
 			Metrics: metric,
@@ -682,7 +736,7 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go watchKeys(ctx, c.apiKeyFile, keys, logger)
-	go watchPolicies(ctx, c.policyFile, sha256.Sum256(policyData), policies, logger)
+	go watchPolicies(ctx, c.policyFile, sha256.Sum256(policyData), policies, c.idleTimeout, c.maxLifetime, logger)
 
 	errc := make(chan error, 3)
 	// The pod cache must operate until the last request is complete. Thus
@@ -717,6 +771,13 @@ func run(args []string) error {
 	}
 	// A second signal stops the process immediately.
 	stop()
+	// The scheduled resets stop now. A reset that deleted a volume makes
+	// the new volume in this time. Without the wait, the sandbox would not
+	// be in the instance list.
+	var drained <-chan struct{}
+	if manager != nil {
+		drained = drainResets(manager, resetDrainWait, logger)
+	}
 	logger.Info("shutdown", "delay", c.shutdownDelay.String())
 	// Kubernetes removes a pod that stops from its Service a short time
 	// after the signal. Continue to serve in that time.
@@ -734,7 +795,31 @@ func run(args []string) error {
 		logger.Warn("some requests did not complete in time")
 		_ = main.Close()
 	}
+	if drained != nil {
+		<-drained
+	}
 	return nil
+}
+
+// drainer stops the scheduled resets. *kube.Manager is a drainer.
+type drainer interface {
+	Drain(ctx context.Context) error
+}
+
+// drainResets calls Drain in a new goroutine, with a context that ends after
+// wait. If Drain returns an error, it writes a warning. The channel closes
+// when Drain returns, after the warning.
+func drainResets(d drainer, wait time.Duration, logger *slog.Logger) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		if err := d.Drain(ctx); err != nil {
+			logger.Warn("some scheduled resets did not complete in time")
+		}
+	}()
+	return done
 }
 
 func main() {

@@ -71,6 +71,9 @@ networkPolicy:
 # with the units ms, s, m, and h, for example 90s or 1h30m.
 limits:
   idleTimeout: null
+  # The maximum age of a sandbox pod. The minimum is 1m. 0 means no maximum
+  # lifetime.
+  maxLifetime: null
   startTimeout: null
   volumeDeleteDelay: null
   maxSandboxesPerUser: null

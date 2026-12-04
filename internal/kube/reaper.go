@@ -3,13 +3,17 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/coderpunch/warren/internal/policy"
 )
 
 const (
@@ -68,6 +72,20 @@ func (m *Manager) idleTimeout(pod *corev1.Pod) time.Duration {
 	return m.cfg.IdleTimeout
 }
 
+// maxLifetime returns the maximum lifetime for a pod. It comes from the
+// policy of this time, as the idle time does. If the policy is not in the
+// file, it returns 0: the next run stops the pod with the reason no_policy.
+func (m *Manager) maxLifetime(pod *corev1.Pod) time.Duration {
+	pol, ok := m.cfg.Policies.Get(pod.Labels[LabelTemplate])
+	if !ok {
+		return 0
+	}
+	if pol.MaxLifetime != nil {
+		return *pol.MaxLifetime
+	}
+	return m.cfg.MaxLifetime
+}
+
 // volumeGoneAfter is the minimum age of a pod before the reaper deletes it
 // because its volume is absent. The cache of the volumes can be later than
 // the cache of the pods.
@@ -93,9 +111,15 @@ func (m *Manager) lostVolume(pod *corev1.Pod, now time.Time) bool {
 }
 
 // Reap does one run of the reaper. It deletes sandboxes that are idle,
-// failed, or not ready for too long. It writes the activity time to the
-// pods, it deletes Secrets that have no pod, and it deletes volumes that no
-// sandbox used for the retention time of their policy.
+// failed, not ready for too long, or older than their maximum lifetime. It
+// writes the activity time to the pods, it deletes Secrets that have no pod,
+// and it deletes volumes that no sandbox used for the retention time of
+// their policy. It adds the sandboxes that are due for a scheduled reset to
+// the queue of the workers.
+//
+// The run gives the notice of all its stops first, and then waits one time
+// for all of them. Thus the notice adds a maximum of Config.NoticeWait to one
+// run, for each number of pods.
 func (m *Manager) Reap(ctx context.Context) {
 	now := m.now()
 	// A person or a different program can delete or change the policy that
@@ -121,6 +145,14 @@ func (m *Manager) Reap(ctx context.Context) {
 	// process of the previous version operates.
 	stopPrevious := m.networkReady.Load() && m.enforcement.Load() == enforcementProven
 	previous := 0
+	// stops has the stops of this run. The delete requests come after the
+	// wait for the notice.
+	var stops []*podStop
+	stop := func(pod *corev1.Pod, reason string, idleOnly bool) {
+		if s := m.beginStop(ctx, pod, reason, idleOnly); s != nil {
+			stops = append(stops, s)
+		}
+	}
 	defer func() {
 		if previous > 0 {
 			m.cfg.Logger.Warn("warren stopped sandboxes that a previous version of warren started. They had no network policy and not the security settings of this version. "+
@@ -145,9 +177,7 @@ func (m *Manager) Reap(ctx context.Context) {
 			// A previous version of warren made this pod. It has no network
 			// policy of its own, thus the policy of the namespace refuses
 			// all its connections, also the connections from warren.
-			if m.deletePod(ctx, pod, "no_network_policy", false) == nil {
-				previous++
-			}
+			stop(pod, "no_network_policy", false)
 			continue
 		}
 
@@ -155,7 +185,7 @@ func (m *Manager) Reap(ctx context.Context) {
 		st := m.sandboxes[pod.Name]
 		leases := 0
 		if st != nil {
-			leases = st.leases
+			leases = len(st.leases)
 			if leases > 0 {
 				// An open request or WebSocket is activity.
 				st.lastActivity = now
@@ -171,35 +201,67 @@ func (m *Manager) Reap(ctx context.Context) {
 
 		m.warnUnschedulable(pod, now)
 		startError := m.startError(pod, now)
+		lifetime := m.maxLifetime(pod)
 		switch {
+		case stopDecided(pod):
+			// A warren process decided to stop the pod, and the pod has no
+			// deletion time. The delete request failed, or the process
+			// stopped before it. Complete the stop.
+			stop(pod, knownReason(pod.Annotations[AnnotationStopReason]), false)
 		case podTerminal(pod):
-			_ = m.deletePod(ctx, pod, "failed", false)
+			stop(pod, "failed", false)
 		case m.lostVolume(pod, now):
 			// A different process or a person deleted the volume. All that
 			// the user writes now is lost. Stop the pod, thus the next
 			// start makes a new volume.
-			_ = m.deletePod(ctx, pod, "volume_gone", false)
+			stop(pod, "volume_gone", false)
 		case m.orphan(pod.Labels):
 			// The policy of the pod is not in the file, or it has a
 			// different scope. No new request can get to the pod. An open
 			// terminal would keep the pod and its network connections, thus
 			// warren does not wait for the end of the connections: the
 			// removal of a policy must stop its sandboxes.
-			_ = m.deletePod(ctx, pod, "no_policy", false)
+			stop(pod, "no_policy", false)
 		case startError:
-			_ = m.deletePod(ctx, pod, "start_error", false)
+			stop(pod, "start_error", false)
 		case !podReady(pod) && now.Sub(notReadySince(pod)) > m.cfg.StartTimeout:
-			_ = m.deletePod(ctx, pod, "not_ready", false)
+			stop(pod, "not_ready", false)
+		case lifetime > 0 && now.Sub(pod.CreationTimestamp.Time) > lifetime:
+			// The age counts from the creation of the pod, which a sandbox
+			// cannot change. Open connections do not prevent the stop.
+			s := m.beginStop(ctx, pod, "max_lifetime", false)
+			if s == nil {
+				// A different stop of the pod is in progress, or the pod
+				// is gone.
+				break
+			}
+			// The warning comes before the delete request.
+			if !podReady(pod) {
+				m.cfg.Logger.Warn("warren stopped a sandbox at its maximum lifetime before the sandbox was ready. The maximum lifetime of the policy is too short.",
+					"sandbox", pod.Name, "template", pod.Labels[LabelTemplate])
+			}
+			stops = append(stops, s)
 		case podReady(pod) && leases == 0 && m.idleTimeout(pod) > 0 && now.Sub(last) > m.idleTimeout(pod):
-			// deletePod looks at the leases again, together with its mark.
-			_ = m.deletePod(ctx, pod, "idle", true)
+			// beginStop looks at the leases again, together with its mark.
+			stop(pod, "idle", true)
 		case persist:
 			m.persistActivity(ctx, pod, last)
 		}
 	}
 	m.deleteOrphanSecrets(ctx, live, now)
-	m.reconcileNetworkPolicies(ctx, pods, live)
+	// The repair of the network policies comes before the wait for the
+	// notice. It is not later than without a notice.
+	m.reconcileNetworkPolicies(ctx, pods, live, &stops)
+	// All Done channels of the run closed before this wait.
+	m.awaitNotice(ctx, stops)
+	for _, s := range stops {
+		if m.sendDelete(ctx, s) == nil && s.reason == "no_network_policy" {
+			previous++
+		}
+	}
 	m.reapVolumes(ctx, now)
+	// The scheduled resets come last. The function reads the clock again.
+	m.reapSchedules(ctx)
 
 	// Remove the records that have nothing behind them.
 	m.mu.Lock()
@@ -209,6 +271,11 @@ func (m *Manager) Reap(ctx context.Context) {
 	for name, bad := range m.badKeys {
 		if now.Sub(bad.last) > time.Hour {
 			delete(m.badKeys, name)
+		}
+	}
+	for name, failure := range m.resetFailures {
+		if now.Sub(failure.last) > time.Hour {
+			delete(m.resetFailures, name)
 		}
 	}
 	m.mu.Unlock()
@@ -408,7 +475,7 @@ func (m *Manager) reapVolumes(ctx context.Context, now time.Time) {
 	// too short would delete many volumes at the first run. The log record
 	// tells the administrator the number.
 	since := m.policiesSince()
-	hold := m.cfg.VolumeDeleteDelay > 0 && now.Sub(since) < m.cfg.VolumeDeleteDelay
+	hold := m.deleteDelay(since, now)
 	m.reportVolumes(now, since, hold)
 	for _, obj := range m.volumes.GetStore().List() {
 		pvc := obj.(*corev1.PersistentVolumeClaim)
@@ -550,5 +617,205 @@ func (m *Manager) markVolume(ctx context.Context, pvc *corev1.PersistentVolumeCl
 	_, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 		m.cfg.Logger.Debug("cannot write the mark of a volume", "sandbox", pvc.Name, "error", err.Error())
+	}
+}
+
+// scheduleObject is an object to which a schedule applies: a volume, or a
+// pod that has its home directory in the pod.
+type scheduleObject struct {
+	metav1.Object
+	volume bool
+}
+
+// reapSchedules applies the rules of the scheduled reset to each volume and
+// to each pod that has its home directory in the pod
+// (docs/specs/05-scheduled-reset.md, section 4.2). It writes and removes
+// the marks, and it adds the due sandboxes to the queue of the workers. It
+// never waits for a worker. It also writes the log records about the
+// schedules, and the number of due sandboxes for the metrics.
+func (m *Manager) reapSchedules(ctx context.Context) {
+	// Read the policy time first. If the policies change after this read,
+	// the workers drop the entries of this run (condition C2).
+	since := m.policiesSince()
+	groups := map[string][]scheduleObject{}
+	for _, obj := range m.volumes.GetStore().List() {
+		pvc := obj.(*corev1.PersistentVolumeClaim)
+		// A volume in deletion goes away. reapVolumes also does not
+		// examine it.
+		if pvc.DeletionTimestamp == nil {
+			groups[pvc.Labels[LabelTemplate]] = append(groups[pvc.Labels[LabelTemplate]], scheduleObject{pvc, true})
+		}
+	}
+	for _, obj := range m.informer.GetStore().List() {
+		pod := obj.(*corev1.Pod)
+		// The volume has the mark of a pod that uses a volume.
+		if pod.Labels[LabelManagedBy] == ManagedByValue && pod.DeletionTimestamp == nil && !usesVolume(pod) {
+			groups[pod.Labels[LabelTemplate]] = append(groups[pod.Labels[LabelTemplate]], scheduleObject{pod, false})
+		}
+	}
+	ids := map[string]bool{}
+	for id := range groups {
+		ids[id] = true
+	}
+	// The first log record is also for a policy that has no object.
+	if list, ok := m.cfg.Policies.(interface{ List() []policy.Policy }); ok {
+		for _, p := range list.List() {
+			ids[p.ID] = true
+		}
+	}
+	m.mu.Lock()
+	report := !m.schedulesReported.Equal(since)
+	if report {
+		m.schedulesReported = since
+		clear(m.dueReported)
+	}
+	m.mu.Unlock()
+
+	type candidate struct {
+		item   resetItem
+		now    time.Time
+		hasPod bool
+	}
+	var candidates []candidate
+	due := map[string]bool{}
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		pol, found := m.cfg.Policies.Get(id)
+		// Read the clock after the policy. A start can make an object, and
+		// the policy file can change, after the start of the run. A mark
+		// with the time of the start of the run could then be before the
+		// creation of the object, or before the change of the schedule.
+		now := m.now()
+		sched := pol.Reset
+		d := sched.Prev(now)
+		hold := m.deleteDelay(since, now)
+		objects, dueObjects := 0, 0
+		for _, o := range groups[id] {
+			mark, marked := o.GetAnnotations()[AnnotationResetSchedule]
+			if !found || string(pol.Scope) != o.GetLabels()[LabelScope] || sched.None() {
+				// Rule 1, and the rule for an object with no policy: a
+				// policy that comes back into the file adds a schedule.
+				if marked {
+					m.writeMark(ctx, o, "")
+				}
+				continue
+			}
+			objects++
+			at, correct := markTime(mark, sched, now)
+			if !correct {
+				// Rule 2. An object with no correct mark is never due.
+				m.writeMark(ctx, o, scheduleMark(sched, now))
+				continue
+			}
+			// Rule 3.
+			if !d.After(at) {
+				continue
+			}
+			dueObjects++
+			name := o.GetName()
+			due[name] = true
+			pod := m.pod(name)
+			// The volume cannot go away before a pod in deletion. Such a pod
+			// can stay with no limit.
+			if hold || (pod != nil && pod.DeletionTimestamp != nil) {
+				continue
+			}
+			candidates = append(candidates, candidate{
+				item: resetItem{name: name, volume: o.volume, uid: o.GetUID(), mark: mark, since: since,
+					template: id},
+				now:    now,
+				hasPod: pod != nil,
+			})
+		}
+		if sched.None() {
+			continue
+		}
+		if report {
+			next := "none"
+			if t := sched.Next(now); !t.IsZero() {
+				next = t.Format(timeFormat)
+			}
+			m.cfg.Logger.Warn("a schedule clears the files of sandboxes. If this is not correct, change the policy file.",
+				"policy", id, "schedule", sched.String(), "next", next, "sandboxes", objects)
+		}
+		if hold && dueObjects > 0 {
+			m.mu.Lock()
+			changed := m.dueReported[id] != dueObjects
+			m.dueReported[id] = dueObjects
+			m.mu.Unlock()
+			if changed {
+				m.cfg.Logger.Warn("sandboxes are due for a scheduled reset. Warren resets them after the delay. "+
+					"If this is not correct, change the policy file in that time.",
+					"policy", id, "sandboxes", dueObjects, "schedule_time", d.UTC().Format(timeFormat),
+					"delay_end", since.Add(m.cfg.VolumeDeleteDelay).UTC().Format(timeFormat))
+			}
+		}
+	}
+	m.resetsDue.Store(int64(len(due)))
+
+	// One entry for each sandbox: the volume if it is due, else the pod. The
+	// reset of a volume also stops the due pods of the sandbox.
+	byName := map[string]candidate{}
+	for _, c := range candidates {
+		if prev, ok := byName[c.item.name]; !ok || (c.item.volume && !prev.item.volume) {
+			byName[c.item.name] = c
+		}
+	}
+	ordered := slices.SortedFunc(maps.Values(byName), func(a, b candidate) int {
+		// The resets of files in use do not wait for the resets of volumes
+		// with no use.
+		if a.hasPod != b.hasPod {
+			if a.hasPod {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.item.name, b.item.name)
+	})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	added := false
+	for _, c := range ordered {
+		name := c.item.name
+		st := m.sandboxes[name]
+		busy := st != nil && (st.starting || st.creating || st.resetting || st.volumeBusy)
+		failure, failed := m.resetFailures[name]
+		if m.draining || busy || m.resetQueued[name] || (failed && c.now.Sub(failure.last) < failure.backoff()) {
+			continue
+		}
+		m.resetQueue = append(m.resetQueue, c.item)
+		m.resetQueued[name] = true
+		added = true
+	}
+	if added {
+		m.signalResetLocked()
+	}
+}
+
+// writeMark sets or removes the mark of the scheduled reset of a volume or
+// of a pod. An empty value removes it. The patch has the resource version of
+// the cache. A conflict is not an error: the next run applies the rule
+// again, and an object with no correct mark is never due.
+func (m *Manager) writeMark(ctx context.Context, o scheduleObject, value string) {
+	var v any
+	if value != "" {
+		v = value
+	}
+	meta := map[string]any{
+		"resourceVersion": o.GetResourceVersion(),
+		"annotations":     map[string]any{AnnotationResetSchedule: v},
+	}
+	var err error
+	if o.volume {
+		patch, _ := json.Marshal(map[string]any{"metadata": meta})
+		_, err = m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Patch(ctx, o.GetName(), types.MergePatchType, patch, metav1.PatchOptions{})
+	} else {
+		// The UID makes sure that warren marks only the pod that it
+		// examined.
+		meta["uid"] = o.GetUID()
+		patch, _ := json.Marshal(map[string]any{"metadata": meta})
+		_, err = m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Patch(ctx, o.GetName(), types.MergePatchType, patch, metav1.PatchOptions{})
+	}
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) && !apierrors.IsInvalid(err) {
+		m.cfg.Logger.Debug("cannot write the mark of the scheduled reset", "sandbox", o.GetName(), "error", err.Error())
 	}
 }

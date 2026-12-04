@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	_ "time/tzdata" // the tests must not depend on the time zone database of the system
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -729,5 +730,219 @@ func TestEmptyEgressMode(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "network.egress") || !strings.Contains(err.Error(), "line ") {
 			t.Errorf("error = %v, want the key and the line", err)
 		}
+	}
+}
+
+// A value in the defaults applies to a policy with no key. The key of a
+// policy replaces it, also with 0. A copy of a policy shares no time.
+func TestMaxLifetimeDefaults(t *testing.T) {
+	set, err := Parse([]byte(`
+defaults:
+  maxLifetime: 8h
+policies:
+  - {id: inherits, name: Inherits, scope: user}
+  - {id: own, name: Own, scope: user, maxLifetime: 90m}
+  - {id: off, name: Off, scope: user, maxLifetime: 0}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]time.Duration{"inherits": 8 * time.Hour, "own": 90 * time.Minute, "off": 0} {
+		p := mustGet(t, set, id)
+		if p.MaxLifetime == nil || *p.MaxLifetime != want {
+			t.Errorf("%s: maxLifetime = %v, want %s", id, p.MaxLifetime, want)
+		}
+	}
+	set, err = Parse([]byte("policies:\n  - {id: a, name: A, scope: user}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := mustGet(t, set, "a"); p.MaxLifetime != nil {
+		t.Errorf("no key: maxLifetime = %v, want nil", *p.MaxLifetime)
+	}
+	d := time.Hour
+	s := Spec{MaxLifetime: &d}
+	c := s.clone()
+	*c.MaxLifetime = time.Minute
+	if *s.MaxLifetime != time.Hour {
+		t.Error("clone shares the maximum lifetime")
+	}
+}
+
+// The minimum is 1m. An error gives the line of the policy, or the line of
+// the defaults.
+func TestMaxLifetimeValues(t *testing.T) {
+	for _, value := range []string{"30s", "-1h", "59s", "1d1h", "30"} {
+		_, err := Parse([]byte("policies:\n  - {id: z, name: Z, scope: user}\n  - id: a\n    name: A\n    scope: user\n    maxLifetime: " + value + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "maxLifetime") || !strings.Contains(err.Error(), "line ") {
+			t.Errorf("maxLifetime: %s: error = %v, want an error about maxLifetime with a line", value, err)
+		}
+	}
+	for _, value := range []string{"30s", "-1h"} {
+		_, err := Parse([]byte("policies:\n  - {id: z, name: Z, scope: user}\n  - id: a\n    name: A\n    scope: user\n    maxLifetime: " + value + "\n"))
+		if err == nil || !strings.Contains(err.Error(), "line 3") {
+			t.Errorf("maxLifetime: %s: error = %v, want the line 3 of the policy", value, err)
+		}
+	}
+	_, err := Parse([]byte("policies:\n  - {id: a, name: A, scope: user}\ndefaults:\n  maxLifetime: 30s\n"))
+	if err == nil || !strings.Contains(err.Error(), "line 4") || !strings.Contains(err.Error(), "defaults") {
+		t.Errorf("defaults.maxLifetime: 30s: error = %v, want the line 4 of the defaults", err)
+	}
+	for value, want := range map[string]time.Duration{"7d": 7 * 24 * time.Hour, "0": 0, "1m": time.Minute, "90s": 90 * time.Second} {
+		set, err := Parse([]byte("policies:\n  - {id: a, name: A, scope: user, maxLifetime: " + value + "}\n"))
+		if err != nil {
+			t.Errorf("maxLifetime: %s: %v", value, err)
+			continue
+		}
+		if p := mustGet(t, set, "a"); p.MaxLifetime == nil || *p.MaxLifetime != want {
+			t.Errorf("maxLifetime: %s = %v, want %s", value, p.MaxLifetime, want)
+		}
+	}
+}
+
+// resetText returns the text of the schedule of a policy, or "nil".
+func resetText(p Policy) string {
+	if p.Reset == nil {
+		return "nil"
+	}
+	return p.Reset.String()
+}
+
+// The key "reset" of the defaults applies to a policy with no key "reset".
+// The key of a policy replaces the two values of the defaults: it does not
+// get the time zone of the defaults. "none" turns the schedule off.
+func TestResetDefaults(t *testing.T) {
+	set, err := Parse([]byte(`
+defaults:
+  reset:
+    schedule: "0 4 * * 1-5"
+    timeZone: Europe/Berlin
+policies:
+  - {id: inherits, name: Inherits, scope: user}
+  - id: own
+    name: Own
+    scope: user
+    reset:
+      schedule: "@weekly"
+  - {id: off, name: Off, scope: user, reset: {schedule: none}}
+  - {id: once, name: Once, scope: user, reset: {schedule: "2027-01-04T04:00", timeZone: America/New_York}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{
+		"inherits": "0 4 * * 1,2,3,4,5 Europe/Berlin",
+		"own":      "0 0 * * 0 UTC",
+		"off":      "none",
+		"once":     "2027-01-04T09:00:00Z",
+	} {
+		if got := resetText(mustGet(t, set, id)); got != want {
+			t.Errorf("%s: reset = %s, want %s", id, got, want)
+		}
+	}
+	if p := mustGet(t, set, "off"); p.Reset == nil || !p.Reset.None() {
+		t.Error("off: the policy has a schedule")
+	}
+	// "none" is also permitted in the defaults. It has no effect there.
+	set, err = Parse([]byte("defaults:\n  reset: {schedule: none}\npolicies:\n  - {id: a, name: A, scope: user}\n  - {id: b, name: B, scope: user, reset: {schedule: \"0 4 * * 1\"}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := mustGet(t, set, "a"); p.Reset == nil || !p.Reset.None() {
+		t.Errorf("a: reset = %s, want none", resetText(p))
+	}
+	if got := resetText(mustGet(t, set, "b")); got != "0 4 * * 1 UTC" {
+		t.Errorf("b: reset = %s, want 0 4 * * 1 UTC", got)
+	}
+}
+
+// A policy file with no key "reset" gives policies with no schedule.
+func TestNoResetKey(t *testing.T) {
+	set, err := Parse([]byte(validFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range set.List() {
+		if p.Reset != nil {
+			t.Errorf("%s: reset = %s, want nil", p.ID, p.Reset)
+		}
+	}
+}
+
+// The errors of the key "reset" have the line number.
+func TestResetErrors(t *testing.T) {
+	policy := func(reset string) string {
+		return "policies:\n  - {id: z, name: Z, scope: user}\n  - id: a\n    name: A\n    scope: user\n    reset:\n" + reset
+	}
+	cases := map[string]struct{ file, line, message string }{
+		"no schedule":        {policy("      timeZone: UTC\n"), "line 7", "must have the key \"schedule\""},
+		"empty":              {"policies:\n  - {id: a, name: A, scope: user, reset: {}}\n", "line 2", "must have the key \"schedule\""},
+		"not a mapping":      {"policies:\n  - {id: a, name: A, scope: user, reset: \"@weekly\"}\n", "line 2", "must be a mapping"},
+		"unknown key":        {policy("      schedule: \"@weekly\"\n      zone: UTC\n"), "line 8", "unknown key \"zone\""},
+		"unknown time zone":  {policy("      schedule: \"@weekly\"\n      timeZone: Mars/Olympus_Mons\n"), "line 7", "not a known time zone"},
+		"Local":              {policy("      schedule: \"@weekly\"\n      timeZone: Local\n"), "line 7", "\"Local\" is not permitted"},
+		"empty time zone":    {policy("      schedule: \"@weekly\"\n      timeZone: \"\"\n"), "line 7", "the time zone is empty"},
+		"bad schedule":       {policy("      schedule: \"*/5 * * * *\"\n"), "line 7", "the minute must be one number"},
+		"no quotation marks": {policy("      schedule: @weekly\n"), "line 7", "cannot start any token"},
+		"a number":           {policy("      schedule: 5\n"), "line 7", "put the value in quotation marks"},
+		"in the defaults":    {"defaults:\n  reset:\n    schedule: \"0 0 30 2 *\"\npolicies:\n  - {id: a, name: A, scope: user}\n", "line 3", "no time in the calendar"},
+		"a time value":       {policy("      schedule: 2027-01-04T04:00:00Z\n"), "line 7", "put the value in quotation marks"},
+		"a time with offset": {policy("      schedule: 2027-01-04T04:00:00+01:00\n"), "line 7", "put the value in quotation marks"},
+	}
+	for name, c := range cases {
+		_, err := Parse([]byte(c.file))
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.line) || !strings.Contains(err.Error(), c.message) {
+			t.Errorf("%s: error = %q, want %q and %q", name, err, c.line, c.message)
+		}
+	}
+}
+
+// A cron expression, "none", and a date and time with no seconds are valid
+// with no quotation marks. The chart writes a cron expression with none.
+func TestResetWithNoQuotationMarks(t *testing.T) {
+	for value, want := range map[string]string{
+		"0 4 * * 1":           "0 4 * * 1 UTC",
+		"none":                "none",
+		"2027-01-04T04:00":    "2027-01-04T04:00:00Z",
+		"2027-01-04T04:00:00": "2027-01-04T04:00:00Z",
+	} {
+		set, err := Parse([]byte("policies:\n  - id: a\n    name: A\n    scope: user\n    reset:\n      schedule: " + value + "\n"))
+		if err != nil {
+			t.Errorf("%s: %v", value, err)
+			continue
+		}
+		if got := resetText(mustGet(t, set, "a")); got != want {
+			t.Errorf("%s: reset = %s, want %s", value, got, want)
+		}
+	}
+}
+
+// After clone and after overlay, the copy has the schedule text of the
+// source. A policy with no key "reset" keeps the schedule.
+func TestResetCloneAndOverlay(t *testing.T) {
+	set, err := Parse([]byte("policies:\n  - {id: a, name: A, scope: user, reset: {schedule: \"0 4 * * 1\", timeZone: Europe/Berlin}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := mustGet(t, set, "a").Spec
+	c := src.clone()
+	if c.Reset == nil || c.Reset.String() != "0 4 * * 1 Europe/Berlin" {
+		t.Errorf("clone: reset = %v", c.Reset)
+	}
+	if c.Reset == src.Reset {
+		t.Error("clone shares the schedule")
+	}
+	var dst Spec
+	dst.overlay(src)
+	if dst.Reset == nil || dst.Reset.String() != "0 4 * * 1 Europe/Berlin" {
+		t.Errorf("overlay: reset = %v", dst.Reset)
+	}
+	dst.overlay(Spec{})
+	if dst.Reset == nil || dst.Reset.String() != "0 4 * * 1 Europe/Berlin" {
+		t.Errorf("overlay with no reset: reset = %v", dst.Reset)
 	}
 }

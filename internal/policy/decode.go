@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	"github.com/coderpunch/warren/internal/schedule"
 	"github.com/coderpunch/warren/internal/scope"
 )
 
@@ -356,6 +357,11 @@ func specFields(s *Spec) map[string]field {
 			s.IdleTimeout = &d
 			return err
 		},
+		"maxLifetime": func(v *yaml.Node) error {
+			d, err := duration(v, "maxLifetime")
+			s.MaxLifetime = &d
+			return err
+		},
 		"nodeSelector": func(v *yaml.Node) error {
 			m, err := textMap(v, "nodeSelector")
 			s.NodeSelector = m
@@ -440,6 +446,39 @@ func specFields(s *Spec) map[string]field {
 					return nil
 				},
 			})
+		},
+		"reset": func(v *yaml.Node) error {
+			var value, zone string
+			var hasSchedule, hasZone bool
+			err := mapping(v, "\"reset\"", map[string]field{
+				"schedule": func(v *yaml.Node) error {
+					var err error
+					value, err = text(v, "reset.schedule")
+					hasSchedule = true
+					return err
+				},
+				"timeZone": func(v *yaml.Node) error {
+					var err error
+					zone, err = text(v, "reset.timeZone")
+					hasZone = true
+					return err
+				},
+			})
+			if err != nil {
+				return err
+			}
+			if !hasSchedule {
+				return lineError(v, "\"reset\" must have the key \"schedule\"")
+			}
+			if !hasZone {
+				zone = "UTC"
+			}
+			r, err := schedule.Parse(value, zone)
+			if err != nil {
+				return lineError(v, "reset: %v", err)
+			}
+			s.Reset = r
+			return nil
 		},
 		"tolerations": func(v *yaml.Node) error {
 			if v.Kind != yaml.SequenceNode {

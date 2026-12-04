@@ -437,8 +437,10 @@ func (m *Manager) otherPods(ctx context.Context) error {
 // reconcileNetworkPolicies makes sure that each pod has the network policy
 // of the policy file of this moment. Thus a change of the network settings
 // applies to the sandboxes that operate, and a policy that a person deleted
-// comes back. It also deletes the network policies that have no pod.
-func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.Pod, live map[string]bool) {
+// comes back. It also deletes the network policies that have no pod. It adds
+// its stops to the list of stops of the reaper run: the reaper sends their
+// delete requests after the wait for the notice.
+func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.Pod, live map[string]bool, stops *[]*podStop) {
 	policies := m.cfg.Client.NetworkingV1().NetworkPolicies(m.cfg.Namespace)
 	// List all policies of the namespace, not only the policies of warren.
 	list, err := policies.List(ctx, metav1.ListOptions{})
@@ -556,7 +558,9 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 					"template", pod.Labels[LabelTemplate], "restart", removed)
 			}
 			if removed {
-				_ = m.deletePod(ctx, pod, "network_changed", false)
+				if s := m.beginStop(ctx, pod, "network_changed", false); s != nil {
+					*stops = append(*stops, s)
+				}
 			}
 		}
 	}

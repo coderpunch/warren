@@ -265,7 +265,17 @@ type proxyCtxKey struct{}
 type proxyCtx struct {
 	target backend.Target
 	route  route
+	lease  backend.Lease
 }
+
+// errSandboxStopped is the cause of the cancel of a request to a sandbox
+// that warren decided to stop.
+var errSandboxStopped = errors.New("the sandbox stopped")
+
+// retryAfterStop is the value of the Retry-After header of the reply to a
+// request whose sandbox stopped. It is the value for a sandbox that is not
+// ready.
+const retryAfterStop = "5"
 
 // ServeHTTP sends one HTTP request to a sandbox. The caller must
 // authenticate the request first.
@@ -312,8 +322,21 @@ func (p *Proxy) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
 	}
 	defer lease.Release()
 
-	pc := &proxyCtx{target: lease.Target(), route: rt}
-	ctx := context.WithValue(r.Context(), proxyCtxKey{}, pc)
+	// The request to the sandbox has a context of its own. When the backend
+	// decides to stop the sandbox, the request stops, and the client gets
+	// the cause: refer to errorHandler.
+	reqCtx, cancelRequest := context.WithCancelCause(r.Context())
+	defer cancelRequest(nil)
+	go func() {
+		select {
+		case <-lease.Done():
+			cancelRequest(errSandboxStopped)
+			lease.Notified()
+		case <-reqCtx.Done():
+		}
+	}()
+	pc := &proxyCtx{target: lease.Target(), route: rt, lease: lease}
+	ctx := context.WithValue(reqCtx, proxyCtxKey{}, pc)
 	p.rp.ServeHTTP(w, r.WithContext(ctx))
 }
 
@@ -448,6 +471,18 @@ func (b *noTrailerBody) Close() error {
 
 func (p *Proxy) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
 	info := httpx.InfoFrom(r.Context())
+	// The backend decided to stop the sandbox, and warren sent no part of
+	// the response. The reverse proxy calls this function only before the
+	// response starts.
+	if errors.Is(context.Cause(r.Context()), errSandboxStopped) {
+		pc := r.Context().Value(proxyCtxKey{}).(*proxyCtx)
+		cause := pc.lease.Cause()
+		info.Detail = "sandbox stopped: " + truncate(cause, maxErrorText)
+		p.opts.Metrics.ProxyError("stopped")
+		w.Header().Set("Retry-After", retryAfterStop)
+		httpx.Error(w, http.StatusServiceUnavailable, cause)
+		return
+	}
 	// A read error of the request body also cancels the context of the
 	// request. Thus this test finds each failure that the client caused.
 	if errors.Is(err, context.Canceled) || r.Context().Err() != nil {

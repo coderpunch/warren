@@ -71,6 +71,9 @@ type Handler struct {
 	Instances Instances
 	// DefaultImage is the image of a policy that sets no image.
 	DefaultImage string
+	// IdleTimeout and MaxLifetime are the times of a policy that sets no
+	// value: the values of the flags. Zero means "off".
+	IdleTimeout, MaxLifetime time.Duration
 }
 
 // instanceContext is the body of an instance operation
@@ -91,15 +94,22 @@ const maxBodyBytes = 64 << 10
 
 // templateData has the fields that the Open WebUI user interface reads.
 // A null value means "the default of the server".
+//
+// IdleTimeoutMinutes and MaxLifetimeMinutes are the times in effect, in
+// minutes, rounded up. They are never null, and 0 means "off". The names
+// come from the documentation of Open WebUI (docs/protocol.md, section 4.6).
+// They are output only.
 type templateData struct {
-	Name           string            `json:"name"`
-	Scope          *string           `json:"scope"`
-	Image          *string           `json:"image"`
-	CPULimit       *string           `json:"cpu_limit"`
-	MemoryLimit    *string           `json:"memory_limit"`
-	Storage        *string           `json:"storage"`
-	NetworkProfile *string           `json:"network_profile"`
-	Env            map[string]string `json:"env"`
+	Name               string            `json:"name"`
+	Scope              *string           `json:"scope"`
+	Image              *string           `json:"image"`
+	CPULimit           *string           `json:"cpu_limit"`
+	MemoryLimit        *string           `json:"memory_limit"`
+	Storage            *string           `json:"storage"`
+	NetworkProfile     *string           `json:"network_profile"`
+	Env                map[string]string `json:"env"`
+	IdleTimeoutMinutes int64             `json:"idle_timeout_minutes"`
+	MaxLifetimeMinutes int64             `json:"max_lifetime_minutes"`
 }
 
 type template struct {
@@ -150,7 +160,30 @@ func (h *Handler) toTemplate(p policy.Policy) template {
 		t.Data.Storage = text(size.String())
 	}
 	t.Data.NetworkProfile = text(p.Network.Profile())
+	// The reaper uses the value of the policy, and the value of the flag
+	// for a policy that sets no value.
+	effective := func(v *time.Duration, def time.Duration) int64 {
+		d := def
+		if v != nil {
+			d = *v
+		}
+		return minutes(d)
+	}
+	t.Data.IdleTimeoutMinutes = effective(p.IdleTimeout, h.IdleTimeout)
+	t.Data.MaxLifetimeMinutes = effective(p.MaxLifetime, h.MaxLifetime)
 	return t
+}
+
+// minutes gives a time in whole minutes, rounded up.
+func minutes(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	n := int64(d / time.Minute)
+	if d%time.Minute != 0 {
+		n++
+	}
+	return n
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

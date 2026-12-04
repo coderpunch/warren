@@ -34,6 +34,7 @@ tls:
   existingSecret: warren-tls
 limits:
   idleTimeout: 45m
+  maxLifetime: 8h
   startTimeout: 5m
   volumeDeleteDelay: 1h30m
   maxSandboxesPerUser: 3
