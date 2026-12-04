@@ -10,7 +10,8 @@ Status: research record and proposal. The owner of the project must approve the 
 | Commit | `1bcfdcdbf33f6dce876c1d6cdb4ad92cb71f4188` (2026-11-25) |
 | Main pages | `/features/open-terminal/terminals/` and the pages below it |
 | Other pages | `/features/open-terminal/setup/connecting`, `/features/open-terminal/setup/updating`, `/features/open-terminal/advanced/multi-user`, `/features/open-terminal/advanced/security`, `/reference/env-configuration`, `/reference/server-side-tool-calling` |
-| Second read | The website `docs.openwebui.com` on 2026-11-28: `/features/open-terminal/terminals/` and the pages below `/features/open-terminal/terminals/orchestration/` |
+| Second read | The website `docs.openwebui.com` on 2026-11-28: the page `/features/open-terminal/terminals/`, the page `/features/open-terminal/terminals/orchestration`, and the pages below that page. The record of this read has no commit of the documentation repository. |
+| Third read | The website `docs.openwebui.com` on 2026-12-04: `/features/open-terminal/terminals/orchestration`, `/features/open-terminal/terminals/orchestration/environment-variables`, `/features/open-terminal/terminals/orchestration/system-prompts`, and `/features/open-terminal/advanced/configuration`. The record of this read has no commit of the documentation repository. |
 
 Clean-room rules that apply to this document:
 
@@ -18,8 +19,10 @@ Clean-room rules that apply to this document:
 - No person read the `open-webui/terminals` repository for this document. The public documentation refers to the README of that repository for some settings. This document does not use that README.
 - Names of settings, headers, and fields are facts. This document gives them where they are necessary to identify a feature.
 
-The owner made decisions about the open work on 2026-11-28. The documents in [specs/](specs/README.md) describe that work.
+The owner made decisions about the open work on 2026-11-28 and on 2026-11-29. The documents in [specs/](specs/README.md) describe that work.
 A note with the words "Not in the code at this time" marks a row whose work is planned and not complete.
+When a colon comes after these words, they apply only to the part of the note that the sentence names.
+Section 19 has the open items of this document.
 
 In this document, "the orchestrator" means the enterprise product that the public documentation describes.
 "The documentation" means the public documentation.
@@ -32,11 +35,13 @@ In this document, "the orchestrator" means the enterprise product that the publi
 | Template | The same object, as the orchestrator stores it. |
 | Instance | One container or pod that the orchestrator starts from a template. |
 | Policy | The old object (before orchestrator version 0.4.0). A policy belonged to a connection. The documentation says that templates replaced policies. |
-| Machine | The word for a terminal in the documentation of 2026-11-28. |
+| Machine | The word for a terminal on some pages of the documentation of 2026-11-28, for example the page `creating-terminals`. Other pages of that date use the word "terminal". |
 
 The warren specification uses the word "policy" for a named set of sandbox settings.
 One warren policy has the same function as one template.
 The warren word for an instance is "sandbox".
+A "file policy" is a policy that an administrator defines in the policy file (`specs/06-writable-templates.md`, section 2).
+A "user template" is a template that a user makes in Open WebUI (`specs/06-writable-templates.md`, section 2).
 
 ## 3. Plan values
 
@@ -67,7 +72,7 @@ The warren word for an instance is "sandbox".
 | Kubernetes operator backend with a custom resource and a second controller. | Won't do | Warren is the controller. Warren keeps its state in labels and annotations. A custom resource is not necessary. |
 | Instance phases in the status of the custom resource. | Won't do | Warren shows the state in pod annotations, metrics, and the instance list. |
 | OpenShift restricted mode (pods that are not root). | Later | Warren always applies the restricted Pod Security Standard. A test on OpenShift is not in the first release. |
-| A kubeconfig setting for an orchestrator that is not in the cluster. | v1 | The flag `--kubeconfig`. For a warren that is not a pod, the flag `--ingress-cidrs` is also necessary (`isolation.md`, section 6). |
+| A kubeconfig setting for an orchestrator that is not in the cluster. | Later | The flag `--kubeconfig` is in the code (`cmd/warren/main.go`). No test uses it, and no other document describes it. For a warren that is not a pod, the flag `--ingress-cidrs` is also necessary (`isolation.md`, section 6). In that mode, two checks at the start of warren do less (`internal/kube/network.go`, `SelfCheck`). Warren examines its own pod only when `--pod-name` and `--warren-namespace` have values. Warren examines the address of the Kubernetes API only when the variable `KUBERNETES_SERVICE_HOST` has an address. The plan value is not decided. Refer to open item O2 of section 19. |
 | Deployment as a subchart of the Open WebUI Helm chart, with a key that the chart makes. | Won't do | Warren has its own Helm chart. The chart makes no key. Not in the code at this time. Refer to `specs/02-helm-chart-and-image.md`. |
 
 ## 6. Instance scopes
@@ -78,7 +83,7 @@ The warren word for an instance is "sandbox".
 | User scope: one instance for each user. | v1 | |
 | Chat scope: one instance for each saved chat. A temporary chat cannot use it. | v1 | |
 | Model scope: one instance for each model. All users of the model share it. | v1 | Only possible with an orchestrator connection. Refer to `protocol.md`, section 9.2. |
-| The scope cannot change while instances exist. | v1 | For a policy of the file, warren does not prevent the change. After a change, warren stops the pods of the previous scope and keeps their volumes. Refer to `policies.md`, section 11. For a template of a user, warren will refuse the change (`specs/06-writable-templates.md`). |
+| The scope cannot change while instances exist. | v1 | For a file policy, warren does not prevent the change. After a change, warren stops the pods of the previous scope and keeps their volumes. Refer to `policies.md`, section 11. Not in the code at this time: for a user template, warren refuses the change while the template has an instance (`specs/06-writable-templates.md`, section 5.3). |
 | Per-automation scope. The documentation describes none. | Later | The warren specification puts it in a subsequent release. |
 
 ## 7. Lifecycle
@@ -92,11 +97,11 @@ The warren word for an instance is "sandbox".
 | The activity time of an instance is the time of the last proxied request. | v1 | Warren also counts an open WebSocket as activity. The documentation does not define this case. |
 | Idle timeout for each template. | v1 | Field in a policy. A change applies also to the pods that operate. |
 | Maximum lifetime, for the orchestrator and for each template. The orchestrator stops the instance, also during use. The files stay. | v1 | Not in the code at this time. A flag and a policy key. Addition in warren: before the stop, warren closes the open WebSockets with a close code and a text that give the cause. Refer to `specs/04-maximum-lifetime.md`. |
-| Scheduled reset. The orchestrator clears the files at one date and time, each week (`@weekly`), each month (`@monthly`), or on a cron schedule, with an optional time zone. It also refreshes the instances that are in use. An administrator sets it in the orchestrator interface. | v1 | Not in the code at this time. Different in warren: the schedule is a key of a policy. Each sandbox keeps an empty volume and stays in the instance list. Warren does a reset that it missed. Warren refuses a schedule with more than one time in each hour. Refer to `specs/05-scheduled-reset.md`. |
+| Scheduled reset. The orchestrator clears the files at one date and time, each week (`@weekly`), each month (`@monthly`), or on a cron schedule, with an optional time zone. It also refreshes the instances that are in use. An administrator sets it in the orchestrator interface. | v1 | Not in the code at this time. Different in warren: the schedule is a key of a policy. Each sandbox with persistent storage keeps an empty volume and stays in the instance list. A sandbox that has no volume is not in the instance list after the reset (`policies.md`, section 10). Warren does a reset that it missed. Warren refuses a schedule with more than one time in each hour. Refer to `specs/05-scheduled-reset.md`. |
 | Instance operations: start, stop, restart, delete. | v1 | Warren implements the instance calls. Refer to `protocol.md`, section 9.5. |
 | Restart stops an instance and starts it again with the current template settings. | v1 | |
 | Instance operation: reset (clear the files and start again). | v1 | Warren deletes the pod and the volume, and makes a new, empty volume. The instance stays in the instance list. Warren does not start the instance again: the next request of a user does that. Open WebUI 0.13.4 has no control for this operation. |
-| A deleted instance keeps its volume on the operator backend. A deleted terminal removes its instances and files. | v1 | Different in warren: the delete operation for an instance removes the pod and the volume. The Open WebUI user interface tells the person that the delete removes the instance and its files. The stop operation keeps the volume. A template is part of the warren configuration, thus Open WebUI cannot delete it. When an administrator removes a policy from the file, warren keeps its volumes. Only an explicit cleanup operation deletes them. Refer to `policies.md`, section 11.1. For a template of a user, the delete will remove the sandboxes and their volumes (`specs/06-writable-templates.md`). |
+| A deleted instance keeps its volume on the operator backend. A deleted terminal removes its instances and files. | v1 | Different in warren: the delete operation for an instance removes the pod and the volume. The Open WebUI user interface tells the person that the delete removes the instance and its files. The stop operation keeps the volume. A template is part of the warren configuration, thus Open WebUI cannot delete it. When an administrator removes a policy from the file, warren keeps its volumes. Only an explicit cleanup operation deletes them. Refer to `policies.md`, section 11.1. Not in the code at this time: the delete of a user template stops its sandboxes and deletes their volumes (`specs/06-writable-templates.md`, section 5.4). |
 | A template change applies only to instances that start after the change. | v1 | Warren reads the policy file again with no restart. The idle time, the retention time, and the user list apply immediately. Refer to `policies.md`, section 11. |
 | Setup script that runs at each start of an instance. Open Terminal reads it from an environment variable. | v1 | Warren passes the variable. A setup script that needs root or a network download can fail in a restricted sandbox. |
 | A setting for the image pull policy. | v1 | |
@@ -125,13 +130,13 @@ The warren word for an instance is "sandbox".
 | Image, with an orchestrator default. A second default for Kubernetes backends. | v1 | One default image in warren. |
 | CPU and memory. The documentation says that the orchestrator sets limits only, not requests. | v1 | Warren sets requests and limits. |
 | Storage size. | v1 | |
-| Network profile: a name that selects one network configuration that an administrator defined. | v1 | In warren, the network settings are the key `network` of a policy. Warren shows them to Open WebUI as `internet`, `none`, or `custom`. Refer to `policies.md`, section 14. |
-| Environment variables as raw strings. | v1 | Warren does not show the variables of a policy to Open WebUI. |
+| Network profile: a name that selects one network configuration that an administrator defined. | v1 | In warren, the network settings are the key `network` of a policy. Warren shows them to Open WebUI as `internet`, `none`, or `custom`. Refer to `policies.md`, section 14. Not in the code at this time: a user template selects a network profile by its name, and an administrator defines the profiles (`specs/06-writable-templates.md`, sections 4 and 5.1). |
+| Environment variables as raw strings. | v1 | Warren does not show the variables of a policy to Open WebUI. Not in the code at this time: for a user template, warren shows the variables that the user set (`specs/06-writable-templates.md`, section 5.5). |
 | Start directory. Open Terminal reads it from an environment variable. | v1 | Warren passes the variable. |
-| Runtime class (gVisor or Kata). The documentation describes none. | v1 | Addition in warren. |
+| Runtime class (gVisor or Kata). The documentation describes none. | v1 | Addition in warren: the policy key `runtimeClassName`. The key is in the code. No test starts a sandbox with a runtime class on a cluster. Not in the code at this time: one test of the network plugin for each runtime class, and a tested configuration for Kata Containers. The owner decided on 2026-11-29 that the sandboxes get a runtime class of their own. Refer to `specs/07-kata-microvm.md`. |
 | Changes to the security context and the pod template of an instance. | Won't do | Warren has a fixed restricted security context. A policy can set the runtime class, the node selector, the tolerations, the user ID, a user namespace, and the start command. Refer to `isolation.md`, section 2. |
 | Node selector and tolerations. In the documentation these are orchestrator settings, not template fields. | v1 | Keys of a policy, and of the `defaults` of the policy file. |
-| Users make and change templates in the Open WebUI user interface. A user needs the Write permission on the connection. A new template is private until a person shares it. | v1 | Not in the code at this time. At this time, an administrator defines policies in a YAML file or a ConfigMap, and warren shows each policy to Open WebUI as a read-only template. The owner decided on 2026-11-28 that warren gets templates that a user makes. The policies of the file stay read-only. Refer to `specs/06-writable-templates.md`. |
+| Users make and change templates in the Open WebUI user interface. A user needs the Write permission on the connection. A new template is private until a person shares it. | v1 | Not in the code at this time. At this time, an administrator defines policies in a YAML file or a ConfigMap, and warren shows each policy to Open WebUI as a read-only template. The owner decided on 2026-11-28 that warren gets user templates. The file policies stay read-only. Refer to `specs/06-writable-templates.md`. |
 
 The Open WebUI user interface accepts a decimal number for CPU, for example `0.5`. It accepts a size such as `512Mi` or `2Gi` for memory and storage (`protocol.md`, section 4.6).
 Warren must show values in these forms.
@@ -141,7 +146,7 @@ Warren must show values in these forms.
 | Feature in the documentation | Plan | Note |
 |---|---|---|
 | Maximum CPU, memory, and storage that a template can request. | v1 | Not in the code at this time. The key `templates.limits` of the policy file. Refer to `specs/06-writable-templates.md`. |
-| Image allowlist with glob patterns. In the orchestrator, an empty list permits each image. | v1 | Not in the code at this time. Different in warren: an empty list permits no image. A template of a user can then use only the default image. Refer to `specs/06-writable-templates.md`. |
+| Image allowlist with glob patterns. In the orchestrator, an empty list permits each image. | v1 | Not in the code at this time. Different in warren: an empty list permits no image. A user template can then use only the default image. Refer to `specs/06-writable-templates.md`. |
 | Restricted mode that applies restricted security settings. | v1 | Always on in warren. There is no setting to turn it off. |
 | In restricted mode, the orchestrator rejects a template that sets the in-container egress filter or package installation at start-up. | v1 | These Open Terminal functions need root or `NET_ADMIN`. Warren rejects a policy that sets them. |
 | Limit on the number of instances for each user. The documentation describes none. | v1 | Addition in warren. |
@@ -152,8 +157,8 @@ Warren must show values in these forms.
 |---|---|---|
 | The orchestrator passes the template variables to each instance. | v1 | |
 | The orchestrator removes the Open Terminal API key variable from a template. | v1 | |
-| The orchestrator adds variables that give the CPU and memory limits to the processes in the instance: `OPEN_TERMINAL_CPU_LIMIT`, `OPEN_TERMINAL_CPU_COUNT`, `OPEN_TERMINAL_MEMORY_LIMIT`, and `OPEN_TERMINAL_MEMORY_BYTES` (page `orchestration/environment-variables`). | v1 | Not in the code at this time. Open Terminal 0.18.1 does not read these variables. A system prompt or a tool can read them. Refer to `specs/03-limit-variables.md`. |
-| A system prompt variable in the orchestrator environment becomes the default for all instances. | v1 | The key `defaults.env` of the policy file gives a variable to all sandboxes. A policy can replace it (`policies.md`, section 4.1). |
+| The orchestrator adds variables that give the CPU and memory limits to the processes in the instance: `OPEN_TERMINAL_CPU_LIMIT`, `OPEN_TERMINAL_CPU_COUNT`, `OPEN_TERMINAL_MEMORY_LIMIT`, and `OPEN_TERMINAL_MEMORY_BYTES` (page `orchestration/environment-variables`). | v1 | Not in the code at this time. The same page says that a system prompt or a tool can read them. That sentence describes the orchestrator, and not warren. No placeholder of the Open Terminal system prompt gives a limit (page `orchestration/system-prompts`). The settings page of Open Terminal lists none of the four names (page `/features/open-terminal/advanced/configuration`). `policies.md`, section 8, says that a shell of the user does not get a variable with the prefix `OPEN_TERMINAL_`. That sentence has no recorded source. No record shows if Open Terminal 0.18.1 reads the four variables. The planned work is parity only. The pod gets the four variables. A command in the sandbox reads them from the environment of the first process. Warren gives them to no system prompt. The owner has not decided if parity is sufficient. Refer to `specs/03-limit-variables.md`, section 3.4 and open item O3. |
+| A system prompt variable in the orchestrator environment becomes the default for all instances. The variable is `OPEN_TERMINAL_SYSTEM_PROMPT` (page `orchestration/environment-variables`). | v1 | The key `defaults.env` of the policy file gives a variable to all sandboxes. A policy can replace it (`policies.md`, section 4.1). Warren does not refuse the name `OPEN_TERMINAL_SYSTEM_PROMPT` (`internal/policy/policy.go`, `reservedEnv`). The settings page of Open Terminal says that this variable replaces the generated prompt with a template (page `/features/open-terminal/advanced/configuration`, read on 2026-12-04). That page describes the current version of Open Terminal. `open-terminal-api.md` has no record that Open Terminal 0.18.1 reads the variable. Refer to open item O3 of section 19. |
 | The documentation warns that all users of a terminal can see its environment variables. | Not applicable | The warren documentation must give the same warning. A policy is not a place for secrets. |
 
 ## 12. Authentication and access
@@ -166,28 +171,28 @@ Warren must show values in these forms.
 | If no key is set, the orchestrator makes one at each start and prints it. | Won't do | Warren does not start without a key from a Secret. |
 | The same key opens the administrator interface and the template API. | v1 | The paths that Open WebUI calls must accept the connection key. A second key is possible only for direct administrator calls. |
 | Connection access grants in Open WebUI: read and write, for users and groups. | Not applicable | Open WebUI applies them before it calls warren. |
-| A user can share one terminal with users and groups in Open WebUI. | Not applicable | Open WebUI keeps the grants. This is the primary method to give a policy to users or groups. |
+| A user can share one terminal with users and groups in Open WebUI. | Not applicable | Open WebUI keeps the grants. This is the primary method to give a policy to users or groups. No test proves this method for a file policy at this time. Open WebUI did not make such a template. Refer to `specs/01-end-to-end-test.md`, section 3, questions Q1 and Q2. |
 | A person with write access to the connection can open the files and the system data of each instance on it. | Not applicable | Open WebUI applies it. Warren gets only the ID of the instance owner, and not the ID of the manager. Refer to `protocol.md`, section 6.1. |
-| Selection of a policy by user or group in the orchestrator. The documentation describes none. | v1 | Open WebUI selects by user and group with its access grants. Addition in warren: an optional list of permitted user IDs in a policy. |
+| Selection of a policy by user or group in the orchestrator. The documentation describes none. | v1 | Open WebUI selects by user and group with its access grants. For a file policy, no test proves this at this time (`specs/01-end-to-end-test.md`, section 3, questions Q1 and Q2). Addition in warren: an optional list of permitted user IDs in a policy. |
 
 ## 13. Administrator interface and API
 
 | Feature in the documentation | Plan | Note |
 |---|---|---|
 | Web interface at `/` with template and instance views, and a setting to turn it off. | Later | The warren specification puts the administrator interface in a subsequent release. |
-| Template API. The documentation does not list its paths. | v1 | Read calls, status call, and instance calls. At this time, templates are read-only. The write calls are planned (`specs/06-writable-templates.md`). Warren uses only the client behaviour in `protocol.md`, section 4.6. |
+| Template API. The documentation does not list its paths. | v1 | Read calls, status call, and instance calls. At this time, templates are read-only. Not in the code at this time: the write calls for user templates (`specs/06-writable-templates.md`, section 5). Warren uses only the client behaviour in `protocol.md`, section 4.6. |
 | Instance list with state, and system information for each instance. | v1 | Open Terminal supplies the system information through the proxy. |
 
 ## 14. Network and isolation
 
 | Feature in the documentation | Plan | Note |
 |---|---|---|
-| Optional NetworkPolicy objects for the orchestrator and the instance pods. The default is "off". | v1 | Always on in warren. The sandbox namespace has a policy that refuses all connections, and each sandbox has its own policy. Ingress is possible only from warren. Warren tests that the cluster applies the policies. Refer to `isolation.md`, sections 3 and 4. |
+| Optional NetworkPolicy objects for the orchestrator and the instance pods. The default is "off". | v1 | The policies of the sandboxes are always on in warren. The sandbox namespace has a policy that refuses all connections, and each sandbox has its own policy. Ingress is possible only from warren. Warren tests that the cluster applies the policies. Refer to `isolation.md`, sections 3 and 4. Warren makes no NetworkPolicy for the warren pod, and no file of the repository has one. Not in the code at this time: the Helm chart makes that policy, and the value `networkPolicy.enabled`, with the default `true`, can turn it off (`specs/02-helm-chart-and-image.md`, section 4.7). The test pod has no runtime class at this time. Thus the test does not examine a sandbox that has a runtime class. Not in the code at this time: one test for each runtime class (`specs/07-kata-microvm.md`). |
 | Egress control with the in-container domain filter of Open Terminal. It needs `NET_ADMIN`. | Won't do | It conflicts with the restricted Pod Security Standard. |
 | Egress control with Kubernetes NetworkPolicy. | v1 | The modes `internet` and `none`, and a list of permitted networks or pods in each policy. The `internet` mode blocks private networks and the addresses of the cluster. Refer to `isolation.md`, section 3.3. |
 | Egress control by domain name in a network policy. The documentation describes none. | Later | Standard NetworkPolicy has no domain rules. Some CNI plug-ins have them. |
 | Namespace setting for instances. | v1 | One dedicated namespace for sandboxes. |
-| Labels on instance pods. | v1 | Warren also uses labels and annotations for its state. |
+| Labels on instance pods. A setting of the orchestrator adds more labels to the objects that it makes (`TERMINALS_KUBERNETES_LABELS`, page `orchestration`, read on 2026-12-04). | Later | Warren puts its own labels and annotations on the objects of a sandbox. They hold the state of warren. Warren has no setting for more labels, and no specification describes one. A label of an administrator must not replace a label that holds the state of warren. Thus such a setting needs a design. The plan value is not decided. Refer to open item O1 of section 19. |
 | One Service for each instance, with a setting for the Service type. | Won't do | Warren connects to the pod IP address. Fewer objects and fewer permissions are necessary. |
 | The setting for the root of the file browser is visual only and is not a security control. | Not applicable | Open Terminal behaviour. The threat model must include this fact. |
 
@@ -229,3 +234,13 @@ Warren must make its own decision for each of these items. No public source give
 5. The limits on the number of instances.
 6. The behaviour with more than one replica.
 7. The storage modes (section 8).
+
+## 19. Open items
+
+Each item needs a decision of the owner. The specifications have their own open items (`specs/README.md`).
+
+| No. | Item |
+|---|---|
+| O1 | Not decided: the plan value of the row "Labels on instance pods" (section 14). The orchestrator has a setting that adds more labels to the objects that it makes. Warren has no such setting, and no specification describes one. Option (a): the plan value is "v1". A specification gets the work: a key `labels` in `defaults` and in a policy. Warren refuses a name that it uses for its state: a name with the prefix `warren.coderpunch.io/`, and `app.kubernetes.io/managed-by`. Consequence: an administrator can mark the sandbox objects, for example for a cost report. The first release has more work. Option (b): the plan value is "Later", and the gap is in `specs/README.md`, section 2. Consequence: the first release has no such work. An administrator who needs more labels has no method. Recommendation: option (b), because Open WebUI does not read these labels, no user data depends on them, and each new source of labels is a risk for the labels that hold the state of warren. The text of section 14 uses option (b) until the owner decides. |
+| O2 | Not decided: the plan value of the row about the kubeconfig setting (section 5). The question is if a warren process that is not a pod of the cluster is a supported mode. The flag `--kubeconfig` is in the code. No test uses it, and no other document describes it. Option (a): the mode is supported, and the plan value is "v1". `isolation.md`, sections 5 and 6, get the flag and its conditions: `--ingress-cidrs` is necessary, and the administrator must set `--egress-blocked-cidrs`, because warren does not examine the address of the Kubernetes API in this mode. `threat-model.md`, section 4.3, says that each host of an ingress network can connect to a sandbox. One test uses the flag. Consequence: more documents and one test. The protection of a sandbox then depends on networks that the administrator names. Option (b): the mode is not supported, and the plan value is "Later". The flag stays in the code for development, and the note says that it has no test. Consequence: no work. A person who operates warren outside the cluster gets no help from the documents. Recommendation: option (b), because the start checks that protect the addresses of the cluster do less in this mode, and the chart of `specs/02-helm-chart-and-image.md` installs warren only as a pod. The text of section 5 uses option (b) until the owner decides. |
+| O3 | Not decided: the source of the fact for the row about the system prompt variable (section 11). The row has the plan value "v1" because `defaults.env` gives a variable to all sandboxes. No record shows that Open Terminal 0.18.1 reads `OPEN_TERMINAL_SYSTEM_PROMPT`. Option (a): a read of the source code of Open Terminal 0.18.1. `CONTRIBUTING.md`, section 1, permits this source. The work of `specs/03-limit-variables.md`, section 3.5, does this read. Its fact F5 gives the variables that the code of `GET /system` uses. That work records the file and the line in `open-terminal-api.md`, section 8.6, which is a new section. It then puts the result in the place of the last three sentences of the note in section 11. Consequence: the record is for the version of the default image (`cmd/warren/main.go`, `defaultImage`). Option (b): the public documentation is the only source (section 11 has the page). Consequence: no more work. The page describes the current version of Open Terminal, and not version 0.18.1. If version 0.18.1 does not read the variable, the row promises a function that has no effect. Option (c): a cluster check sets the variable in `defaults.env` and reads the reply of `GET /system`. Consequence: each run of the checks proves the function with the real image. A specification must get this check. Recommendation: option (a), because `open-terminal-api.md` is the record for version 0.18.1, and this read is small. The text of section 11 uses option (a) until the owner decides: it says that the record is absent. |

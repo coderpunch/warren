@@ -563,16 +563,30 @@ The owner of the project made these decisions on 2026-11-25. The rule for all de
 | 5 | Groups | Warren has no group data. An administrator gives a template to users and groups with the access grants of Open WebUI. |
 | 6 | Management API | Warren implements the template read calls, the status call, and the instance calls. Templates are read-only. An administrator defines them in the warren configuration. The owner changed this decision on 2026-11-28. Refer to the paragraph below the table. |
 
+Note for decision 5: no test proves the access grants for a template that the warren configuration defines.
+Open WebUI keeps the access grants of a template in its own database (section 4.6), and Open WebUI did not make such a template.
+The end-to-end test must give the answer. Refer to `specs/01-end-to-end-test.md`, section 3, questions Q1 and Q2.
+
 Change of decision 6: on 2026-11-28 the owner decided that a user must be able to make a terminal in Open WebUI.
 Warren will also implement the `POST`, `PATCH`, and `DELETE` calls of section 4.6 for templates that a user makes. The policies of the warren configuration stay read-only.
-The code does not have these calls at this time: they get the status 403. The design is in `specs/06-writable-templates.md`.
+The code does not have these calls at this time. The design is in `specs/06-writable-templates.md`.
+The replies of the code at this time are these (`internal/api/api.go`, `ServeHTTP` and `serveTemplate`):
+
+| Call | Reply of warren |
+|---|---|
+| `POST` | Status 403. Warren keeps no template. |
+| `PATCH` or `DELETE` for the ID of a policy | Status 403. |
+| `PATCH` or `DELETE` for an ID that warren does not have | Status 404, with the text "Template not found". |
+
+Open WebUI sends the ID of a new template in the `POST` call (section 4.6), and warren refuses that call.
+Thus a subsequent `PATCH` or `DELETE` call for that ID gets the status 404, and not 403.
 
 Because the identity is in headers, warren must have these protections:
 
 1. Warren does not start without a connection key. The key must have a minimum of 32 characters.
 2. Warren compares the key in constant time.
 3. Warren can serve TLS 1.3, so that the key does not go through the cluster network as clear text.
-4. A NetworkPolicy permits connections to warren only from Open WebUI.
+4. A NetworkPolicy permits connections to warren only from Open WebUI. Warren does not make this policy, and no file of the repository has it. Not in the code at this time: the Helm chart makes it (`specs/02-helm-chart-and-image.md`, section 4.7).
 5. Warren never sends the connection key to a sandbox. Each sandbox has its own random key.
 6. Warren logs a warning at start-up. The warning says that warren trusts the identity headers of each client that has the key.
 

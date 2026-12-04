@@ -4,8 +4,10 @@ Warren is a Kubernetes orchestrator for Open Terminal sandboxes.
 It gives each Open WebUI user, chat, or model an isolated sandbox pod.
 Warren is an independent project with the Apache-2.0 license. It is not an Open WebUI product.
 
-Status: in development. The proxy, the authentication, the sandbox lifecycle, the storage, the policies, and the isolation of a sandbox are complete.
-The Helm chart and the end-to-end test with Open WebUI are not complete.
+Status: in development. The code has the proxy, the authentication, the sandbox lifecycle, the storage, the file policies, and the isolation of a sandbox.
+A file policy is a policy that an administrator defines in the policy file.
+This work is not complete: the Helm chart, the end-to-end test with Open WebUI, and each function that [docs/feature-parity.md](docs/feature-parity.md) marks with the words "Not in the code at this time".
+The documents in [docs/specs/](docs/specs/README.md) describe this work. They are proposals.
 
 ## Documents
 

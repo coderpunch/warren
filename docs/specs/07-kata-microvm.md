@@ -10,8 +10,10 @@ Without a runtime class, all sandboxes use the kernel of their node (`threat-mod
 An error in that kernel can let code of a sandbox get to the node.
 
 Kata Containers starts each pod in a small virtual machine with its own kernel. Code that breaks the kernel of the virtual machine is still in the virtual machine.
+This document calls the virtual machine of a sandbox a microVM. The words "virtual machine" stay for the general sense.
 
-Warren can already give a runtime class to a sandbox. This work makes Kata a tested and documented configuration, and corrects three weak points that the review found.
+Warren can already give a runtime class to a sandbox. This work makes Kata a tested and documented configuration.
+It also corrects three faults that the review found (sections 5.2, 5.3, and 5.4).
 
 ## 2. What exists
 
@@ -19,83 +21,135 @@ Warren can already give a runtime class to a sandbox. This work makes Kata a tes
 |---|---|
 | The policy key `runtimeClassName`. It is also possible in `defaults`. | `policies.md`, section 4 |
 | Warren copies the value to the pod. | `internal/kube/objects.go`, `buildPod` |
-| The parser examines only the form of the name. | `internal/policy/policy.go`, `Validate` |
-| One sentence about gVisor and Kata Containers. | `isolation.md`, section 2.3 |
+| The parser examines only the form of the name. | `internal/policy/policy.go`, `Policy.Validate` through `Spec.validate` |
+| Two sentences. One of them names gVisor and Kata Containers. | `isolation.md`, section 2.3 |
 
-No test starts a sandbox with a runtime class on a cluster. The kind cluster of `test/cluster/` cannot start a virtual machine.
+No test starts a sandbox with a runtime class on a cluster. The kind cluster of `test/cluster/` has no installation of Kata.
 
 ## 3. Facts
 
-Sources, all read on 2026-11-28:
+Sources, read on 2026-11-28:
 
 - The repository `github.com/kata-containers/kata-containers`, branch `main`: `docs/Limitations.md`, `docs/design/architecture/networking.md`, `docs/design/architecture/storage.md`.
 - `kata-containers.github.io/kata-containers/kata-deploy-runtimeclasses/`.
 - `kubernetes.io/docs/concepts/containers/runtime-class/` and `kubernetes.io/docs/concepts/workloads/pods/user-namespaces/`.
 
+The files of the branch `main` have no version. The facts F1 to F7 are thus the facts of that date.
+
+Sources, read on 2026-12-04:
+
+- The repository `github.com/kata-containers/kata-containers`, release `4.4.0`: `docs/how-to/how-to-use-virtio-fs-with-kata.md`, `docs/how-to/how-to-use-seccomp-with-runtime-rs.md`, and `docs/how-to/how-to-set-sandbox-config-kata.md`.
+- The same release: `docs/how-to/how-to-size-sandbox-overhead-runtime-rs.md`, `docs/how-to/privileged.md`, `docs/design/host-cgroups.md`, and `docs/design/architecture/storage.md`.
+- The same release: the configuration file `src/runtime-rs/config/configuration-qemu-runtime-rs.toml.in`, with the default values of `src/runtime-rs/Makefile`.
+- The same release: the configuration file `src/runtime/config/configuration-qemu.toml.in` of the Go shim, only for the key of S2.
+- `kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/` and `kubernetes.io/docs/concepts/scheduling-eviction/pod-overhead/`.
+- A second read of `kubernetes.io/docs/concepts/containers/runtime-class/` and of `kata-containers.github.io/kata-containers/kata-deploy-runtimeclasses/`.
+
 | No. | Fact | Source |
 |---|---|---|
 | F1 | The program `kata-deploy` installs Kata on the nodes and makes RuntimeClass objects. | `kata-deploy-runtimeclasses` |
-| F2 | For general use, the documentation recommends the class `kata-qemu-runtime-rs`. The default installation also has classes for Cloud Hypervisor and Dragonball. | Same |
+| F2 | For general use, the documentation recommends the class `kata-qemu-runtime-rs`. The default installation also has classes for Cloud Hypervisor and Dragonball. From Kata Containers 4.0, `runtime-rs` is the default runtime. | Same |
 | F3 | The class `kata-fc` (Firecracker) needs a devmapper snapshotter that the operator of the cluster configures. | Same |
 | F4 | Kata connects the `veth` interface of the pod to a `tap` interface of the virtual machine with traffic control rules. The `veth` interface that the network plugin made stays on the host. | `networking.md` |
 | F5 | Kata does not support the network of the host, and it does not support `subPath` in a volume mount. A privileged container is different from a usual one. | `Limitations.md` |
 | F6 | With the block modes of `emptyDir`, Kata does not use `emptyDir.sizeLimit` as the size of the device. A pod with a small limit can exceed the limit with no data of its own. | `Limitations.md` |
-| F7 | Without a block driver, Kata shares the files of a container with the virtual machine through `virtio-fs`. One daemon on the host does this for each virtual machine. | `storage.md` |
-| F8 | If the RuntimeClass of a pod does not exist, or the node cannot use its handler, the pod gets the phase `Failed`. | `runtime-class` |
+| F7 | Without a block driver, Kata shares the files of a container with the virtual machine through `virtio-fs`: the image, the volumes, the Secrets, and the ConfigMaps. One daemon (`virtiofsd`) on the host does this for each virtual machine. The release `4.4.0` says the same. | `storage.md`, `how-to-use-virtio-fs-with-kata.md` |
+| F8 | The page names two faults: the RuntimeClass of a pod does not exist, or the node cannot use its handler. It says that the pod then gets the phase `Failed`, and that an event gives the message. This is a statement of the page, and not the result of a test. Refer to result 4. | `runtime-class` |
 | F9 | A RuntimeClass can have a node selector and tolerations (`scheduling`). Kubernetes adds them to the pod. | Same |
-| F10 | A RuntimeClass can have an `overhead`. Kubernetes adds it to the resources of the pod for the scheduler and for a ResourceQuota. | Same |
+| F10 | A RuntimeClass can have an `overhead`. Kubernetes adds it to the resources of the pod for the scheduler and for a ResourceQuota. The kubelet adds it to the limit of the pod cgroup: that limit is the sum of the container limits and the overhead. The kubelet also uses it for the eviction order. | Same, `pod-overhead` |
 | F11 | The page about user namespaces applies to runtimes that use Linux namespaces. It names Kata as a runtime that uses virtual machines. | `user-namespaces` |
+| F12 | Kubernetes adds the node selector and the tolerations of a RuntimeClass to the pod at admission. If the node selector conflicts with the node selector of the pod, Kubernetes rejects the pod. | `runtime-class` |
+| F13 | The kubelet sets the pod condition `PodReadyToStartContainers` to `True` after it made the pod sandbox and configured its network. It pulls the images and starts the containers after that. The condition is `False` while the pod has no pod sandbox. | `pod-lifecycle` |
+| F14 | The key `disable_guest_seccomp` of the Kata configuration has the default `true`. Kata then does not apply the seccomp profile of a container in the virtual machine. The pod annotation `io.katacontainers.config.runtime.disable_guest_seccomp` can change the value. | The configuration file, `how-to-set-sandbox-config-kata.md` |
+| F15 | With QEMU, the seccomp filter of the hypervisor process is off by default. The key `seccomp_sandbox` turns it on. The documentation gives the value `on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`. | `how-to-use-seccomp-with-runtime-rs.md`, `kata-deploy-runtimeclasses` |
+| F16 | With QEMU, `virtio-fs`, and no huge pages, the memory of each virtual machine is a file in `/dev/shm` of the node. The default size of `/dev/shm` is half of the memory of the node. When `/dev/shm` is full, a new virtual machine does not start, and a virtual machine that operates stops with the signal `SIGBUS`. The kubelet does not know the size of `/dev/shm`. | `how-to-use-virtio-fs-with-kata.md` |
+| F17 | With the `runtime-rs` shim and QEMU, Kata sets the size of the virtual machine before its start (`static_sandbox_resource_mgmt`, default `true`). The memory is the memory limit of the pod plus the key `overhead_memory`. The number of processors is the CPU limit plus the key `overhead_vcpus`, rounded up, with a minimum of 1. The defaults of the two keys are 32 MiB and 0.2. Kata does not read the overhead of the RuntimeClass object. That overhead must be more than the two keys, because it also includes the Kata processes on the node. | `how-to-size-sandbox-overhead-runtime-rs.md`, the configuration file |
+| F18 | With `sandbox_cgroup_only = true`, all Kata processes of a pod are in the cgroup of the pod. The limits of the pod plus the overhead then apply to them. With the value `false`, the Kata processes that are not processor threads of the virtual machine are in the cgroup `/kata_overhead`. Kata gives no limit to that cgroup. The build file of the release gives `true` for the QEMU configuration of `runtime-rs`. The general documents give `false` as the default. The pod annotation `io.katacontainers.config.runtime.sandbox_cgroup_only` can change the value. | `host-cgroups.md`, the configuration file, `how-to-set-sandbox-config-kata.md` |
+| F19 | The key `enable_annotations` of the Kata configuration controls only the annotations for the hypervisor. Its default permits `default_memory`, `default_vcpus`, `kernel_params`, and two more names. No key of the Kata configuration controls the annotations for the runtime and for the agent. Examples are `io.katacontainers.config.runtime.disable_guest_seccomp` and `io.katacontainers.config.agent.kernel_modules`. The container runtime sends an annotation to Kata only when its keys `pod_annotations` and `container_annotations` permit the name. | `how-to-set-sandbox-config-kata.md`, the configuration file |
+| F20 | Kata can make a privileged container. The page gives one control: the key `privileged_without_host_devices` of the container runtime. With it, a privileged container gets no device of the host. The page names no key that refuses a privileged container. | `privileged.md` |
 
 Results for warren:
 
 1. A sandbox pod uses no host network, no `subPath`, and no privileged container (`buildPod`). F5 causes no conflict.
 2. Inference from F4: the network plugin applies the network policies on the host side, as for a usual pod. A test on a cluster must make sure of this (section 6).
-3. A policy with ephemeral storage has an `emptyDir` with a size limit for the home directory. F6 can stop such a pod. This depends on the Kata configuration of the cluster. The cluster check must show the result.
-4. Because of F8, a wrong class name gives a pod that fails immediately. Refer to section 5.3.
+3. Each sandbox has an `emptyDir` for `/tmp`. A policy with ephemeral storage has a second one, with a size limit, for the home directory. The test pod has two. With a block mode, F6 can stop each of these pods (result 2 of section 3.1). This depends on the Kata configuration of the cluster. The cluster check must show the result.
+4. F8 is the statement of the documentation. A review of this specification on 2026-12-04 reported two different results, with no documentation page as the source:
+   - The API server refuses the create request of a pod whose RuntimeClass object does not exist.
+   - A pod on a node that does not have the handler stays in the phase `Pending`, with the event `FailedCreatePodSandBox`. `isolation.md`, section 2.2, records the same result for a node that cannot make a user namespace.
+
+   Thus the real result is a fact to get (O18). The design is correct for each of the three results: a refused create request, a pod that stays `Pending`, and a pod with the phase `Failed`. Refer to sections 5.2.4, 5.2.7, and 5.3.
 5. Because of F11, the result of `userNamespace: true` together with a Kata class is not defined. Refer to section 5.4.
-6. Because of F10, each sandbox uses more memory than its limit. A ResourceQuota for the sandbox namespace counts the overhead.
+6. A microVM uses more memory on its node than the limit of the sandbox (F17). With an overhead in the RuntimeClass object, Kubernetes counts and permits that memory (F10). A ResourceQuota for the sandbox namespace counts the overhead.
+7. Because of F14, the setting `seccompProfile: RuntimeDefault` of a sandbox (`isolation.md`, section 2) has no effect in a Kata virtual machine with the default configuration. Refer to S9.
+8. Because of F15, a runtime with the default configuration has no seccomp filter for the hypervisor process. Refer to S10.
+9. Because of F16, the size of `/dev/shm` of a node is a limit for the memory of all microVMs of that node. One sandbox can then stop other sandboxes. Refer to section 5.5 and to S11.
+10. Because of F7, a persistent home directory goes through `virtio-fs`. The Kata documentation does not say if the group that `fsGroup` sets stays correct there. Check C4 must show the result.
+11. Because of F18, the limits of a sandbox apply to the Kata processes on the node only with `sandbox_cgroup_only = true`. Refer to S12.
+12. Because of F19, the Kata key `enable_annotations` alone does not stop each annotation. Refer to S3.
+13. Because of F20, no setting of the runtime refuses a privileged container. The Pod Security Standard of the sandbox namespace refuses it. Refer to S4.
 
 ### 3.1 The cluster of the owner
 
 The owner said on 2026-11-28 that the cluster is K3s on hardware with no hypervisor below it.
-The owner gave the infrastructure repositories of the cluster as a reference. This section has only facts that the public repository `github.com/coderpunch/h3xinfra` shows, read on 2026-11-29. It has no addresses and no host names.
+The owner said on 2026-11-29 that the CI runners of the cluster already use Kata, with the runtime `kata-ci`. Refer to O17.
+The owner gave the infrastructure repositories of the cluster as a reference. Apart from these two statements of the owner, this section has only facts that the public repository `github.com/coderpunch/h3xinfra` shows. The dates of the reads are 2026-11-29 and 2026-12-04. The section has no addresses and no host names.
 
 Other sources, read on 2026-11-28: `kata-containers.github.io/kata-containers/installation/`.
 
+In this document, a "runtime" is one runtime entry of the container runtime on a node, with its Kata configuration file.
+A "runtime class", or a "class", is a RuntimeClass object of Kubernetes. Its handler is the name of a runtime.
+
 | No. | Fact | Source |
 |---|---|---|
-| K1 | Kata operates on hardware, or in a virtual machine that permits a second level of virtual machines. The CPU must have its virtualization function on in the firmware, and the device `/dev/kvm` must exist on each node. | Kata installation guide |
-| K2 | The cluster already has Kata. A playbook installs a Kata release on selected nodes, with QEMU, `virtiofsd`, and the `runtime-rs` shim. It does not use `kata-deploy`. | `playbooks/01-k3s/kata-ci.yml` |
-| K3 | The playbook makes one runtime of the container runtime with the name `kata-ci`. It is for the pods of the CI system. | Same |
-| K4 | The Kata configuration of that runtime sets `emptydir_mode` to `block-plain`: an `emptyDir` is a disk image on the node. It also permits no pod annotation to change the virtual machine. | `playbooks/01-k3s/tasks/kata-ci.yml` |
+| K1 | Kata operates on hardware, or in a virtual machine that permits a second level of virtual machines. The CPU must have its virtualization function on in the firmware, and the device `/dev/kvm` must exist on each node that has Kata pods. | Kata installation guide |
+| K2 | The repository has a playbook that installs a Kata release on each node that the inventory selects, with QEMU, `virtiofsd`, and the `runtime-rs` shim. It does not use `kata-deploy`. The default selects no node, and the public inventory selects none. A document of the repository records a pod with the RuntimeClass `kata-ci` in operation on 2026-11-27. | `playbooks/01-k3s/kata-ci.yml`, `inventory/production/group_vars/k3s_cluster/main.yml`, `playbooks/02-cilium/KUBE-PROXY-REPLACEMENT.md` |
+| K3 | The playbook adds one runtime entry with the name `kata-ci` to the container runtime. It is for the pods of the CI system. | `playbooks/01-k3s/kata-ci.yml` |
+| K4 | The Kata configuration of that runtime sets `emptydir_mode` to `block-plain`: an `emptyDir` is a disk image on the node. It permits no annotation for the hypervisor (`enable_annotations = []`). It sets the seccomp filter of QEMU to the value of F15, and it turns the debug console off. It removes the function `vmx` from the processor of the guest. It does not set `disable_guest_seccomp`, `sandbox_cgroup_only`, `overhead_vcpus`, and `overhead_memory`. The entry of the container runtime sets `privileged_without_host_devices`. It sends no pod annotation and no container annotation to Kata (`pod_annotations = []`, `container_annotations = []`). | `playbooks/01-k3s/tasks/kata-ci.yml` |
 | K5 | The network plugin is Cilium. | `playbooks/02-cilium` |
 | K6 | The storage is Longhorn. | `playbooks/09-longhorn` |
 | K7 | The cluster has IPv4 and IPv6. The pods get public IPv6 addresses. | `inventory/production/group_vars/all/network.yml` |
+| K8 | Cilium replaces kube-proxy. Its socket load balancer applies only in the network namespace of the host (`socketLB.hostNamespaceOnly: true`). The repository gives the cause: with the full socket load balancer, a pod with the RuntimeClass `kata-ci` got to no Service address, and thus not to the DNS service. | `playbooks/02-cilium/cilium-values.yaml`, `playbooks/02-cilium/KUBE-PROXY-REPLACEMENT.md` |
+| K9 | The Kata settings of K4 are in a drop-in file. The file is in the directory `config.d` next to the configuration file of the Kata release. The shim reads each file of that directory at each pod start. Thus each configuration file in the directory of the release gets these settings. | `playbooks/01-k3s/kata-ci.yml`, `playbooks/01-k3s/tasks/kata-ci.yml` |
+| K10 | The repository has tasks for nodes of two processor types: `x86_64` and `aarch64`. The Kata playbook refuses a node that is not `x86_64`, and a node with no `/dev/kvm`. | `playbooks/00-prep/standup.yml`, `playbooks/01-k3s/tasks/kata-ci.yml` |
+| K11 | With the default configuration, Cilium does not compare an `ipBlock` rule of a NetworkPolicy with the address of a pod or of a node of the cluster. The value `policyCIDRMatchMode` changes this. The repository does not set that value. | `docs.cilium.io/en/stable/network/kubernetes/policy/`, read on 2026-12-04. `playbooks/02-cilium/cilium-values.yaml` |
 
 Results for this cluster:
 
-1. Kata is possible, and it operates there at this time (K1, K2). The hypervisor is QEMU with the `runtime-rs` shim. This is the configuration that the Kata documentation recommends for general use (F2).
+1. Kata is possible on this cluster (K1, K2). By the statement of the owner of 2026-11-29, it operates there at this time for the CI runners. The hypervisor is QEMU with the `runtime-rs` shim. This is the configuration that the Kata documentation recommends for general use (F2). The repository gives the release `4.4.0` only as an example value. The cluster check records the release that the nodes have.
 2. Do not use the runtime `kata-ci` for sandboxes. Because of K4, fact F6 applies to it. A sandbox has an `emptyDir` for `/tmp`, and a policy with ephemeral storage has a second one for the home directory. The data of the disk image counts for the `ephemeral-storage` limit of the pod, which is `2Gi` by default. Kubernetes can then stop a sandbox that wrote no data.
-3. Thus the sandboxes get a runtime of their own with a Kata configuration that does not set a block mode for `emptyDir`, and a RuntimeClass object for it. This document uses the name `kata-sandbox` for the two. The Kata release on the nodes is the same: only the runtime entry and its configuration file are new. The work is in the infrastructure repository, not in warren. Section 5.7 gives the requirements.
-4. A sandbox pod is not privileged, and it needs no container runtime of its own. The second configuration can thus be more strict than the configuration for the CI system.
+3. Thus the sandboxes get a runtime of their own, and a RuntimeClass object for it. The Kata configuration of that runtime sets no block mode for `emptyDir`. This document uses the name `kata-sandbox` for the two.
+   - The Kata release on the nodes is the same. The new items are the runtime entry, and a configuration file in a directory of its own.
+   - A configuration file in the directory of the release gets the drop-in file of `kata-ci`, and thus its block mode (K9).
+   - The new directory needs its own copy of the other settings of K4. They are also in the drop-in file of `kata-ci`.
+   - The work is in the infrastructure repository, not in warren. Section 5.7 gives the requirements.
+4. A sandbox pod is not privileged, and it starts no containers in the sandbox. The configuration of the runtime for sandboxes can thus be more strict than the configuration for the CI system. Refer to S9.
 5. Cilium applies standard NetworkPolicy objects. The test of the network plugin shows the result at each start of warren. Warren cannot see the policies that are Cilium objects (`threat-model.md`, section 4.3).
-6. Longhorn makes a volume with a fixed size. Thus it enforces the size that `policies.md`, section 7.2, needs. Each policy must name the storage class, unless it is the default class of the cluster.
-7. Because of K7, the flag `--egress-blocked-cidrs` must have the IPv6 network of the site. Without it, warren stops at its start, because the address of its own pod is not in a blocked network (`isolation.md`, section 5). It also stops each sandbox with the reason `public_address` (`isolation.md`, section 7).
-8. If the sandbox namespace gets a network policy that warren did not make, for example a general policy of the cluster for each namespace, the flag `--accepted-network-policies` must name it (`isolation.md`, section 3.6). If not, warren starts no sandbox.
-9. If the cluster has nodes with different processor types, the RuntimeClass object must select the nodes that have Kata (F9), and the image of warren must exist for the processor type of the node of warren. The release of specification 02 makes the image for two types.
-10. The cluster of the owner can do the cluster check of section 6.2.
+6. Longhorn makes a volume with a fixed size. Thus it enforces the size that `policies.md`, section 7.2, needs. Each policy must name the storage class, unless it is the default class of the cluster. The cluster check gets the class from the variable `STORAGE_CLASS` (section 6.2.1).
+7. Because of K7, the flag `--egress-blocked-cidrs` must have the IPv6 network of the site.
+   - Without it, a warren that can read its own pod stops at its start. The address of that pod is not in a blocked network (`isolation.md`, section 5).
+   - A warren that cannot read its own pod writes a warning and continues. It then stops each sandbox with the reason `public_address` (`isolation.md`, section 7).
+   - The cluster check gets the networks from the variable `EGRESS_BLOCKED_CIDRS`. The value is not in the repository.
+8. The sandbox namespace can get a network policy that warren did not make. An example is a general policy of the cluster for each namespace. The flag `--accepted-network-policies` must then name it (`isolation.md`, section 3.6). If not, warren starts no sandbox. The cluster check gets the names from the variable `ACCEPTED_NETWORK_POLICIES`.
+9. The repository shows nodes of two processor types, and Kata only on `x86_64` nodes that the inventory selects (K2, K10). Thus the RuntimeClass object must select the nodes that have Kata (F9, S6). The image of warren must exist for the processor type of the node of warren. The release of specification 02 makes the image for two types.
+10. The cluster of the owner can do the cluster checks of section 6.2 in the mode for a cluster that exists. Three conditions apply: the runtime for sandboxes exists (O2), the operator gives the inputs of results 6 to 8, and the owner approves the check (O9).
+11. With Cilium as the replacement of kube-proxy, a Kata sandbox gets to the DNS service only with the setting of K8. The cluster of the owner has it.
+    - The test of the network plugin does not show a fault of this setting. The test pod makes no DNS request, and warren connects to the address of the pod.
+    - The check `alice can use the DNS of the cluster` of `isolation.py` shows the fault (row C3 of section 6.2.5).
+    - Without the setting, the probes of `isolation.py` to a Service address get no connection for a wrong cause. Thus the DNS check must pass before these probes are a proof.
+12. Because of K11, a `cidr` item of `allow` permits no pod of the cluster (`isolation.md`, section 3.5). A check that permits a pod uses the form with `namespace` and `podLabels`.
 
 ## 4. Requirements
 
 | No. | Requirement |
 |---|---|
-| R1 | An administrator can run the sandboxes of one policy, of all policies, and of all templates of users in Kata microVMs. No new policy key is necessary. |
-| R2 | The test of the network plugin proves each runtime class that a policy uses. A sandbox starts only when its class has the proof. |
-| R7 | The sandboxes have a runtime class of their own. They do not share a runtime class with a different type of workload. |
-| R3 | When Kubernetes cannot start a pod with the runtime class of its policy, the log of warren gives the cause, and warren does not start and delete pods with no end. |
-| R4 | The cluster checks pass on a cluster with Kata, with a Kata class in `defaults`. |
+| R1 | An administrator can run the sandboxes of one policy, of all policies, and of all user templates (specification 06) in Kata microVMs. No new policy key is necessary. |
+| R2 | Warren does the test of the network plugin for each runtime class in use (section 5.2.1). The proof of a class is this: the cluster refuses connections to a pod of that class. A sandbox starts only when the class of its policy has the proof. A sandbox gets a request only when the class of its pod has the proof. The cluster checks prove the connections from a sandbox (section 5.2.8). |
+| R3 | When Kubernetes cannot start a pod of a sandbox, the log of warren gives three items. The items are the cause that warren can read, the policy ID, and the runtime class. For one sandbox, warren makes a maximum of 2 start attempts that fail with no wait. After that, it makes a maximum of one attempt in each wait time (section 5.3). For a class whose test pod cannot start, warren starts no sandbox. It makes a maximum of one test pod in each retry wait (section 5.2.4). |
+| R4 | The cluster checks pass on a cluster with Kata, with the class for sandboxes in `defaults`. The lines `SKIP` and `INFO` of section 6.2.4 are not failures. |
 | R5 | The documents give the requirements, the configuration, and the limits. |
-| R6 | A policy file with no runtime class gives the same behaviour as before. |
+| R6 | Condition: the policy file has no runtime class, and no pod of warren has a runtime class. Warren then does one test of the network plugin, and the readiness has the replies of this time. The changes of section 5.3 apply to all sandboxes. Section 5.8 lists each change for such an installation. |
+| R7 | The sandboxes have a runtime class of their own. They do not share a runtime class with a different type of workload. This is a requirement for the administrator of the cluster (section 5.7, S1). Warren cannot examine it. Inspection I1 of section 6.3 examines it. |
+| R8 | On a cluster that exists, the cluster checks change no node. They make only namespaces of their own and objects in those namespaces. They use no key and no address that is in the repository (section 6.2.2). |
 
 ## 5. Design
 
@@ -105,7 +159,7 @@ No change of the policy file form. The three places for the value are:
 
 ```yaml
 defaults:
-  runtimeClassName: kata-sandbox   # all policies of the file
+  runtimeClassName: kata-sandbox   # all file policies, and all user templates
 
 policies:
   - id: personal
@@ -115,14 +169,31 @@ policies:
 
 templates:
   base:
-    runtimeClassName: kata-sandbox # all templates of users (specification 06)
+    runtimeClassName: kata-sandbox # all user templates (specification 06)
 ```
 
-A user cannot change the value of `templates.base`. A template of a user then always starts in a microVM.
+The class of the user templates is the value after the merge of `defaults` and then `templates.base` (specification 06, section 4).
+Thus a value in `defaults` also applies to the user templates, unless `templates.base` has a different value.
+A user cannot change the class. With a Kata class there, a user template always starts in a microVM.
 
-The name is the name of a RuntimeClass object of the cluster. With `kata-deploy`, a usual name is `kata-qemu-runtime-rs` (F2). The examples use the name of section 3.1.
+The name is the name of the RuntimeClass object for sandboxes (R7, section 5.7). The examples use the name of section 3.1.
 
-Put the node selector and the tolerations of the Kata nodes into the RuntimeClass object (F9), and not into each policy. Put the overhead of a virtual machine there also (F10).
+- Do not give a general class of `kata-deploy` to a policy, for example `kata-qemu-runtime-rs`. F2 shows only which hypervisor and which shim to select.
+- Other workloads use such a class, and its default configuration permits annotations for the hypervisor (F19). It does not obey S1 and S3.
+- On a cluster with `kata-deploy`, make a second runtime and a second RuntimeClass object with the settings of section 5.7.
+
+Put the node selector and the tolerations of the Kata nodes into the RuntimeClass object (F9), and not into each policy. Put the overhead of a microVM there also (F10, S7).
+
+A change of the value applies to the pods that start after the change (`policies.md`, section 11).
+A pod that operates keeps its class, also when the policy file gives a different class. Warren cannot know which of two classes is the stronger one.
+A restart operation moves one sandbox to the new class. The maximum lifetime of specification 04 gives a time limit to the pods of the previous class.
+After its start and after each change of the policies, warren writes warnings for each policy whose pods operate with a different class.
+The new function `reportClasses` in `internal/kube/reaper.go` writes the records. It uses the rule of `reportVolumes`: one time for each value of `policiesSince()`. Refer to O15.
+
+- The record has the level `warn` and the message `sandboxes operate with a different runtime class than their policy`.
+- Its fields are `template`, `pod_class`, `policy_class`, and `sandboxes`. The values are the policy ID, the class of the pods, the class of the policy, and the number of the pods.
+- Warren writes one record for each pair of a policy ID and a class of its pods. An empty value is the class "no value".
+- The function counts the pods of the cache that are not in deletion. It does not count a pod whose policy is not in the policy source.
 
 ### 5.2 Test of the network plugin
 
@@ -130,148 +201,838 @@ At this time, the test pod gets the pull secrets, the node selector, and the tol
 Thus the test shows the network isolation of a usual container, also when all sandboxes are microVMs.
 A different runtime connects a pod to the network in a different way (F4). The proof for one runtime is not the proof for a different one.
 
-Change: warren does the test one time for each different value of `runtimeClassName` in the policies. No value is also one value.
+Change: warren does the test one time for each runtime class in use. No value is also one class. This document calls it the class "no value".
 
-- The test pod of a class gets that `runtimeClassName`. It gets the pull secrets, the node selector, and the tolerations of one policy of that class, with the rule of this time.
-- Warren keeps one result for each class, as it keeps one result at this time (`isolation.md`, section 4). The times are the same: each hour with a proof, each minute with no proof.
-- The tests of two classes do not operate at the same time. One test pod must not be the cause of a failure of the other test.
-- A sandbox starts only when the class of its policy has the proof. A request for a policy whose class has no proof gets the result that all requests get at this time when warren is not ready: the status 503, or the close code 1013.
+#### 5.2.1 The classes in use
+
+The list of the classes has these values:
+
+- The value `runtimeClassName` of each file policy, after the merge with `defaults`.
+- The class of the user templates (section 5.1), when the function of specification 06 is on (`templates.enabled`). It is in the list also when no user template exists. With the function off, it is not in the list.
+- The value `spec.runtimeClassName` of each pod of warren in the pod cache. This includes a pod that a previous version of warren made.
+
+A pod keeps its class when its policy gets a different class (section 5.1). Thus the list has the classes of the policies and the classes of the pods.
+
+- New function: `func (m *Manager) classList() []string` in `canary.go`. The result has the class "no value" first, and then the names in sorted order.
+- If no policy and no pod gives a value, the list has only the class "no value".
+- The policy source gets the optional method `RuntimeClasses() []string`. The interface `Policies` of `internal/kube` does not change: `classList` finds the method with a type assertion, as `buildCanary` finds `List` at this time.
+- `policy.Store` implements the method with the classes of all file policies.
+- `template.Source` (specification 06, section 7.3) implements it with the same classes. With the function on, it adds the class of the base policy.
+- The base policy is the policy of `defaults` and `templates.base` with no data of a user: `Rules.Base` of specification 06, section 7.2.
+- `template.Source` also gets the method `Base() (policy.Policy, bool)`. It returns the base policy and `true` with the function on. `policy.Store` does not have this method.
+- `Base` calls `Rules.Base` with the ID `templates.base`, with the rules of `Source.Rules()`. It returns `false` when `Source.Rules()` returns `false`. Thus the base policy has that ID in the order of section 5.2.3 and in the log records of section 5.4.
+- A user template has the class of the base policy (specification 06, section 7.2). Thus a user template adds no class to the list.
+- Warren reads the switch `templates.enabled` only at its start (specification 06, section 4.1). Thus this source of the list does not change while warren operates.
+- Warren keeps the result of a class while the class is in the list. When a class goes out of the list, warren removes its result. A class that comes back has no proof.
+
+#### 5.2.2 One result for each class
+
+Warren keeps one record for each class. The map `classes map[string]*classState` in the `Manager` replaces the fields `enforcement` and `testProblem`. A new mutex `classMu` protects the map.
+
+| Field | Content |
+|---|---|
+| `result` | `enforcementUnknown`, `enforcementProven`, or `enforcementAbsent`. The meaning is the meaning of this time. |
+| `problem` | The text of the last problem of the test. The readiness report uses it. Warren replaces each line feed in the text with a space. |
+| `due` | The time of the next test (section 5.2.4). |
+| `misses` | The number of tests in sequence in which the test pod did not start. Section 5.2.4 gives the three results that count. |
+| `logged`, `loggedAt` | The last problem text that warren wrote to its log for this class, and the time of that record. |
+
+- Each class has the three results of the table in `isolation.md`, section 4, with no change. A test that is not possible keeps the result of the previous test of that class.
+- The result "the cluster does not apply network policies" (`errNotEnforced`) changes only the class of its test. That test used the data path of one runtime (F4).
+- After that result, the next test of each other class is due immediately. A different class keeps its proof until its own test ends.
+- Thus a network plugin that stopped takes the proof from each class after one test for each class, and not after one hour.
+- With the flag `--skip-network-policy-test`, warren makes no test pod, and each class has the proof at once. This is the only exception to R2.
+- New function: `func (m *Manager) classProven(class string) bool`. With the skip flag, it returns true for each value.
+
+#### 5.2.3 The test pod of a class
+
+- `checkEnforcement`, `examineEnforcement`, and `buildCanary` get the parameter `class string`.
+- The test pod of a named class has that value in `spec.runtimeClassName`. The test pod of the class "no value" has no such field.
+- The test pod gets the pull secrets, the node selector, and the tolerations of one policy of its class. The rule of this time selects the policy: the image of the flag `--sandbox-image`, then the smallest node selector, then the first ID.
+- The policies for this rule are the policies of `List` and the base policy of `Base` (section 5.2.1). The base policy comes after each other policy in the order of the IDs.
+- A user cannot set the three settings. Each user template has the three settings of the base policy (specification 06, section 4).
+- A class can be a class that only the user templates have. Its test pod then gets the three settings of `defaults` and `templates.base`, also when no user template exists.
+- If no policy of the class has that image, the test pod gets none of the three settings. This is also the case for a class that only pods have.
+- Such a test pod can start on a wrong node. Thus the node selector and the tolerations of the Kata nodes must be in the RuntimeClass object (section 5.1, S6).
+- The test pod of a named class has a memory request that is equal to its memory limit (`512Mi`). Thus it obeys the policy rule of section 5.5.
+- The test pod of the class "no value" keeps the request of this time (`128Mi`). All other resource values of the test pod stay.
+- The error text for a test pod that does not become ready names the class.
+- Each log record of the test has the field `runtime_class`. The value is empty for the class "no value".
+
+#### 5.2.4 The sequence of the tests
+
+- In one process, the tests of two classes do not operate at the same time. One test pod must not be the cause of a failure of a different test, for example through a ResourceQuota.
+- A second warren process can do its tests at the same time, for example during a rollout (`isolation.md`, section 4).
+- Each class has the time `due`:
+
+| Event | New value of `due` |
+|---|---|
+| The class comes into the list. | The time of the event |
+| A test of the class ends, and the class then has the proof. | The end of the test plus `CanaryInterval` (one hour) |
+| A test of the class ends, and the class then has no proof. | The end of the test plus the retry wait |
+| A test of a different class ends with `errNotEnforced`. | The time of the event |
+
+- The retry wait is `CanaryRetry` (one minute), as at this time.
+- Exception: the test pod did not start. This means one of three results:
+  - Kubernetes refused the create request.
+  - The pod did not become ready in `canaryStartTimeout`.
+  - The pod stopped before it was ready (`podTerminal`, with the error text `the test pod stopped`).
+- These are the three rows of the table in section 5.2.7. A test pod that stops after it was ready is not such a result.
+- The retry wait then becomes 2 times longer with each such test in sequence: 1, 2, 4, and 8 minutes. The maximum is 15 minutes. The field `misses` has the number of these tests.
+- A test with a different result sets `misses` to zero.
+- `runEnforcementTests` selects the class with the oldest value of `due` that is not in the future. For two equal values, the order of section 5.2.1 applies.
+- If no class is due, the loop waits until the next value of `due`, with a maximum of `ReapInterval` (30 seconds). Thus a new class of a changed policy file gets its first test a short time after the change.
+- A class with no test is due before the next attempt of a class whose test failed. Thus a class whose test pod cannot start adds a maximum of one test time to the first test of each other class.
+- One test takes a maximum of `canaryMaxTime` (7 minutes). A test with a correct result usually takes less than one minute.
+- Warren writes the warning `warren cannot test if the cluster applies network policies` for a class only in two conditions: the problem text is different from `logged`, or one hour passed since `loggedAt`.
+- Before the comparison, warren replaces the name of the test pod in the text with `warren-canary`. That name has a random part.
+- The two error records of this time, for the results of steps 2 and 4 of the test, do not change.
+
+#### 5.2.5 The class that a request needs
+
+The code of this time calls `m.Ready()` in six places, and the reaper reads the result of the test in one place. Each place gets a rule.
+The new function `readyFor(class string) bool` is true when condition 1 of section 5.2.6 is true and `classProven(class)` is true.
+
+| Place | Class | Result with no proof |
+|---|---|---|
+| `Acquire`, the check at the start of each step | The class of the pod, when the cache has a pod of the sandbox that is not in deletion and did not stop. If not, the class of the policy. | `backend.ErrNotReady` |
+| `tryAcquire`, the check before it gives the lease | The class of the pod | `backend.ErrNotReady` |
+| `start` | The class of the policy | `backend.ErrNotReady` |
+| `startBy` (the start operation of the management API) | The class of the policy. The check comes before the delete of a failed pod. | `backend.ErrNotReady` |
+| `Restart` | The class of the policy. The check comes before the delete of the pod. A restart must not stop a sandbox that cannot start again. | `backend.ErrNotReady` |
+| `Reap`, the value `stopPrevious` | The class of each pod that a previous version of warren made. Warren calculates the value for each such pod. | Warren does not stop that pod with the reason `no_network_policy`. |
+| `Run`, the log record `sandbox backend ready` | None. It uses `Ready()` (section 5.2.6). | |
+| `Stop` and `clear` (stop, delete, and reset) | None. They need only `Synced()`, as at this time. | |
+
+- The class of a pod is `pod.Spec.RuntimeClassName`. The class of a policy is `pol.RuntimeClassName`.
+- After the work of specification 06, `startBy` and `Restart` read the policy with `Lookup` (specification 06, section 7.5). The sequence is then: `Lookup`, the check `readyFor` with the class of that policy, and then the check for a blocked template.
+- Thus a sandbox that operates with the class of a previous policy file continues while the class of its pod has the proof. Only a new start needs the proof of the new class.
+- If the policy of a request is not in the file and the sandbox has no pod, the check uses only condition 1. `start` then returns its error of this time.
+- `backend.ErrNotReady` gives the replies of this time (`isolation.md`, section 4). An HTTP request gets the status 503 with `Retry-After: 5`. A WebSocket gets the close code 1013. The management API gives the status 503. Refer to O12.
+- A request that waits for a start gets the same result as a new request, as at this time.
+- Warren does not refuse `GET /openapi.json`, as at this time.
+
+#### 5.2.6 Readiness and the readiness address
+
+This section is the one definition of "ready" for more than one runtime class. Specification 02, section 4.6, and specification 06 refer to it.
+
+Warren is ready when these two conditions are true:
+
+1. Each case of `NotReadyReason` that comes before the proof of a class is true. The cache is complete, also the template cache of specification 06, section 7.6. The sandbox namespace has its policy. Warren examined the other network policies of the namespace.
+   - The code of this time has three such cases. The work of specification 06 adds the case for the template cache as the second case: with the function on, the template cache is complete.
+   - That work comes before this work (`docs/specs/README.md`, section 1). Thus `NotReadyReason` has four such cases when this work starts, and this work keeps each of them with its text.
+2. One class or more of the list has the proof.
+
 - A class with no proof does not stop the sandboxes of a class that has the proof. If the Kata nodes do not operate, the policies with no Kata class continue.
-- Warren is ready when one class or more has the proof. The readiness address gives the classes that have no proof, and the cause.
-- A new class in a changed policy file has no proof at first. Its sandboxes start after its first test.
-- The templates of users (specification 06) have the class of `templates.base`. That class is in the list also when no template exists.
+- A new class in a changed policy file has no proof at first. It does not make warren not ready. Its sandboxes start after its first test.
+- Result for a rollout: a new warren process has no proof for each class. It becomes ready after the first class has the proof. Kubernetes then stops the old pod (specification 02, section 4.6).
+- From that time, a request for a class with no proof gets the status 503 or the close code 1013. This continues until the first test of that class ends. The clients try again (`protocol.md`, section 4.2.3).
+- The order of section 5.2.4 keeps this time short. It is one test for each class, and a maximum of 7 minutes for each class before it whose test pod cannot start. Refer to O14.
 
-### 5.3 A pod that fails immediately
+Functions:
 
-At this time, `tryAcquire` deletes a pod with the phase `Failed` and starts a new one (`internal/kube/manager.go`, case `podTerminal`).
-It writes no message of Kubernetes to the log, and it does not wait between two starts.
-With a wrong class name, or on a node with no Kata, each request thus makes and deletes pods until its time limit. The user gets the status 503, and the log has no cause.
+- `Ready()` and `NotReadyReason()` keep their names. They use the two conditions above.
+- New: `func (m *Manager) Readiness() (ready bool, lines []string)`. It returns the lines of the table below. A line in the result has no line feed.
+- When condition 1 is not true, `Readiness()` returns `false` and one line: the text of the first case of condition 1 that is not true.
+- `Ready()` returns the first value of `Readiness()`.
+- `NotReadyReason()` returns an empty text when warren is ready. If not, it returns the lines of `Readiness()` with one line feed between two lines and no line feed at the end.
+- With only the class "no value", the text of `NotReadyReason()` is the text of this time.
+- The handler of `/readyz` in `cmd/warren/main.go` is a closure in `run` at this time. It becomes the function `readyzHandler`, so that a unit test can call it.
+
+`GET /readyz` on the admin port:
+
+| Condition | Status | Body |
+|---|---|---|
+| Warren stops. | 503 | `warren stops`, as at this time |
+| Condition 1 is not true. This includes the condition of specification 06, section 7.6. | 503 | The text of that condition |
+| No class has the proof. | 503 | One line for each class of the list |
+| One class or more has the proof. | 200 | The line `ok`, and then one line for each class that has no proof |
+
+The line of a class:
+
+- Result "not applied": `the cluster does not apply network policies`.
+- No result: `the test of the network policies is not complete`. If the class has a problem text, the line continues with `: ` and that text.
+- For a named class, the line then has the text ` (runtime class <name>)`.
+
+The lines are in the order of section 5.2.1. `readyzHandler` writes each line of `Readiness()` with a line feed at its end. With only the class "no value", the replies are thus the replies of this time.
+
+New metric: the gauge `warren_network_test_proven{runtime_class}` in `internal/metrics/metrics.go`.
+
+- The value is 1 for a class that has the proof, and 0 for a class that has none. The label is empty for the class "no value".
+- With one class or more that has the proof, `/readyz` has the status 200. Thus an alert for a class with no proof must use this metric.
+
+#### 5.2.7 A class whose test pod cannot start
+
+A class name with no RuntimeClass object, and a class whose handler a node does not have, are faults of the configuration.
+The test pod of the class has the fault first. Thus the class gets no proof, no sandbox pod of the class starts, and section 5.3 does not apply.
+
+| Result of Kubernetes (result 4 of section 3) | Result of the test | Problem text |
+|---|---|---|
+| Kubernetes refuses the create request of the test pod. | The test is not possible. | `make the test pod: ` and the message of the Kubernetes API, as at this time |
+| The test pod has a node, and the node does not make the pod sandbox. The pod stays in the phase `Pending`. | The test is not possible after `canaryStartTimeout` (4 minutes). | The text of this time, and the new text of `canaryProblem` below |
+| The test pod gets the phase `Failed`. | The test is not possible. | `the test pod stopped`, with `status.reason` as at this time, and then `status.message` |
+
+Changes of `canaryProblem`:
+
+- New case, after the two cases of this time: the pod has a value in `spec.nodeName`, and its condition `PodReadyToStartContainers` has the status `False` (F13).
+- The text of that case is the format ` The node %s did not make the pod sandbox. Examine the handler of the runtime class on that node. For the cause: kubectl -n %s get events --field-selector reason=FailedCreatePodSandBox.`
+- The text starts with one space, as the two texts of this time. The two values are `spec.nodeName` and the namespace of the pod.
+- This document calls the last part of the text, from `kubectl` to `FailedCreatePodSandBox`, the command of section 5.2.7.
+- A pod with no such condition gets the text of this time. An older Kubernetes version does not set the condition.
+- For a pod that stopped, the text gets `status.message` of the pod, with a maximum of 256 bytes.
+
+Warren does not read the events of Kubernetes, and its service account gets no new permission. Refer to O11.
+
+What each party gets:
+
+- A user gets the status 503, or the close code 1013 (section 5.2.5).
+- The administrator gets the line of the class in the body of `/readyz`, and the value 0 of the metric (section 5.2.6). The log has the records of section 5.2.4.
+- The cluster gets one test pod for each test. After 5 such tests in sequence, this is a maximum of one test pod in each 15 minutes for that class.
+- Warren deletes each test pod. Kubernetes stops a test pod after 900 seconds if warren does not delete it, as at this time.
+
+The longer retry wait also applies to a fault that goes away. Examples are a ResourceQuota that is full at the start of warren, and nodes that start again. A third example is an image that is not available for some minutes.
+
+- After the administrator corrects the fault, the class gets its proof at the next test. That test comes after a maximum of 15 minutes.
+- A new start of warren (`kubectl rollout restart`) does the test immediately.
+- Until that test, the users of the class get the status 503 or the close code 1013. If the class is the only class of the list, warren is not ready in that time (section 5.2.6).
+- At this time, the maximum is 1 minute. Change E1 of section 5.8 gives this result for an installation with no runtime class.
+
+#### 5.2.8 What the test of a class proves
+
+- The test of a class examines connections to a pod of that class, on one node. It does not examine connections from a pod. This is the limit of this time (`isolation.md`, section 4).
+- With Kata, the two directions use the same `veth` interface on the host (F4). Result 2 of section 3 is thus an inference for the connections from a microVM.
+- The cluster checks prove that direction. Row C3 of section 6.2.5 sends each probe of `isolation.py` from a sandbox of the class.
+- Warren gets no test for that direction. Such a test needs a control step: the test pod must first get a connection to a destination in the cluster.
+- The control step needs a rule that permits connections from a pod of the sandbox namespace to that destination. Each such rule makes the isolation of the sandbox namespace weaker.
+- Without the control step, a destination that does not answer has the same result as a refused connection. That is not a proof.
+- Thus the rules of section 6.2 tell when to do the cluster checks again. Refer to O19.
+
+### 5.3 A sandbox pod that does not start
+
+This section applies after section 5.2: the class of the policy has the proof, and a pod of a sandbox then does not start. Examples:
+
+- One node of the class does not have the handler (S6 is not true), and the test pod was on a different node.
+- A person deleted the RuntimeClass object after the test of the class.
+- Kubernetes stops the pod before its first use, for example because its node has no free disk space.
+- The image or the command of a policy cannot start. Specification 06 lets a user set the image of a template.
+
+At this time:
+
+- Three callers delete a pod with the phase `Failed` or `Succeeded`: `tryAcquire`, `Reap`, and `startBy`. Each one calls `deletePod` with the reason `failed`. None of them writes the message of Kubernetes to the log.
+- The reaper deletes a pod that does not become ready. The reason is `start_error` after 2 minutes, or `not_ready` after the time of `--start-timeout`.
+- When Kubernetes refuses the create request of the pod, `createObjects` removes the new Secret, the new network policy, and the new volume. The log has the message of the API, and the request gets the status 502.
+- In each of the three cases, the next request starts a new attempt immediately. Only a sandbox that refuses its key has a wait (`badKeys`).
 
 Changes:
 
-1. Before warren deletes a pod with the phase `Failed`, it writes one log record with `status.reason` and `status.message` of the pod, the policy, and the runtime class.
-2. Warren counts the pods of one sandbox that fail before they are ready, one after the other. After 2 such pods, it waits before the next start. The wait and its maximum are those of a sandbox that refuses its key (`badKey.backoff`).
-3. In that wait, a request gets the status 502 with a text for the user, and the log names the policy.
-4. A pod that becomes ready sets the count to zero.
+1. A start failure of a sandbox is one of the two events of this table.
 
-The count is in the memory of warren, as the count of refused keys is.
+   | Event | Condition | Place in the code |
+   |---|---|---|
+   | A | Kubernetes refuses the create request of the pod with the status 403 or 422 (`apierrors.IsForbidden`, `apierrors.IsInvalid`). | `createObjects` returns the error in the new value `errPodRefused`. The goroutine of `start` examines it. |
+   | B | Warren deletes a pod with the reason `failed`, `start_error`, or `not_ready`, and the pod gave no lease in this process. | `deletePod`, after the caller got the delete mark (`st.deleting`) |
+
+   - Event A includes each refusal of an admission step. Examples are a RuntimeClass that does not exist, the Pod Security Standard, a LimitRange, and a ResourceQuota that is full. Each of them gives the status 403.
+   - Warren cannot know the admission step from the status. Thus after 2 such refusals, a sandbox has the wait also when the cause is a full quota.
+   - A full ResourceQuota is a usual load condition (`threat-model.md`, section 6, item 9, and S8). The user then gets the replies of the wait below.
+   - After the quota has free space again, the sandbox starts at the first request after the end of its wait. The wait has a maximum of 5 minutes.
+   - The limits `--max-sandboxes` and `--max-sandboxes-per-user` of warren are not event A. They give `backend.ErrCapacity` or `backend.ErrLimit` before the create request, as at this time. Refer to O13.
+2. The state of a sandbox gets the field `leased types.UID`. `tryAcquire` sets it to the UID of the pod at the place where it counts the lease (`st.leases++`). A pod "gave no lease" when the field does not have its UID.
+3. One function records each start failure: `startFailed` in `internal/kube/manager.go`. It gets the name of the sandbox, the policy ID, the class, the node, the reason, and the fields of the cause. Event A has the reason `refused`.
+4. `deletePod` gives the delete mark to one caller only. Thus each pod is one start failure, for each of the three callers. After the work of specification 04, the place is the function `beginStop` of that specification.
+5. `startFailed` adds 1 to the count of the sandbox. It writes one log record with the level `warn` and the message `a sandbox did not start`.
+
+   | Field of the record | Value |
+   |---|---|
+   | `sandbox`, `template`, `runtime_class`, `node`, `reason`, `count` | The name of the sandbox, the policy ID, the class of the pod, the node of the pod, the reason, and the new count. Event A has the class of the policy and no node. |
+   | `pod_reason`, `pod_message` | `status.reason` and `status.message` of the pod. Only for the reason `failed`. The two values can be empty. |
+   | `conditions` | Only for the reason `not_ready`: each condition of the pod that does not have the status `True`, in the form `type=reason: message`. |
+   | `waiting` | Only for the reason `not_ready`: the reasons of the containers that wait. |
+   | `error` | Only for event A: the message of the Kubernetes API. |
+
+   - Each text value has a maximum of 256 bytes.
+   - The record has the policy ID, and not the policy name. A user can set the name of a template (specification 06).
+   - For the reason `start_error`, the record of `startError` of this time gives the cause. That record gets the field `runtime_class`.
+6. The count is in the new map `startFailures map[string]startFailure` of the `Manager`. A record has the fields `count` and `last`, as a record of `badKeys` has. The mutex `m.mu` protects the map.
+7. The wait is the wait of a sandbox that refuses its key. A count of less than 2 gives no wait. The count 2 gives 5 seconds, and each more failure makes the wait 2 times longer. The maximum is 5 minutes.
+8. The method `badKey.backoff` becomes the function `backoff(count int) time.Duration`. The two counts use it.
+9. `tryAcquire` examines the wait in the case `pod == nil`, after the check of `badKeys`. In the wait, it returns the new value `backend.ErrStartFailed`, and it makes no pod.
+10. `startBy` examines the wait before it calls `start`. Thus the start and restart operations of the management API obey the wait.
+11. A lease on a pod of the sandbox removes the record of the sandbox. `Reap` removes a record whose last failure is more than one hour old. The place is the place where it removes the records of `badKeys`.
+12. The count is in the memory of one process, as the count of refused keys is. A restart of warren sets each count to zero. After a restart, a pod that gave a lease to the previous process counts as a pod with no lease.
+13. A pod that has a node and no pod sandbox gets one more log record, before warren stops it. The new function `warnNoSandbox` in `internal/kube/reaper.go` writes it, with the rule of `warnUnschedulable`: one record for each pod.
+    - Condition: the pod has a value in `spec.nodeName`, and its condition `PodReadyToStartContainers` has the status `False` for more than one minute (F13).
+    - The record has the level `warn` and the message `the node of a sandbox does not make the pod sandbox`.
+    - Its fields are `sandbox`, `template`, `runtime_class`, `node`, and `command`. The field `command` has the command of section 5.2.7, with the sandbox namespace.
+    - The times of this time do not change. Warren stops that pod with the reason `not_ready` after the time of `--start-timeout`.
+
+Replies in the wait:
+
+| Caller | Reply |
+|---|---|
+| HTTP request | The status 502 with the text `The terminal cannot start. Tell an administrator.` The metric `warren_proxy_errors_total` gets the kind `backend`, as for each other failure of the backend. |
+| WebSocket | The close code 1011 with the same text. The browser client tries again after this code (`protocol.md`, section 4.2.3). Each attempt in the wait gets the same reply, and warren makes no pod. |
+| Start or restart operation of the management API | The status 502 with the text `The sandbox did not start. Examine the log of warren.` |
+
+- The request of event A gets the reply of this time: the status 502 with the text `The terminal is not available`, or the close code 1011.
+- A request that waits while a pod of event B fails gets the result of its next step in `Acquire`.
+- If the count then gives a wait, the request gets `backend.ErrStartFailed`, with the replies of the table above.
+- If the count gives no wait, the step starts a new pod, and the request continues to wait.
+- If the time of the request ends first, it gets the reply of this time: the status 503, or the close code 1013.
+
+The limit for R3:
+
+- For one sandbox, warren makes a maximum of 2 attempts that fail with no wait. After that, it makes a maximum of one attempt in each wait time. The wait time is 5 seconds at first and 5 minutes at its maximum.
+- An attempt can give a pod that is not ready. Such an attempt also uses the times of this time. The times are 2 minutes for `start_error`, and the time of `--start-timeout` for `not_ready`.
+- The count is for one sandbox. With the scope `chat` or `model`, each new chat ID or model ID is a new sandbox with a count of its own. The limits `--max-sandboxes-per-user` and `--max-sandboxes` then limit the pods that did not stop. Refer to O13.
 
 ### 5.4 User namespace together with a runtime class
 
 `userNamespace: true` gives the pod `hostUsers: false`. The Kubernetes documentation does not define this for Kata (F11).
 
 - Warren does not refuse the combination. A different runtime class, for example a second `runc` class, can support it.
-- Warren writes one warning to its log when it reads a policy that has the two keys. The warning says that the cluster check did not prove the combination.
+- Warren writes a warning to its log when it reads a policy file in which a policy has the two keys. It writes one record for each such policy, at each read of the file that warren accepts.
+- The places are `run` and `watchPolicies` in `cmd/warren/main.go`: the read at the start, and each read of a changed file. A read of one policy (`Get`, the reaper, a request) writes no such record.
+- New method in `internal/policy/policy.go`: `func (p Policy) ClassWarning() string`. It returns the text below when the policy has `userNamespace: true` and a runtime class. If not, it returns an empty text.
+- New function in `cmd/warren/main.go`: `warnUserNamespaceClass(logger, policies)`. It writes one record with the level `warn` for each policy with a text. The record has the field `template` with the policy ID.
+- With the function of specification 06 on, the callers also give the base policy to the function (specification 06, section 4). The value of its field `template` is `templates.base`. A user template gets no record of its own.
+- The text of the warning stays true after each cluster check: "The policy has `userNamespace: true` and a runtime class. The cluster checks of warren do not prove this combination. With a runtime that uses virtual machines, the user IDs in the sandbox show nothing about the user IDs on the node."
 - If the Kubernetes API ignores `hostUsers`, the code of this time already deletes the pod and reports an error (`createObjects`).
+- With a Kata class, a check in the sandbox reads the kernel of the virtual machine. It cannot show the user IDs on the node. Thus the cluster check with `RUNTIME_CLASS` records the result of the policy `userns` as a fact, and not as a proof (section 6.2.4). Refer to O10.
+- The documents tell the administrator not to rely on `userNamespace: true` together with a class for virtual machines (section 8).
 
 ### 5.5 Resources
 
-- Kata makes the virtual machine with the CPU and the memory of the limits of the pod. A warren sandbox always has these limits (`policies.md`, section 6).
-- The memory request of a policy is less than its limit by default. A virtual machine can use all the memory of its limit. With many microVMs, set the request near the limit, so that the scheduler puts on a node only the microVMs that the node has memory for.
+- With the `runtime-rs` shim, Kata sets the size of the microVM before its start (F17). The size does not change while the pod operates.
+- The memory of the microVM is the memory limit of the pod plus the Kata key `overhead_memory`. The number of processors is the CPU limit plus `overhead_vcpus`, rounded up, with a minimum of 1.
+- A warren sandbox always has these limits (`policies.md`, section 6). The limits of the container apply in the microVM.
+- The overhead of the RuntimeClass object (S7) is a different value. Kata does not read it. It must be more than the two Kata keys, because it also includes the Kata processes on the node.
+- The kubelet limits the cgroup of the pod to the limits plus that overhead (F10). With S12, each Kata process of the sandbox is in that cgroup. An overhead that is too small then stops the microVM.
+- The memory request of a policy is less than its limit by default. A microVM can use all the memory of its limit.
+- With QEMU and `virtio-fs`, the memory of each microVM is a file in `/dev/shm` of its node (F16). The scheduler and the kubelet do not know this limit.
+- When `/dev/shm` is full, a new sandbox does not start, and a sandbox that operates stops. One sandbox that uses its memory can thus stop other sandboxes of the node.
+- Thus two rules apply to a cluster with this configuration. The node rule is S11. The policy rule is: each policy with a Kata class sets `resources.requests.memory` to the value of `resources.limits.memory`.
+- With the two rules and the overhead of S7, the scheduler gives a node only the microVMs that fit in `/dev/shm` of that node.
+- The test pod of a named class obeys the policy rule: its memory request is its memory limit (section 5.2.3).
+- Warren cannot enforce the policy rule: it does not know which class is a Kata class. The documents give the rule (section 8).
 - The start of a microVM takes more time than the start of a container. The time limits of warren (50 seconds for a request, `--start-timeout` for the pod) need no change. The metric `warren_sandbox_cold_start_seconds` shows the real time.
 
 ### 5.6 Chart
 
-The chart of specification 02 needs no new value. The installation document gets one paragraph that refers to `isolation.md`.
+The chart of specification 02 needs no new value, and its Role needs no new rule. The installation document gets one paragraph that refers to `isolation.md`.
 
 ### 5.7 The runtime for sandboxes
 
-This section gives the requirements for the runtime that the sandboxes use. The administrator of the cluster makes it. Warren cannot examine most of these settings, thus the cluster check of section 6.2 must prove them.
+This section gives the requirements for the runtime that the sandboxes use. The administrator of the cluster makes it. Warren can examine none of these settings.
+Thus each requirement has a check. The column "Check" gives it: a row of the table in section 6.2.5, or an inspection of section 6.3.
 
-| No. | Requirement | Cause |
+| No. | Requirement | Cause | Check |
+|---|---|---|---|
+| S1 | The runtime, its Kata configuration file, and its RuntimeClass object are only for sandboxes (R7). Kubernetes does not limit a RuntimeClass object to a namespace. Thus S1 is a rule for the administrator of the cluster. Refer to O21. | A change for a different workload must not change the sandboxes of the users. | I1 |
+| S2 | The Kata configuration sets no block mode for `emptyDir`: the key `emptydir_mode` has the value `shared-fs`, which is the default. The configuration file is in a directory of its own, with a directory `config.d` of its own. No drop-in file of a different runtime applies to it (K9). | F6. The size limits of `policies.md`, sections 6 and 7.3, must have their usual effect. | C5, I1 |
+| S3 | No pod annotation can change the microVM. The entry of the container runtime has `pod_annotations = []` and `container_annotations = []`. The Kata configuration has `enable_annotations = []`. | A sandbox is hostile. Warren sets no such annotation, and a different client of the Kubernetes API must not get more than the policy gives. The Kata key alone is not sufficient: it controls only the annotations for the hypervisor (F19). | C6, I2 |
+| S4 | The entry of the container runtime sets `privileged_without_host_devices`, and the sandbox namespace enforces the "restricted" Pod Security Standard. Thus no container is privileged, and no container gets a device of the host. | A sandbox pod is never privileged (`isolation.md`, section 2). No setting of the runtime refuses a privileged container (F20). | I2, and the check of the namespace label in `isolation.py` |
+| S5 | The guest has no debug console (`debug_console_enabled = false`). The key `cpu_features` removes the virtualization function of the processor from the guest: `vmx=off` on an Intel processor, `svm=off` on an AMD processor. | Less code that a sandbox can get to. | C9, I2 |
+| S6 | The RuntimeClass object selects the nodes that have the runtime (F9). | A pod on a node with no Kata does not start (result 4 of section 3). | C10 |
+| S7 | The RuntimeClass object has an overhead that a measurement gives, with a margin (F10). Each of its two values is more than its Kata key: `overhead_memory` and `overhead_vcpus` (F17). | The scheduler and the ResourceQuota of the sandbox namespace then count the real memory. The kubelet limits the cgroup of the pod to the limits plus the overhead. With S12, an overhead that is too small stops the microVM. | C10, C11, I6 |
+| S8 | The memory overhead of S7 is in the sum that the ResourceQuota of the sandbox namespace permits. | `threat-model.md`, section 6, item 9. | I5 |
+| S9 | The Kata configuration sets `disable_guest_seccomp = false`, and the agent of the guest image applies seccomp profiles. | F14. Each sandbox has the default seccomp profile (`isolation.md`, section 2). Without the setting, that profile has no effect in the virtual machine. | C8 |
+| S10 | The Kata configuration sets the seccomp filter of the hypervisor process to the value of F15. | F15. The hypervisor process operates on the node, and a sandbox is hostile. | I3 |
+| S11 | On each node of the runtime, `/dev/shm` has a minimum size: the allocatable memory of the node minus the sum of the memory requests of the pods on that node that have no Kata class. Its size is not more than the allocatable memory of the node. | F16. Without it, one sandbox can stop other sandboxes of the node. The minimum is the memory that the scheduler can give to Kata pods on that node. | I4 |
+| S12 | The Kata configuration sets `sandbox_cgroup_only = true`. | F18. A sandbox is hostile, and it controls the input and the output that the Kata processes on the node do. With the value `false`, these processes have no limit (`threat-model.md`, section 4.4). | I6 |
+
+- The sum of S11 changes with the pods of the node. A size of `/dev/shm` that is equal to the allocatable memory of the node obeys S11 for each sum.
+- S2 names the key of the `runtime-rs` shim. The Go shim has a different key for `emptyDir`, `disable_guest_empty_dir`. This document does not examine it. Check C5 must pass on the runtime in use.
+- The release already has values for the two Kata keys of S7. S7 does not tell the administrator to change them.
+- The release gives `true` for the key of S12 with QEMU and `runtime-rs` (F18). S12 makes the value explicit, because the general Kata documents give a different default. Refer to O22.
+
+On the cluster of the owner, the runtime `kata-ci` already has four of these settings: S3, S10, the first part of S4, and S5 for an Intel processor (K4).
+The runtime for sandboxes keeps them, in its own directory `config.d` (result 3 of section 3.1). It is different in S1, S2, and S9, and it sets the key of S12. Refer to O16 for S9 and S10.
+
+### 5.8 Changes for an installation with no runtime class
+
+This section gives the changes of R6. Condition: the policy file has no runtime class, and no pod of warren has a runtime class. The installation then gets only these changes.
+The policy file includes `defaults` and `templates.base`. A pod of the cache that has a class adds that class to the list (section 5.2.1), and sections 5.2.1 to 5.2.6 then apply.
+
+| No. | Change | Section |
 |---|---|---|
-| S1 | The runtime and its RuntimeClass object are only for sandboxes (R7). | A change for a different workload must not change the sandboxes of the users. |
-| S2 | The Kata configuration sets no block mode for `emptyDir`. | F6. The size limits of `policies.md`, sections 6 and 7.3, must have their usual effect. |
-| S3 | No pod annotation can change the virtual machine. | A sandbox is hostile. Warren sets no such annotation, and a different client of the Kubernetes API must not get more than the policy gives. |
-| S4 | The configuration permits no privileged container and no device of the host. | A sandbox pod is never privileged (`isolation.md`, section 2). |
-| S5 | The guest has no debug console, and no second level of virtual machines. | Less code that a sandbox can get to. |
-| S6 | The RuntimeClass object selects the nodes that have the runtime (F9). | A pod on a node with no Kata fails (F8). |
-| S7 | The RuntimeClass object has an overhead that a measurement gives, with a margin (F10). | The scheduler and the ResourceQuota of the sandbox namespace then count the real memory. |
-| S8 | The memory overhead of S7 is in the sum that the ResourceQuota of the sandbox namespace permits. | `threat-model.md`, section 6, item 9. |
+| E1 | When the test pod does not start, the retry wait becomes longer: 1, 2, 4, 8, and then 15 minutes. At this time, it is always one minute. This applies to each of the three results of section 5.2.4: a refused create request, a test pod that does not become ready, and a test pod that stops before it is ready. It also applies to a fault that goes away, for example a ResourceQuota that is full, or nodes that start again. After the administrator corrects the fault, the class gets its proof at the next test. That test comes after a maximum of 15 minutes. A new start of warren (`kubectl rollout restart`) does the test immediately. | 5.2.4, 5.2.7 |
+| E2 | Warren writes the warning for a test that is not possible only when the text changes, or after one hour. At this time, it writes the warning after each such test. | 5.2.4 |
+| E3 | The problem text of a test pod has the new case of `canaryProblem`, and `status.message` for a test pod that stopped. | 5.2.7 |
+| E4 | A sandbox whose pods do not start, or whose pod Kubernetes refuses, gets a count, the log record `a sandbox did not start`, and a wait. In the wait, a request gets the replies of section 5.3, and warren makes no pod. | 5.3 |
+| E5 | A pod that has a node and no pod sandbox gets the log record of `warnNoSandbox`. | 5.3 |
+| E6 | The log records of the test and the record of `startError` get the field `runtime_class`, with an empty value. | 5.2.3, 5.3 |
+| E7 | The new metric `warren_network_test_proven` has one series, with an empty label. | 5.2.6 |
 
-On the cluster of the owner, the runtime `kata-ci` already has the settings S3 and S5 (K4, and the same file). The runtime for sandboxes keeps them, and it is different in S2 and S4.
+All other behaviour stays. Warren has one class, one test at the start, and one test each hour. The body of `/readyz` and the replies of a warren that is not ready do not change.
 
 ## 6. Tests
 
 ### 6.1 Unit tests
 
+The test helpers of this time change, because the one result of the test becomes one result for each class:
+
+- The tests of `internal/kube` read and write the field `m.enforcement` in 43 lines at this time. They call `buildCanary`, `checkEnforcement`, and `examineEnforcement` with no class.
+- The policy set of these tests has the policy `tuned` with the class `gvisor` (`manager_test.go`). Thus the set has two classes.
+- The helper `newManager` of `manager_test.go` gives the proof to each class of the policy set of the test.
+- New helpers in the test files read and set the result of one class. The tests of this time use them in place of the field.
+- Some tests count test pods or connection attempts. Such a test sets the number of classes of its policy set, or it uses a set with one class.
+- These changes are changes of the test code only. The condition and the result of each test of this time stay, with the exceptions of section 5.8.
+
+The classes and the test of the network plugin:
+
 | Test | Package | What it shows |
 |---|---|---|
-| Policies with two classes and one policy with no class: warren does three tests, one after the other. Each test pod has its class. | `internal/kube` | R2 |
+| Policies with two classes and one policy with no class: `classList` gives three classes, with the class "no value" first. Warren does three tests, one after the other. Each test pod has its class. The test pod of a named class has a memory request of `512Mi`. The test pod of the class "no value" has the request of this time, `128Mi`. | `internal/kube` | R2, sections 5.2.1 and 5.2.3 |
+| A class that only a pod of the cache gives is in the list. | `internal/kube` | Section 5.2.1 |
+| `template.Source` with the function on, a class in `defaults`, no class in `templates.base`, and a different class in each file policy: `RuntimeClasses` has the class of `defaults`, also with no user template. With a class in `templates.base`, it has that class. | `internal/template`, `internal/kube` | R1, section 5.2.1 |
+| `template.Source` with the function off: `RuntimeClasses` has only the classes of the file policies, and `Base` returns `false`. | `internal/template` | Section 5.2.1 |
+| A class that only the user templates have: its test pod gets the pull secrets, the node selector, and the tolerations of the base policy. The test pod of a class that only a pod has gets none of the three settings. | `internal/kube` | Section 5.2.3 |
+| The pod of a user template has the class of the base policy in `spec.runtimeClassName`. Its start needs the proof of that class. | `internal/kube` | R1, section 5.2.5 |
+| A class goes out of the list: warren removes its result. The class comes back: it has no proof. | `internal/kube` | Section 5.2.1 |
 | The test of one class fails: a sandbox of that class does not start, and a sandbox of a different class starts. | `internal/kube` | R2 |
-| A changed policy file adds a class: its sandboxes start only after its test. | `internal/kube` | R2 |
-| The readiness address names the classes that have no proof. | `internal/kube`, `cmd/warren` | R2 |
-| A policy file with no runtime class: one test, with the behaviour of this time. | `internal/kube` | R6 |
-| A pod with the phase `Failed`: the log has the reason and the message one time. | `internal/kube` | R3 |
-| Three pods that fail in sequence: the third start waits, and the request gets an error with no new pod. | `internal/kube` | R3 |
-| After a pod that became ready, a failed pod does not cause a wait. | `internal/kube` | R3 |
-| A policy with `userNamespace: true` and a runtime class is valid, and the log has one warning. | `internal/policy`, `cmd/warren` | Section 5.4 |
+| The result `errNotEnforced` for one class: only that class loses the proof, and each other class is due at once. | `internal/kube` | Section 5.2.2 |
+| With the flag `--skip-network-policy-test`: warren makes no test pod, and each class has the proof. | `internal/kube` | Section 5.2.2 |
+| A changed policy file adds a class: its sandboxes start only after its test. The test starts 30 seconds or less after the change. | `internal/kube` | R2, section 5.2.4 |
+| The test pod of a class does not start 5 times in sequence: the retry waits are 1, 2, 4, 8, and 15 minutes. The test has one sub-case for each of the three results of section 5.2.4: a refused create request, a pod that does not become ready, and a pod with the phase `Failed`. A test with a different result sets the wait to 1 minute again. | `internal/kube` | R3, section 5.2.4 |
+| Two classes, and the test pod of the first class cannot start: the second class has the proof after one test of the first class. | `internal/kube` | Sections 5.2.4 and 5.2.6 |
+| Three tests in sequence with the same problem text give one warning. A different text gives a second warning. The same text after one hour gives one more. A different name of the test pod is not a different text. | `internal/kube` | Section 5.2.4 |
+| `canaryProblem`: a pod with a node and the condition `PodReadyToStartContainers` with the status `False` gives the text of section 5.2.7. The text has the name of the node and the namespace of the pod. A pod with no such condition gives the text of this time. A pod that stopped gives its `status.message`, with a maximum of 256 bytes. | `internal/kube` | Section 5.2.7 |
+| A policy file with no runtime class, and no pod with a class: one test, with the behaviour of this time and the changes of section 5.8. | `internal/kube` | R6 |
 
-### 6.2 Cluster check with Kata
+The class that a request needs, and the readiness:
 
-The kind cluster cannot do this check. It needs a cluster whose nodes can start virtual machines.
+| Test | Package | What it shows |
+|---|---|---|
+| A policy gets a new class while its pod operates: a request gets a lease while the class of the pod has the proof. A new start needs the proof of the new class. | `internal/kube` | Section 5.2.5 |
+| `Restart` and `startBy` with no proof for the class of the policy: the result is `backend.ErrNotReady`, and warren deletes no pod. | `internal/kube` | Section 5.2.5 |
+| `Reap` with two pods of a previous version and two classes: warren stops only the pod whose class has the proof, with the reason `no_network_policy`. | `internal/kube` | Section 5.2.5 |
+| `Stop` and `clear` operate when no class has the proof. | `internal/kube` | Section 5.2.5 |
+| `readyzHandler`, no class with the proof: the status 503, and one line for each class. | `cmd/warren`, `internal/kube` | Section 5.2.6 |
+| `readyzHandler`, one class with the proof and one without: the status 200, the line `ok`, and the line of the second class with its name. | `cmd/warren`, `internal/kube` | Section 5.2.6 |
+| `readyzHandler`, only the class "no value": the replies of this time, byte for byte. `NotReadyReason` returns the text of this time for each condition. | `cmd/warren`, `internal/kube` | R6 |
+| `NotReadyReason` with two classes and no proof: the two lines of `Readiness`, with one line feed between them and none at the end. With one class that has the proof: an empty text. | `internal/kube` | Section 5.2.6 |
+| With the function of specification 06 on and a template cache that is not complete: `Readiness` returns `false` and the one line of specification 06, section 7.6. `/readyz` gives the status 503 with that text. | `internal/kube`, `cmd/warren` | Section 5.2.6 |
+| The gauge `warren_network_test_proven` has the value 1 or 0 for each class of the list. It has no series for a class that went out of the list. | `internal/kube`, `internal/metrics` | Section 5.2.6 |
+| `reportClasses`: one warning for a policy whose pods have a different class, one time for each value of `policiesSince()`. The record has the message and the four fields of section 5.1. | `internal/kube` | Section 5.1 |
 
-- `test/cluster/run.sh` gets the variable `RUNTIME_CLASS`. With a value, the script puts it into `defaults.runtimeClassName` of the policy file.
-- The script copies its images into a kind cluster at this time. It gets a mode for a cluster that exists: the variable `KUBE_CONTEXT` selects the cluster, and `WARREN_IMAGE` is then an image in a registry that the cluster can get. The script uses two namespaces that have nothing else, and it removes them at its end.
-- The three scripts `lifecycle.py`, `storage.py`, and `isolation.py` run with no other change.
-- `isolation.py` gets one more check with `RUNTIME_CLASS`: the kernel version in the sandbox is different from the kernel version of the node.
+A sandbox pod that does not start:
 
-The checks that matter most for Kata:
+| Test | Package | What it shows |
+|---|---|---|
+| A pod with the phase `Failed` and no lease. The test has one sub-case for each of the three callers `tryAcquire`, `Reap`, and `startBy`. The log has one record `a sandbox did not start` with `pod_reason` and `pod_message`. The count gets 1 more. | `internal/kube` | R3 |
+| Two callers delete one failed pod at the same time: the log has one record, and the count gets 1 more. | `internal/kube` | Section 5.3 |
+| Warren deletes a pod with the reason `start_error` or `not_ready` and no lease: the count gets 1 more. The record for `not_ready` has the conditions and the reasons of the containers that wait. | `internal/kube` | Section 5.3 |
+| Kubernetes refuses the create request with the status 403 or 422: the count gets 1 more, and the record has the reason `refused`. A refusal with the status 409 or 500 does not count. | `internal/kube` | Section 5.3 |
+| A refusal with the status 403 and the text of a full quota (`exceeded quota`) counts as event A. After 2 such refusals, the next request gets `backend.ErrStartFailed`. | `internal/kube` | Section 5.3 |
+| A request waits in `Acquire`, and two pods of its sandbox fail in sequence with the phase `Failed`: the request gets `backend.ErrStartFailed`. Warren makes no third pod. | `internal/kube` | Section 5.3 |
+| Two start failures in sequence: the next request in the wait gets `backend.ErrStartFailed`, and warren makes no pod. The wait is 5 seconds after 2 failures, and its maximum is 5 minutes. | `internal/kube` | R3 |
+| `startBy` in the wait returns `backend.ErrStartFailed`, and warren makes no pod. | `internal/kube` | Section 5.3 |
+| `backend.ErrStartFailed`: an HTTP request gets the status 502 with the text of section 5.3. A WebSocket gets the close code 1011 with the same text. | `internal/proxy` | Section 5.3 |
+| `backend.ErrStartFailed`: the start and restart operations of the management API get the status 502 with the text of section 5.3. | `internal/api` | Section 5.3 |
+| After a pod that gave a lease, a failed pod does not add to the count. A lease removes the record of the sandbox. | `internal/kube` | R3 |
+| `Reap` removes a record whose last failure is more than one hour old. | `internal/kube` | Section 5.3 |
+| The function `backoff` gives the waits of this time for a sandbox that refuses its key. | `internal/kube` | R6 |
+| `warnNoSandbox`: one record for a pod that has a node and no pod sandbox for more than one minute. The record has the message and the five fields of section 5.3. A second call for the same pod gives no record. | `internal/kube` | Section 5.3 |
+| A policy with `userNamespace: true` and a runtime class is valid. `ClassWarning` gives the text of section 5.4 for it, and an empty text for a policy with only one of the two keys. | `internal/policy` | Section 5.4 |
+| `watchPolicies` with a file in which two policies have the two keys: the log has two records with the text and the policy IDs. A second accepted read gives two more. A call of `Get` gives none. With the function of specification 06 on, the base policy gives one record. | `cmd/warren` | Section 5.4 |
 
-| Subject | Why |
+### 6.2 Cluster checks on a cluster with Kata
+
+The kind cluster has no installation of Kata. Thus the cluster checks get a second mode, for a cluster that exists.
+
+- The checks of this time cannot do this. They use `docker exec` for `kubectl`, the address of the kind node, node ports, and addresses that they add to the node. They use a fixed key and fixed namespace names.
+- This section builds on the layout of specification 02, section 7.3: the checks install warren with the chart. The work of specification 02 comes first.
+- The workflow `e2e.yml` of specification 01 does the checks of the kind mode each night, and before a release. This includes the check `runtimeclass`. Section 6.4 gives the time of that check.
+- The checks of the cluster mode are manual. The CI has no cluster with Kata, and it gets no credential for a cluster of users.
+
+Rules for the manual checks. Refer to O20.
+
+| No. | Rule |
 |---|---|
-| The network rules of `isolation.py` | Result 2 of section 3 is an inference. |
-| A write to a persistent home directory, a stop, and a new start with the same files | The volume goes through `virtio-fs` (F7). The group of the files must be correct. |
-| A policy with ephemeral storage and a small size: the sandbox operates for 30 minutes with no data, and Kubernetes stops it when it writes more than its size | S2 |
-| A pod in the sandbox namespace with an annotation that asks for more memory for the virtual machine gets no more memory | S3 |
-| The read-only root file system and the writes to `/tmp` | The security settings in the virtual machine |
-| The memory limit: what occurs when a process uses more, and if the sandbox stays usable | The limit is the size of the virtual machine. The result can be different from a usual container. |
-| A terminal WebSocket, the port proxy, and a file transfer of 64 MiB | The data path through the `tap` interface |
-| The time of a cold start | Section 5.5 |
+| N1 | The administrator of the cluster with Kata does the checks of the cluster mode and the inspections of section 6.3. The person who makes the record can be the same person. |
+| N2 | The first run comes before `feature-parity.md` and `isolation.md` call the Kata configuration "tested" (section 7). |
+| N3 | Do the checks and the inspections again after each change of one of four items on the cluster. The items are the Kata release, the configuration of the runtime for sandboxes, the network plugin with its configuration, and the minor version of Kubernetes. |
+| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go`). |
+| N5 | A release of warren does not wait for these checks. The release gate of specification 02 uses only the workflows of the CI. |
+| N6 | The record of section 6.3 gives the commit of warren and the date. Thus a reader can see which version has the proof. |
 
-The check is manual. The CI does not have such a cluster. Record the Kata version, the class, the Kubernetes version, and the result in `isolation.md`.
+#### 6.2.1 The two modes and the inputs
+
+| Mode | Selection | Cluster |
+|---|---|---|
+| kind | The variable `KUBE_CONTEXT` is empty. | The kind cluster `warren-dev` of `setup.sh`, with the steps of specification 02, section 7.3 |
+| cluster | `KUBE_CONTEXT` has the name of a context in the kubeconfig file of the operator. | A cluster that exists |
+
+The inputs of `test/cluster/run.sh` are environment variables. The repository has no value for them.
+
+| Variable | Function |
+|---|---|
+| `KUBE_CONTEXT` | Selects the cluster mode. `run.sh` then uses `kubectl --context` and `helm --kube-context` with the value. |
+| `WARREN_IMAGE` | Necessary in the cluster mode: an image in a registry that the nodes can pull with no pull secret. `run.sh` puts its parts into `image.repository`, and into `image.tag` or `image.digest`. It builds and copies no image. |
+| `RUNTIME_CLASS` | The name of a RuntimeClass object. `run.sh` puts it into `defaults.runtimeClassName` of the policy file. The check `kata` needs it. |
+| `STORAGE_CLASS` | The name of a StorageClass object. `run.sh` puts it into `defaults.storage.storageClassName` of the policy file. With no value, the default class of the cluster applies. |
+| `EGRESS_BLOCKED_CIDRS` | A list of networks with commas. `run.sh` puts it into the value `network.egressBlockedCIDRs` of the chart. |
+| `ACCEPTED_NETWORK_POLICIES` | A list of names with commas. `run.sh` puts it into the value `network.acceptedNetworkPolicies` of the chart. |
+| `PUBLIC_OK_ADDRESS`, `PUBLIC_BLOCKED_ADDRESS` | Only for the cluster mode. Each value is an address and a TCP port, for example `192.0.2.10:443`. The two servers are outside of the cluster and accept a TCP connection. An IPv6 address is in square brackets. |
+| `TIME_FACTOR` | A number. The default is 1. The check programs multiply each wait time by it. |
+
+- In the cluster mode, `run.sh` adds the address of `PUBLIC_BLOCKED_ADDRESS` to `network.egressBlockedCIDRs` for the check `isolation`. In the kind mode, the address is the constant of specification 02, section 7.3.
+- The address of `PUBLIC_OK_ADDRESS` must not be in a network of `EGRESS_BLOCKED_CIDRS`.
+- `run.sh` writes the policy file of the run into a temporary directory. The file is `policies.yaml` (specification 02, section 7.3) with new lines after the line `defaults:`.
+- The new lines are: `runtimeClassName` when `RUNTIME_CLASS` has a value, and `storage: {storageClassName: ...}` when `STORAGE_CLASS` has a value.
+- With `RUNTIME_CLASS`, a third new line is `resources: {requests: {memory: 2Gi}}`. The memory request of each check policy is then its memory limit, as the policy rule of section 5.5 tells. The policy `tuned` keeps its own request, because `storage.py` examines it.
+- `run.sh` stops with an error if `defaults` in `policies.yaml` already has one of these keys.
+- The ConfigMap `warren-test-policies` gets the policy file of the run. A program that reads `policies.yaml` reads the policy file of the run.
+
+`run.sh` gives these variables to each check program:
+
+| Variable | Kind mode | Cluster mode |
+|---|---|---|
+| `KUBECTL` | `docker exec -i warren-dev-control-plane kubectl` | `kubectl --context <KUBE_CONTEXT>` |
+| `WARREN_URL`, `WARREN_ADMIN_URL` | The address of the node with the node ports 30080 and 30090 | `http://127.0.0.1:` and a free local port, for each of the two |
+| `WARREN_KEY` | The key of `key.yaml` (specification 02, section 7.3) | The key of the run (section 6.2.2) |
+| `WARREN_NAMESPACE`, `SANDBOX_NAMESPACE`, `TARGET_NAMESPACE` | `warren-system`, `warren-sandboxes`, `wtarget` | The three namespaces of the run (section 6.2.2) |
+| `POLICY_FILE` | The path of the policy file of the run | The same |
+| `CHECK_MODE` | `kind` | `cluster` |
+| `RUNTIME_CLASS`, `PUBLIC_OK_ADDRESS`, `PUBLIC_BLOCKED_ADDRESS`, `TIME_FACTOR` | With no change | With no change |
+
+The new file `test/cluster/common.py` reads these variables. It has the functions that the three programs have as copies at this time: `kubectl`, `call`, `check`, and `wait`.
+
+- It also has `skip` and `info` (section 6.2.4), and `restart_warren`.
+- In the cluster mode, `common.py` starts `kubectl port-forward --address 127.0.0.1` to the warren pod, with the two local ports. It stops the command when the program ends.
+- A port forward ends when its pod stops. Thus `restart_warren` starts warren again, waits for the rollout, and starts a new port forward. The programs call it in place of their `kubectl rollout` commands.
+
+The check names and the default list:
+
+| Mode | Valid names | Default list |
+|---|---|---|
+| kind | Each name of this time, and `runtimeclass` and `kata` | The list of this time, and then `runtimeclass` |
+| cluster | `isolation`, `storage`, `lifecycle`, `templates`, and `kata` | `isolation`, `storage`, `lifecycle`, and then `kata` and `templates` when `RUNTIME_CLASS` has a value |
+
+- The names of this time are the names of specification 02, section 7.3, and `lifetime` (specification 04) and `templates` (specification 06). Those specifications come before this work.
+- `run.sh` refuses the name `kata` when `RUNTIME_CLASS` is empty.
+- In the cluster mode, it refuses the names `chart` and `runtimeclass`. These two checks make objects that are not in a namespace of the run.
+- In the cluster mode, it also refuses the name `lifetime`. That check examines no function that depends on the runtime.
+- The check `templates` is the program `templates.py` of specification 06, section 10.1. In the cluster mode, it shows R1 for the user templates (row C18 of section 6.2.5).
+- For that check, `run.sh` gives the value `templates.rbac=true` in the two modes, as specification 06 tells. In the cluster mode, the nodes pull the image of its `allowedImages` from the public registry.
+
+#### 6.2.2 Rules for the cluster mode
+
+These rules give R8. Refer to O9.
+
+| No. | Rule |
+|---|---|
+| M1 | Each run has an ID: 8 random hexadecimal characters. |
+| M2 | `run.sh` makes three namespaces with `kubectl create namespace`: `warren-check-<ID>-system`, `warren-check-<ID>-sandboxes`, and `warren-check-<ID>-target`. If a name exists, the command fails, and `run.sh` stops. |
+| M3 | Each of the three namespaces has the label `warren.coderpunch.io/check-run: <ID>`. The sandbox namespace also has the two Pod Security labels of specification 02, section 4.3. The chart gets `sandboxNamespace.create: false`. |
+| M4 | Each write of `run.sh` and of a check program is in one of the three namespaces. The programs only read these objects outside of them: Node, RuntimeClass, StorageClass, PersistentVolume, and the Services and the EndpointSlice of the API server and of the DNS. |
+| M5 | Before a delete with `--all`, `common.py` reads the label of M3 on the namespace. It stops if the label is absent. |
+| M6 | The key of the run is the output of `openssl rand -hex 32`. `run.sh` writes it to a file in the temporary directory, and makes the Secret `warren-check-key` from the file. The chart gets `connectionKey.existingSecret.name`. The key is not in a command line and not in an output file. |
+| M7 | Warren has only the `ClusterIP` Service of the chart. `run.sh` does not apply `nodeport.yaml`. The programs connect through the port forward of section 6.2.1, on the loopback address of the computer of the operator. |
+| M8 | `networkPolicy.enabled` is `true`. `openWebUI.namespaceSelector` selects the first namespace of the run by the label `kubernetes.io/metadata.name`. `openWebUI.podSelector` has the label `warren.coderpunch.io/check-client: none`, which no pod has. `metrics.allowFrom` is empty. Thus no pod of the cluster can connect to warren. A port forward continues to operate (specification 02, section 4.7). |
+| M9 | `logLevel` is `info`. The records that the checks read have the level `info` or `warn`. |
+| M10 | The checks change no node: no address on a node, no pod with the network of the host, and no `docker` command. |
+| M11 | `run.sh` stops if the storage class of the run does not have the reclaim policy `Delete`. The storage system then removes each PersistentVolume of the run with its volume. |
+| M12 | At its end, `run.sh` saves the log of warren, removes the release with `helm uninstall`, and deletes the three namespaces by the label of M3. A `trap` does this also after an error and after an interrupt signal. |
+| M13 | After M12, `run.sh` lists each PersistentVolume whose claim was in the sandbox namespace of the run. The list must be empty. |
+
+- The values of M3 and M6 to M9 are in the new file `test/cluster/values-cluster.yaml`. `run.sh` gives the names of the run with `--set`.
+- The release name is `warren`, as in the kind mode. The release namespace is the first namespace of the run.
+- The times and the limits are the values of `values.yaml` of specification 02, section 7.3.
+- The operator needs these permissions: make and delete namespaces, all operations in the three namespaces, and read the objects of M4.
+- The `.out` files of a run have addresses of the cluster. Do not put them into the repository or into a public report. The record of section 6.3 has no addresses.
+
+#### 6.2.3 Changes of the files in `test/cluster/`
+
+The line numbers are the lines of this time. The changes of specifications 02 to 06 apply first.
+
+- Specifications 03 and 05 add parts to `storage.py` and `lifecycle.py`. Specifications 04 and 06 add the programs `lifetime.py` and `templates.py`.
+- The rules of the rows for `storage.py` and `lifecycle.py` also apply to the parts that specifications 03 and 05 add. The constants and the functions come from `common.py`, and each namespace name comes from a variable.
+- In those parts, `restart_warren` replaces each `kubectl rollout` command, and the policy file of the run replaces `policies.yaml`.
+- `lifetime.py` operates only in the kind mode (section 6.2.1). The values of that mode are the values of this time. Thus the program needs no change.
+
+| File and lines | Change |
+|---|---|
+| `run.sh`, lines 10-11 and 17-47 | The two modes, the inputs, and the variables of section 6.2.1. The image build and the image copy are only for the kind mode. |
+| `run.sh`, lines 28-36 and 49-62 | The policy file of the run, the rules of section 6.2.2, and the names `kata` and `runtimeclass`. The names and the default list of each mode (section 6.2.1). The result line of a check also has the number of `SKIP` lines. |
+| `common.py` | New. Refer to section 6.2.1. |
+| `isolation.py`, lines 5-7, 14-23, and 63-64; `storage.py`, lines 5-8, 13-15, and 31-35; `lifecycle.py`, lines 6-9, 13-15, 32, and 35 | The constants and the functions come from `common.py`. Each namespace name comes from a variable. |
+| `lifecycle.py`, line 99 | The WebSocket address comes from `WARREN_URL`. |
+| `isolation.py`, lines 80-81 and 90 | Only in the kind mode: the two addresses on the node, and the pod `onnode`. In the cluster mode, the two public addresses come from the variables. |
+| `isolation.py`, lines 85-87 | The pod `inside` gets the security settings of the "restricted" Pod Security Standard. A cluster can enforce that standard in each namespace. |
+| `isolation.py`, lines 82-89 | The listener of the pod `inside` listens on each address family of the pod, on its two ports. One server is for `0.0.0.0`. A second server is for `::`, with `AF_INET6` and the socket option `IPV6_V6ONLY`. If the bind to `::` fails, the listener continues with the first server only. |
+| `isolation.py`, lines 88 and 92 | The pods are in the namespace of `TARGET_NAMESPACE`. In the cluster mode, the program does not make the namespace (rule M2), and it waits for 1 pod. In the kind mode, it makes the namespace and waits for 2 pods, as at this time. |
+| `isolation.py`, line 109 | In the kind mode, the policy `database` gets one `cidr` entry for each address of `status.podIPs` of the pod `inside`. The prefix is `/32` for IPv4 and `/128` for IPv6. Each entry has the port 8000. In the cluster mode, it gets one entry of the pods form (`policies.md`, section 14.1): `namespace` is the value of `TARGET_NAMESPACE`, `podLabels` is `app: inside`, and `ports` is `[8000]`. The pod `inside` already has that label (line 85). Cause: K11. |
+| `isolation.py`, lines 93, 148-151, and 160 | The program reads each address: `status.podIPs` of a pod and `spec.clusterIPs` of a Service. |
+| `isolation.py`, lines 186-187 | The probes do not use the address of the kind node. They use each address and the port of the EndpointSlice `kubernetes`. They also use the port 10250 on each `InternalIP` and `ExternalIP` of each Node. |
+| `isolation.py`, lines 180-190, 201, 208, 219, 222-223, 269, and 273 | Each probe runs for each address of its destination, thus for IPv4 and for IPv6. The name of a check gets the family, and not the address. |
+| `isolation.py`, lines 57-61, 193, and 225 | `resolve` uses `getaddrinfo`. The check compares the result with all `clusterIPs` of the Service. |
+| `isolation.py`, lines 198-200 | `from_pod` selects the address family from the address, as `probe` does. |
+| `isolation.py`, lines 174-177 | The command gets `--dry-run=server`. A cluster that does not refuse the pod then makes no privileged pod. |
+| `isolation.py`, lines 194-195, 209, 217, 224, 276, and 285 | The public addresses come from `common.py`. Refer to section 6.2.4 for a run with no such address. |
+| `isolation.py`, lines 236-239 | With `RUNTIME_CLASS`, the two results are `INFO` lines (section 6.2.4). |
+| `isolation.py`, lines 142-145 and 277-281; `storage.py`, lines 218-219 and 234-241; `lifecycle.py`, lines 134-135 | `restart_warren`, the policy file of the run, and the namespace variables. |
+| `storage.py`, lines 225-226 | The check counts only the PersistentVolume objects whose `spec.claimRef.namespace` is the sandbox namespace. |
+| `templates.py` (specification 06) | The constants and the functions come from `common.py`. Each namespace name comes from a variable. `restart_warren` replaces the `kubectl rollout` commands. With `RUNTIME_CLASS`, step 5 also does the reads of row C18 (section 6.2.5). |
+| `kata.py` | New. Refer to section 6.2.5. |
+| `runtimeclass.py` | New. Refer to section 6.4. |
+| `values-cluster.yaml` | New. Refer to section 6.2.2. |
+| `README.md` | The two modes, the variables, the rules of section 6.2.2, the lines `SKIP` and `INFO`, the inspections of section 6.3, and the limits. The rules N1 to N6 of section 6.2 for the manual checks. |
+
+#### 6.2.4 The lines `SKIP` and `INFO`
+
+A check program prints one line for each check. Two line types are new:
+
+- `SKIP <name>: <cause>`. The program did not do the check.
+- `INFO <name>: <fact>`. The program recorded a fact, and the fact is not a failure.
+
+A program with `SKIP` and `INFO` lines and no `FAIL` line has the exit code 0. A check with a `SKIP` line is not a proof. The record of section 6.3 names each `SKIP` line.
+
+| Checks | Condition | Result |
+|---|---|---|
+| `isolation.py`, lines 194, 209 (second part), 217, 224, 276, and 285 | Cluster mode, and `PUBLIC_OK_ADDRESS` is empty | `SKIP` |
+| `isolation.py`, line 195 | Cluster mode, and `PUBLIC_BLOCKED_ADDRESS` is empty | `SKIP` |
+| `isolation.py`, lines 236-239 (the policy `userns`) | `RUNTIME_CLASS` has a value | `INFO`: if the sandbox started, and the content of `/proc/self/uid_map`. Refer to section 5.4 and to O10. |
+| Each probe for IPv6 | The cluster has no IPv6 address | No line for the probe. One `INFO` line gives the address families of the cluster. |
+| C12 and C16 of section 6.2.5 | Always | One `INFO` line with the measured result, and the `PASS` or `FAIL` line |
+
+#### 6.2.5 The checks for Kata
+
+The check `kata` is the new program `test/cluster/kata.py`. It needs `RUNTIME_CLASS`.
+
+- It adds its policies to the ConfigMap `warren-test-policies` before the marker of `isolation.py`, as that program does. `policies.yaml` keeps its five policies.
+- Its policies are `kata-small` and `kata-memory`. The two have `scope: user` and ephemeral storage.
+- For row C4, it uses the policy `personal` of `policies.yaml`, which has a persistent home directory. Its user `kata-user` is a user that no other check has.
+- `kata-small` has a home directory of `64Mi`. `kata-memory` has a memory limit and a memory request of `512Mi`.
+- With `TIME_FACTOR`, each time of the table becomes longer.
+
+| No. | Subject | Program | Procedure | `PASS` rule | Shows |
+|---|---|---|---|---|---|
+| C1 | The class of the pods | `kata.py` | Read each sandbox pod, and the log of warren. | Each pod has `RUNTIME_CLASS` in `spec.runtimeClassName`. The log has the record `the cluster applies network policies` with that class in `runtime_class`. | R1, R2 |
+| C2 | The kernel | `kata.py` | Run `uname -r` in a sandbox. Read `status.nodeInfo.kernelVersion` of the node of its pod. | The two values are different. | The sandbox is in a microVM. |
+| C3 | The network rules | `isolation.py` | The full program, with the probes of section 6.2.3. | No `FAIL` line. This includes the check `alice can use the DNS of the cluster`. | Result 2 of section 3, result 11 of section 3.1, O8, K11, the connections from a sandbox (section 5.2.8) |
+| C4 | A persistent home directory | `storage.py`, `kata.py` | The full program `storage.py`. Then `kata.py` uses the policy `personal` with a user of its own (`kata-user`). That policy has a persistent home directory. `kata.py` writes a file, stops the sandbox, starts it again, and changes the file. | No `FAIL` line. The file has its content after the start, and the change is successful. | F7, result 10 of section 3: the group of the files is correct through `virtio-fs` |
+| C5 | Ephemeral storage with a small size | `kata.py` | Start a sandbox of `kata-small`. Send one request each 30 seconds for 30 minutes, and write no data. Then write 128 MiB to the home directory. | After the 30 minutes, the pod has the same UID. After the write, that pod is gone in 5 minutes or less. | S2, O4 |
+| C6 | Annotations | `kata.py` | Make three pods in the sandbox namespace with the class, the "restricted" settings, and the same limits. The second pod has the annotation that asks for 4096 MiB of memory. The third pod has the annotation that asks for no seccomp in the guest. Read `/proc/meminfo` and `/proc/self/status` in each pod. | The second pod has one of two results. It does not start in 2 minutes. Or its `MemTotal` value is different from the value of the first pod by less than 64 MiB. The third pod starts, and it has `Seccomp: 2`. | S3 |
+| C7 | The root file system and `/tmp` | `isolation.py`, lines 166-168 | No change | The `PASS` lines of this time | The security settings apply in the microVM. |
+| C8 | Seccomp in the guest | `isolation.py`, line 169 | No change | A process of the sandbox has `Seccomp: 2`. | S9 |
+| C9 | Virtual machines in the guest | `kata.py` | In a sandbox, look for `/dev/kvm`, and for `vmx` and `svm` in `/proc/cpuinfo`. | The device is absent, and the two words are absent. | S5 |
+| C10 | The RuntimeClass object | `kata.py` | Read the object and a sandbox pod with its node. | `scheduling.nodeSelector` has one entry or more, and the node has those labels. `overhead.podFixed` has `cpu` and `memory`, and the pod has the same values in `spec.overhead`. | S6, S7 |
+| C11 | The overhead in a ResourceQuota | `kata.py` | Make a ResourceQuota with a large `requests.memory` in the sandbox namespace. Start a sandbox. Read `status.used`. Delete the ResourceQuota. | The used value is the sum of the memory requests and the memory overheads of the pods of the namespace. | F10, S7 |
+| C12 | The memory limit | `kata.py` | In a sandbox of `kata-memory`, a process writes to 768 MiB of memory. Then send the command `echo ok`. | The command gets the status 200 in 60 seconds or less. The `INFO` line tells if the pod is the same pod. | Section 5.5 |
+| C13 | A terminal WebSocket | `lifecycle.py` | The full program | No `FAIL` line | The data path through the `tap` interface |
+| C14 | The port proxy | `kata.py` | Start an HTTP server on a port in a sandbox. Get a file with `/proxy/{port}/{path}`. | The status 200, and the content of the file | The same |
+| C15 | A file transfer | `kata.py` | Send 64 MiB of random data with `POST /files/upload`. Get the file with `GET /files/view`. | The two SHA-256 values are the same. | The same |
+| C16 | The time of a cold start | `kata.py` | Measure the first request of a second user. Then read the events of the pod. | Less than 50 seconds. The `INFO` line gives the time. It also tells if the node of the pod had the image: the event `Pulled` with the text `already present`. | Section 5.5 |
+| C17 | The images | `isolation.py`, lines 155-156 and 228-232 | No change | The `PASS` lines of this time | O5 |
+| C18 | A user template | `templates.py` | The full program of specification 06, section 10.1. In step 5, read the pod of the template. Run `uname -r` in its sandbox, and read `status.nodeInfo.kernelVersion` of its node. | No `FAIL` line. The pod has `RUNTIME_CLASS` in `spec.runtimeClassName`. The two kernel values are different. | R1 for the user templates |
+
+- The annotations of C6 are `io.katacontainers.config.hypervisor.default_memory` and `io.katacontainers.config.runtime.disable_guest_seccomp` (F14).
+- The first one is an annotation for the hypervisor, and the second one is an annotation for the runtime (F19). Each one has a pod of its own.
+- The Kata key of S3 stops only the first one. Thus the third pod fails for a runtime that has only the Kata key, and not the two keys of the container runtime.
+- The three pods of C6 use the sandbox image with the command `sleep`. The policy of the namespace refuses their connections. `kata.py` deletes them.
+
+### 6.3 Inspections and the record
+
+A check program has no access to a node. Thus the administrator of the cluster does these inspections, and gives the results to the person who makes the record.
+
+| No. | Inspection | Correct result | Shows |
+|---|---|---|---|
+| I1 | List the RuntimeClass objects, and the pods of all namespaces that have the class for sandboxes. Read the entries of the container runtime on a node. List the directory `config.d` next to the Kata configuration file of the runtime. | No other RuntimeClass object has the same handler. Only pods of a sandbox namespace have the class. No other entry uses the same Kata configuration file. The directory has only files of the runtime for sandboxes. | R7, S1, S2 |
+| I2 | Read the entry of the container runtime, and the Kata configuration file of the runtime with its drop-in files. | The entry has `privileged_without_host_devices = true`, `pod_annotations = []`, and `container_annotations = []`. The configuration has `enable_annotations = []` and `debug_console_enabled = false`. | S3, S4, S5 |
+| I3 | Read `seccomp_sandbox` in the Kata configuration file. On a node, read the line `Seccomp` in `/proc/<PID>/status` of the hypervisor process of a sandbox. | The key has the value of F15. The line has the value 2. | S10 |
+| I4 | On each node of the runtime, read the size of `/dev/shm`, and the allocatable memory of the Node object. Read also the sum of the memory requests of the pods on that node that do not have a Kata class. | The size of `/dev/shm` is not less than the allocatable memory minus that sum, and not more than the allocatable memory. | S11 |
+| I5 | Read the ResourceQuota of the sandbox namespace of the installation. | The memory sum includes the overhead of S7 for the maximum number of sandboxes. | S8 |
+| I6 | Read `sandbox_cgroup_only`, `overhead_memory`, and `overhead_vcpus` in the Kata configuration. Read `overhead.podFixed` of the RuntimeClass object. On a node, read `/proc/<PID>/cgroup` of the hypervisor process and of the `virtiofsd` process of a sandbox. | The first key has the value `true`. Each value of `podFixed` is more than its Kata key. Each of the two processes is in the cgroup of the pod of the sandbox, and not in `/kata_overhead`. | S7, S12 |
+
+The record is in `isolation.md`, in the new section of section 8. It has:
+
+- The date and the commit of warren (rule N6 of section 6.2).
+- The Kata release of the nodes, the hypervisor, the name of the class, the Kubernetes version, the network plugin, and the storage system.
+- For each check: the numbers of the `PASS`, `FAIL`, and `SKIP` lines, and each `SKIP` line with its cause.
+- The result of each row C1 to C18 and of each inspection I1 to I6.
+- The values of `overhead.podFixed`, `overhead_memory`, and `overhead_vcpus`.
+- The `INFO` facts: the policy `userns`, the memory limit, and the time of a cold start.
+- No address, no host name, and no key.
+
+### 6.4 The check `runtimeclass`
+
+The new program `test/cluster/runtimeclass.py` operates only in the kind mode. It proves sections 5.2.7 and 5.3 on a cluster, with no Kata. It also gives the fact of O18.
+For this check, `run.sh` installs warren with the base values of specification 02, section 7.3, and no more values.
+
+The program makes two RuntimeClass objects, and it adds three policies to the ConfigMap `warren-test-policies`:
+
+| Policy | `runtimeClassName` | RuntimeClass object |
+|---|---|---|
+| `no-class` | `warren-check-absent` | None |
+| `no-handler` | `warren-check-no-handler` | It has the handler `warren-check-none`. No node has that handler. |
+| `class-ok` | `warren-check-runc` | It has the handler `runc`, which the node of kind has. |
+
+Part 1, section 5.2.7. The program waits a maximum of 10 minutes for the value 1 of the metric for the class `warren-check-runc`.
+
+| Check | `PASS` rule |
+|---|---|
+| The metric `warren_network_test_proven` | The value 1 for the empty label and for `warren-check-runc`. The value 0 for the two other classes. |
+| `GET /readyz` | The status 200. The body has the line `ok`, and one line for each of the two other classes with the name of the class. |
+| A request with the policy `class-ok` | The status 200 |
+| A request with the policy `no-class`, and one with `no-handler` | The status 503 with the header `Retry-After`. A WebSocket gets the close code 1013. |
+| The pods of the sandbox namespace | No sandbox pod has one of the two classes. |
+| The log of warren after 15 more minutes | For each of the two classes: 2 records or less with the message `warren cannot test if the cluster applies network policies`. |
+| The test pods. The program lists them each 10 seconds in the two wait times. | The program sees 6 different test pods or less for each of the two classes. No test pod is older than 7 minutes. |
+| `INFO`, class `warren-check-absent` | The problem text of the class. It tells if Kubernetes refused the create request. |
+| `INFO`, class `warren-check-no-handler` | The phase of the test pod, the status of its condition `PodReadyToStartContainers`, and the reasons of its events |
+
+Part 2, section 5.3. The class `warren-check-runc` has the proof. The program then deletes its RuntimeClass object. Each request of this part has the policy `class-ok` and one user who had no sandbox before.
+
+| Check | `PASS` rule |
+|---|---|
+| The requests before the wait | Each one fails. The program sends 2 such requests or less. Warren has no pod for the sandbox after the record with the count 2. |
+| The next request, less than 5 seconds after the record with the count 2 | The status 502 with the text `The terminal cannot start. Tell an administrator.` |
+| A WebSocket in the same wait | The close code 1011 with the same text |
+| The start operation of the management API in the same wait | The status 502 with the text `The sandbox did not start. Examine the log of warren.` |
+| The log of warren | Exactly 2 records `a sandbox did not start` for the sandbox, with `runtime_class` = `warren-check-runc` and the counts 1 and 2 |
+| The pods of the sandbox namespace during the wait | Warren makes no pod for the sandbox. |
+
+- The program sends one request, and it then waits until warren has no pod for the sandbox. It does this again until the log of warren has the record with the count 2.
+- If Kubernetes refuses the create request, the two failures are events A of section 5.3, and each takes less than one second. The program sends 2 requests.
+- If Kubernetes makes the pod and the pod does not start, the two failures are events B. The program then waits for the times of section 5.3.
+- If the pod gets the phase `Failed`, one request can get the two failures (section 5.3). The program then sends 1 request.
+- The wait after the second failure is 5 seconds (section 5.3). `TIME_FACTOR` does not change it.
+- Thus the program sends the three calls of the wait at the same time, immediately after the log has the record with the count 2.
+- The three calls are the next request, the WebSocket, and the start operation of the management API.
+- At its end, the program deletes its RuntimeClass objects and removes its policies.
+
+The time of the check:
+
+- The check takes approximately 25 minutes when Kubernetes refuses the create request. These are the two wait times of part 1.
+- It takes a maximum of 50 minutes when Kubernetes makes the pod. Part 2 then waits 2 times for the time of `--start-timeout`, which is 20 minutes with the base values.
+- The time limit of the job of specification 01, section 7, must include this time (`timeout-minutes`). This work changes that value (section 7).
 
 ## 7. Changes
 
+Code:
+
 | File | Change |
 |---|---|
-| `internal/kube/canary.go`, `internal/kube/manager.go` | One test and one result for each runtime class (section 5.2). The check of the class in the start of a sandbox. The readiness report. |
-| `internal/kube/manager.go` | The log record and the count for pods that fail (section 5.3). |
-| `internal/policy/policy.go` or `cmd/warren/main.go` | The warning of section 5.4. |
-| `test/cluster/run.sh`, `isolation.py`, `README.md` | The variable `RUNTIME_CLASS` and the kernel check. |
-| `docs/isolation.md`, section 2.3 | Refer to section 8. |
-| `docs/threat-model.md`, section 4.2 | The row about an error of the kernel refers to the new section. |
-| `docs/policies.md`, section 4 | The row of `runtimeClassName` refers to `isolation.md`. |
+| `internal/kube/canary.go` | `classList` and the record of a class (sections 5.2.1 and 5.2.2). The parameter `class` of `checkEnforcement`, `examineEnforcement`, and `buildCanary`, and the base policy as a source of the settings of the test pod (section 5.2.3). In `buildCanary`, the memory request of the test pod of a named class is its memory limit, `512Mi` (section 5.2.3). The new case and the message in `canaryProblem` (section 5.2.7). |
+| `internal/kube/manager.go` | The map `classes` in place of the fields `enforcement` and `testProblem`. The sequence, the retry wait, and the warning rule in `runEnforcementTests` (section 5.2.4). `classProven`, `readyFor`, and the class in `Acquire`, `tryAcquire`, `start`, `startBy`, and `Restart` (section 5.2.5). `Ready`, `NotReadyReason`, and `Readiness` (section 5.2.6). |
+| `internal/kube/manager.go` | `startFailed`, `startFailures`, `backoff`, `errPodRefused`, the field `leased`, and the wait in `tryAcquire` and `startBy` (section 5.3). |
+| `internal/kube/reaper.go` | The value `stopPrevious` for each pod (section 5.2.5). The removal of old records, `warnNoSandbox`, and the field `runtime_class` in `startError` (section 5.3). `reportClasses` (section 5.1). |
+| `internal/backend/backend.go` | The new error value `ErrStartFailed`. |
+| `internal/proxy/proxy.go`, `internal/proxy/ws.go` | The replies for `ErrStartFailed` (section 5.3). |
+| `internal/api/api.go` | The reply for `ErrStartFailed` (section 5.3). |
+| `internal/metrics/metrics.go` | The gauge `warren_network_test_proven` (section 5.2.6). |
+| `internal/policy/policy.go` | The method `RuntimeClasses` of `policy.Store` (section 5.2.1). The method `Policy.ClassWarning` (section 5.4). |
+| `internal/template/` (specification 06) | The methods `RuntimeClasses` and `Base` of `template.Source` (section 5.2.1). |
+| `cmd/warren/main.go` | The function `readyzHandler` (section 5.2.6). The function `warnUserNamespaceClass`, and its calls in `run` and in `watchPolicies` after each read of the policy file that warren accepts (section 5.4). |
+| The test files of these packages | The tests of section 6.1, and the changes of the test helpers that section 6.1 gives. |
+
+Cluster checks, in `test/cluster/`:
+
+| File | Change |
+|---|---|
+| `run.sh`, `isolation.py`, `storage.py`, `lifecycle.py`, `templates.py`, `README.md` | The changes of section 6.2.3. |
+| `common.py`, `kata.py`, `runtimeclass.py`, `values-cluster.yaml` | New files (sections 6.2.1, 6.2.2, 6.2.5, and 6.4). |
+
+Documents:
+
+| File | Change |
+|---|---|
+| `docs/isolation.md`, section 1 | The row "Proof": warren does the test for each runtime class in use. It starts no sandbox of a class that has no proof. |
+| `docs/isolation.md`, section 2.2 | The limit of `userNamespace: true` together with a class for virtual machines (section 5.4). |
+| `docs/isolation.md`, section 2.3 | The new section of section 8 of this specification. |
+| `docs/isolation.md`, section 4 | One test, one test pod, and one result for each class. The settings of the test pod of a class. The retry wait and the rule for the warning. The retry wait has a maximum of 15 minutes when the test pod does not start, also with no runtime class (E1 of section 5.8). A new start of warren does the test immediately. The replies for a class with no proof. The definition of "ready", the body of `/readyz`, and the metric. The limits of the test. The effect of `--skip-network-policy-test` on each class. |
+| `docs/isolation.md`, section 5 | The last condition of "not ready": no class has the proof. |
+| `docs/isolation.md`, section 7 | The count and the wait for a sandbox that does not start (section 5.3), for the reasons `failed`, `start_error`, and `not_ready`. |
+| `docs/isolation.md`, section 8 | The condition "the new version has the proof" becomes "the class of the pod has the proof". |
+| `docs/isolation.md`, section 9 | Warren can make one test pod for each class, one after the other. The permissions do not change. |
+| `docs/threat-model.md`, section 3 | Item 3: warren tests each runtime class in use. Item 5: with a Kata class, the runtime has the settings of section 5.7. |
+| `docs/threat-model.md`, section 4.2 | The row about an error of the kernel refers to the new section, and it gives what a microVM does not protect. |
+| `docs/threat-model.md`, section 4.3 | The row "The cluster ignores network policies": the test is for each class. What stays open: the test examines one node for each class, and no connections from a pod. The cluster checks prove that direction, with the rules N1 to N6 (sections 5.2.8 and 6.2). |
+| `docs/threat-model.md`, section 4.4 | A new row: with Kata, the size of `/dev/shm` of a node limits the memory of all microVMs (section 5.5, S11). A second new row: the Kata processes on the node have the limits of the pod only with `sandbox_cgroup_only = true` (S12). |
+| `docs/threat-model.md`, section 6 | Item 3: read the result for each class. Item 8 refers to the new section. Item 9: the ResourceQuota includes the overhead (S8). |
+| `docs/policies.md`, section 4 | The row of `runtimeClassName` refers to `isolation.md`. It tells that the value of `defaults` also applies to the user templates (section 5.1), and it gives the warning of section 5.4. |
+| `docs/policies.md`, section 6 | The rule for the memory request of a policy with a Kata class (section 5.5). The last line: after 2 start failures, the next start has a wait (section 5.3). A start failure includes each refusal of an admission step: a RuntimeClass that does not exist, the Pod Security Standard, a LimitRange, and a ResourceQuota that is full. After 2 such refusals, a sandbox has the wait also when the cause is a full quota. |
+| `docs/policies.md`, section 10 | A start or restart operation in the wait gets the status 502 (section 5.3). A restart needs the proof of the class of the policy. |
+| `docs/policies.md`, section 11 | A change of the class: the pods that operate keep their class, and warren writes a warning (section 5.1). |
+| `docs/policies.md`, section 13 | The metric `warren_network_test_proven`. |
+| `docs/install.md` (specification 02) | One paragraph: the runtime class, the result for each class in `/readyz`, and the metric for an alert. It refers to `isolation.md`. |
+| `docs/feature-parity.md`, section 9, row "Runtime class" | Remove the sentence "No test starts a sandbox with a runtime class on a cluster." Remove the sentence that starts with "Not in the code at this time:". Say that warren does one test of the network plugin for each runtime class in use, and that the check `runtimeclass` starts a sandbox with a runtime class on the kind cluster. The Kata configuration is "tested" only after the record of section 6.3 exists. The row then gives the date and the commit of the record (rule N6). |
+| `docs/feature-parity.md`, section 14, row of the NetworkPolicy objects | Remove the last three sentences of the note. The first of them is "The test pod has no runtime class at this time." Write in their place: "Warren does one test for each runtime class in use (`isolation.md`, section 4)." |
+| `.github/workflows/e2e.yml` (specification 01) | The key `timeout-minutes` gets a value that includes the time of the check `runtimeclass`: a maximum of 50 minutes more (section 6.4). The rule is in specification 01, section 7. |
 
 ## 8. Documentation
+
+In this section, a section number with no document name is a section of this specification.
 
 `isolation.md`, section 2.3, becomes a full section "Runtime class and Kata Containers" with these parts:
 
 1. What a microVM adds, and what it does not add. The network rules, the limits, and the rules for the response of a sandbox continue to be necessary.
-2. Requirements of the cluster: nodes that can start virtual machines, an installation of Kata, and a RuntimeClass object.
-3. Which class to use (F2), why Firecracker is not the first selection (F3), and the requirements for the runtime of the sandboxes (section 5.7).
-4. The three places for the key (section 5.1).
-5. Resources: the overhead (F10), the memory request, and the ResourceQuota.
-6. Limits: the user namespace (section 5.4), ephemeral storage (F6), and the functions that the cluster check did not prove.
-7. The versions and the result of the cluster check.
+2. Requirements of the cluster: nodes that can start virtual machines, an installation of Kata, and a runtime and a RuntimeClass object that are only for sandboxes.
+   - With Cilium as the replacement of kube-proxy, the text also gives the setting `socketLB.hostNamespaceOnly`. Without it, a Kata sandbox has no DNS (result 11 of section 3.1).
+   - The text has no address and no host name of a cluster.
+3. Which hypervisor and which shim to use (F2), and why Firecracker is not the first selection (F3).
+   - The requirements S1 to S12 for the runtime of the sandboxes (section 5.7). The text tells that warren cannot examine them.
+   - The text tells the administrator not to give a general class of `kata-deploy` to a policy (section 5.1).
+   - The Kata facts F14 to F20 with their sources. The facts of section 3 are for the release `4.4.0`. Read the sources again for the Kata release of the nodes, and record that release.
+4. The three places for the key (section 5.1), the class of the user templates, and the result of a change of the class.
+5. Resources: the size of a microVM (F17), the overhead (F10, S7), the cgroup of the Kata processes (S12), and the ResourceQuota (S8). Also the size of `/dev/shm` (S11), and the rule for the memory request of a policy (section 5.5).
+6. Seccomp: the two settings S9 and S10, and the result of the default configuration of Kata (F14, F15).
+7. Limits: the user namespace (section 5.4), ephemeral storage (F6), and the functions that the cluster check did not prove.
+   - The text tells the administrator not to rely on `userNamespace: true` together with a class for virtual machines.
+   - With a block mode for `emptyDir`, F6 applies to each sandbox and to the test pod (result 3 of section 3). Such a class can get no proof, because Kubernetes stops the test pod.
+8. A class that does not operate: the result for the users, the body of `/readyz`, the metric, and the log records (sections 5.2.7 and 5.3).
+   - After the administrator corrects the fault, the class gets its proof at the next test. That test comes after a maximum of 15 minutes.
+   - A new start of warren (`kubectl rollout restart`) does the test immediately.
+   - The text tells that a full ResourceQuota is also a start failure of a sandbox (section 5.3).
+9. The record of the cluster check and of the inspections (section 6.3), and the rules N1 to N6 for the manual checks (section 6.2).
+
+`isolation.md`, section 4, describes the test for each runtime class. It gets these parts:
+
+1. The classes in use, and the test pod of a class (sections 5.2.1 and 5.2.3).
+2. The sequence of the tests, the retry wait, and the rule for the warning (section 5.2.4).
+3. The class that a request needs, and the replies for a class with no proof (section 5.2.5).
+4. The definition of "ready", the body of `/readyz`, and the metric (section 5.2.6).
+5. The limits of the test: it examines one node for each class, and only the first address of the test pod. It does not examine connections from a pod. The cluster checks examine that direction (section 5.2.8).
+
+Section 7 gives each other document change.
 
 ## 9. Open items
 
 | No. | Item |
 |---|---|
-| O1 | Answered on 2026-11-28: K3s on hardware. Refer to section 3.1. |
-| O2 | Decided on 2026-11-29: the sandboxes get a runtime and a RuntimeClass object of their own (R7, section 5.7). The hypervisor is QEMU with the `runtime-rs` shim, as the cluster has it. This document does not describe the use of the CI runtime for sandboxes. The change in the infrastructure repository is necessary before the cluster check. |
-| O3 | Decided on 2026-11-29, from the rule of the owner for a permanent design: warren does one test for each runtime class (section 5.2). |
-| O4 | Answered in part on 2026-11-29: the runtime `kata-ci` of the cluster has a block mode for `emptyDir`, thus F6 applies to it (section 3.1). Fact to get from the cluster check: the result with the second runtime. |
+| O1 | The question was the platform of the nodes. The owner answered on 2026-11-28: K3s on hardware. Refer to section 3.1. |
+| O2 | The owner decided on 2026-11-29: the sandboxes get a runtime and a RuntimeClass object of their own (R7, section 5.7). The hypervisor is QEMU with the `runtime-rs` shim, as the cluster has it. This document does not describe the use of the CI runtime for sandboxes. The change in the infrastructure repository is necessary before the cluster check. |
+| O3 | The owner gave the rule for a permanent design on 2026-11-29. From that rule, the owner decided: warren does one test of the network plugin for each runtime class in use, and a sandbox starts only when its class has the proof (R2, section 5.2). |
+| O4 | The public repository answered one part on 2026-11-29: the runtime `kata-ci` of the cluster has a block mode for `emptyDir`, thus F6 applies to it (section 3.1). Fact to get from the cluster check: the result with the runtime for sandboxes. |
 | O5 | Fact to get from the cluster check: if the default image and the default start command operate in a Kata virtual machine with no change. |
-| O6 | Answered on 2026-11-28: fact K1 of section 3.1. |
-| O7 | Answered on 2026-11-29: the storage is Longhorn (section 3.1). |
-| O8 | Fact to get from the cluster check: with Cilium, a sandbox in the `internet` mode cannot connect to a pod, a node, or a service of the cluster, over IPv4 and over IPv6. `isolation.py` examines this. |
+| O6 | The question was the exact requirements of a node for Kata. The Kata installation guide answered on 2026-11-28: fact K1 of section 3.1. For the cluster of the owner, K10 shows that the playbook installs Kata only on an `x86_64` node with `/dev/kvm`. |
+| O7 | The question was the storage class of the cluster. The public repository answered on 2026-11-29: the storage is Longhorn (K6, result 6 of section 3.1). |
+| O8 | Fact to get from the cluster check, with Cilium: a sandbox in the `internet` mode cannot connect to a pod, a node, or a service of the cluster. The fact is for IPv4 and for IPv6. At this time, `isolation.py` examines only the first address of each object. The work of section 6.2.3 adds the probes for each address of the two families. It also makes the listener of the pod `inside` operate for the two families. In the cluster mode, the policy `database` uses the pods form (K11), which applies to the two families. |
+| O9 | Not decided: the cluster check on the cluster of the owner. Option (a): the check runs there in the cluster mode with the rules of section 6.2.2, and the owner gives the two addresses outside of the cluster. Consequence: each check runs; for the time of the run, the cluster has three more namespaces with test pods and volumes. Option (b): as option (a), with no outside addresses. Consequence: the checks of the public addresses are `SKIP` lines, and the `internet` mode has no full proof with Kata. Option (c): the check runs only on a second cluster with Kata. Consequence: the cluster of the users gets no load; the owner must make that cluster, and the proof is for a different cluster. Recommendation: option (a), because the rules keep the check in namespaces of its own, and the proof is for the cluster that the users have. The text of section 6.2 uses option (a) until the owner decides. |
+| O10 | Not decided: the checks of the policy `userns` in a run with a runtime class. Option (a): the two results are `INFO` lines, and the warning of section 5.4 stays. Consequence: the combination stays "not proven", and the record has the facts. Option (b): the two checks stay `PASS` or `FAIL` and are the proof, and the warning gets a different text. Consequence: a check that reads the kernel of the virtual machine becomes the proof for the user IDs on the node, which it cannot show. Option (c): the program does not do the two checks. Consequence: the record has no fact. Recommendation: option (a), because the check in the sandbox cannot see the node. The text of sections 5.4 and 6.2.4 uses option (a) until the owner decides. |
+| O11 | Not decided: how the administrator gets the cause when a node cannot make a pod sandbox. The cause is only in the events of Kubernetes. Option (a): the Role of warren gets the permission to list events in the sandbox namespace, and warren writes the event message to its log. Consequence: the cause is in the log of warren; the Role gets one more rule. Option (b): no new permission. The log record names the node and gives a `kubectl` command. Consequence: the administrator does one more step; the Role does not change. Recommendation: option (b), because the Role stays as small as possible, and `isolation.md`, section 2.2, uses the same method. The text of sections 5.2.7 and 5.3 uses option (b) until the owner decides. |
+| O12 | Not decided: the reply to a user whose runtime class has no proof. Option (a): the status 503 with `Retry-After`, or the close code 1013, as for a warren that is not ready. Consequence: one rule for "no proof"; the terminal of the user tries again with no message while the class has a fault. Option (b): after 2 tests in sequence whose test pod did not start, the reply is the status 502 or the close code 1011. The text is `The terminal cannot start. Tell an administrator.` Consequence: the user gets a text; a class with a short fault, for example nodes that start again, gives that text also. Recommendation: option (a), because the administrator gets the fault from `/readyz` and from the metric, and the replies do not change for clients. The text of section 5.2.5 uses option (a) until the owner decides. |
+| O13 | Not decided: which events count as a start failure. Option (a): only a pod with the phase `Failed`. Consequence: a pod that stays not ready, or a create request that Kubernetes refuses, gives a new attempt at each request with no wait. Option (b): a refused create request, and a pod that warren deletes with `failed`, `start_error`, or `not_ready` before its first lease. The count is for one sandbox. Consequence: each cause of section 5.3 has the wait; with the scope `chat`, each new chat has a new count. A refused create request includes each refusal of an admission step, also a ResourceQuota that is full. After 2 such refusals, a user gets this text: `The terminal cannot start. Tell an administrator.` The sandbox can then wait a maximum of 5 more minutes after the quota has free space again. Option (c): as option (b), and a second count for each policy. Consequence: fewer pods with the scope `chat`; a fault of one sandbox, for example its volume, can stop the starts of all users of the policy. Option (d): as option (b), but a refusal whose message has the text `exceeded quota` does not count. Consequence: a full quota gives no wait, and each request makes a new create attempt, as at this time. Warren then depends on a message text of Kubernetes. Recommendation: option (b), because the limits for sandboxes already limit the pods of the scope `chat`. With a full quota, the wait also limits the create attempts that one user can cause. The text of section 5.3 uses option (b) until the owner decides. Specification 06 uses the same function. Open item O13 of specification 06 is the same decision, and that document follows this one. |
+| O14 | Not decided: when warren is ready with more than one runtime class. Option 1: ready when one class or more has the proof. Consequence: the policies of the other classes continue when the Kata nodes do not operate. After a rollout, a request for a class with no proof gets the status 503 or the code 1013 until its test ends. Option 2: ready only after each class had its first test. Consequence: no such time after a rollout; a class whose test pod cannot start adds a maximum of 7 minutes to each rollout. Recommendation: option 1, because a fault of one runtime must not stop the sandboxes of a different runtime. Open item O10 of specification 02 and open item O14 of specification 06 are the same decision, with the same recommendation. The text of section 5.2.6 uses option 1 until the owner decides. |
+| O15 | Not decided: the pods that operate when their policy gets a different class. Option (a): a pod keeps its class. Warren writes a warning, and a restart operation or the maximum lifetime moves the sandbox. Consequence: after a change to a Kata class, a sandbox can operate with no virtual machine until its next start. Option (b): warren stops each such pod with a new reason, with the notice of specification 04. Consequence: the change applies in minutes; each open terminal of the policy closes one time, also after a change to a weaker class. Recommendation: option (a), because `policies.md`, section 11, has this rule for each setting of a pod, and warren cannot know which class is stronger. The text of sections 5.1 and 5.2.5 uses option (a) until the owner decides. |
+| O16 | Not decided: seccomp with Kata. The default configuration of Kata applies no seccomp profile in the guest, and it has no seccomp filter for the hypervisor process (F14, F15). Option (a): S9 and S10 are requirements, and check C8 fails without S9. Consequence: the runtime for sandboxes needs two more settings and a guest image whose agent applies seccomp. Option (b): the defaults of Kata are accepted, and C8 is an `INFO` line with a runtime class. Consequence: no more work on the nodes. Code in a sandbox can use each system call of the guest kernel, and the hypervisor process has no filter on the node. Option (c): only S10 is a requirement. Consequence: the node has its filter; the guest has none. Recommendation: option (a), because a sandbox is hostile, and the runtime of the CI system already has the setting of S10. The text of sections 5.7 and 6.2.5 uses option (a) until the owner decides. |
+| O17 | The question was the statement about Kata on the cluster in section 3.1. The owner decided on 2026-11-29: section 3.1 can contain a statement of the owner that the text marks as such. The statement of 2026-11-29 that the CI runners use Kata stays, with its date. K2 gives the public facts: the playbook, and a public document that records a pod with the RuntimeClass `kata-ci` in operation on 2026-11-27. |
+| O18 | Fact to get from the check `runtimeclass` (section 6.4): the result of Kubernetes for two pods. The RuntimeClass object of the first pod does not exist. The node of the second pod does not have the handler. Refer to result 4 of section 3. The design is correct for each result. |
+| O19 | Not decided: what the test of a class must prove (R2). The test of this time examines only connections to a pod. A hostile sandbox makes connections from a pod. Option (a): the test stays as it is. R2 says exactly what the test proves, and the cluster checks prove the connections from a sandbox, with the rules N1 to N6. Consequence: no new rule for the sandbox namespace; between two cluster checks, a fault of only that direction has no automatic test. Option (b): the test pod also makes a connection attempt, and warren does this test at each start and each hour. Consequence: an automatic proof for the two directions. The test needs a control step. Thus it needs a rule that permits connections from a pod of the sandbox namespace to a destination in the cluster. Recommendation: option (a), because a test with no control step is not a proof. A permit rule from the sandbox namespace also makes the isolation weaker for each installation. The text of sections 4 and 5.2.8 uses option (a) until the owner decides. |
+| O20 | Not decided: who does the cluster checks with Kata, and when. Specification 01 does the checks of the kind mode each night and before a release. No decision of the owner permits a check that is always manual. Option (a): the checks of the cluster mode are manual, with the rules N1 to N6 of section 6.2. A release of warren does not wait for them. Consequence: the proof is for the cluster that the users have. A release can come out with a Kata proof of an older commit, and the record shows that commit. Option (b): a job of the CI installs Kata in the kind cluster on a hosted runner and does the check `kata` each night. Consequence: an automatic check for each commit; it needs a fact that the review did not get: if Kata operates in a kind node on a hosted runner. The proof is then for kind, and not for the network plugin, the storage, and the runtime configuration of the cluster of the users. Option (c): the CI gets a credential for a cluster with Kata. Consequence: a full automatic check; a credential of that cluster is then in the CI. Recommendation: option (a), because only a check on the real cluster proves its network plugin and its runtime. The CI must also not have a credential for a cluster of users. The text of section 6.2 uses option (a) until the owner decides. |
+| O21 | Not decided: how the cluster keeps the runtime class of the sandboxes only for sandboxes (S1). Kubernetes lets a pod of each namespace name each RuntimeClass object. Option (a): S1 is a rule for the administrator. Inspection I1 examines it, and the documents say that Kubernetes does not enforce it. Consequence: no new object on the cluster; a pod of a different namespace can use the class until an inspection finds it. Option (b): an admission policy of the cluster refuses a pod with the class outside of the sandbox namespace, and S1 names it as a requirement. Consequence: Kubernetes enforces the rule. The administrator must make one more object for the full cluster, and the chart of warren cannot make it with the permissions of a namespace. Recommendation: option (a), because a pod of a different namespace with the class does not change the runtime or a sandbox. The runtime entry and the configuration file of their own already give the protection that S1 needs. The text of section 5.7 uses option (a) until the owner decides. |
+| O22 | Not decided: a requirement for the cgroup of the Kata processes and for the Kata overhead keys. The Kata documents do not agree about the default of `sandbox_cgroup_only`. The build file of release `4.4.0` gives `true` for QEMU with `runtime-rs` (F18). Option (a): S12 is a requirement, S7 compares the overhead with the two Kata keys, and inspection I6 examines the two. Consequence: one more explicit setting and one more inspection; the limits of a sandbox then always apply to the Kata processes on the node. Option (b): no requirement. The documents record the default of the release. Consequence: no more work; a different shim, a different release, or a changed file can remove the limit with no message. Recommendation: option (a), because a sandbox is hostile, and the setting is one line in the configuration that the administrator already makes. The text of sections 5.5, 5.7, and 6.3 uses option (a) until the owner decides. |
 
 ## 10. Acceptance
 
 1. The unit tests of section 6.1 pass.
-2. On a cluster with Kata, the three cluster checks pass with `RUNTIME_CLASS` set to the class for sandboxes, and the kernel check shows a different kernel.
-3. On a cluster with no Kata, a policy with a Kata class gives one clear log record, an error for the user, and no sequence of pods with no end.
-4. `isolation.md` has the new section with the versions of the check.
-5. With no runtime class in the policy file, all tests of this time pass with no change.
+2. On a cluster with Kata, five checks run in the cluster mode: `isolation`, `storage`, `lifecycle`, `kata`, and `templates`. `RUNTIME_CLASS` has the class for sandboxes. No check has a `FAIL` line. Each row C1 to C18 of section 6.2.5 has the result `PASS` (R1, R4).
+3. On the kind cluster, the check `runtimeclass` of section 6.4 has no `FAIL` line. Thus a class that cannot start gives the status 503 or the close code 1013. It gives 2 log records or less in 15 minutes, and 6 test pods or less. A sandbox whose pod cannot start gets the wait after 2 failures.
+4. `isolation.md` has the new section with the record of section 6.3 (R5). The record has the result of each inspection I1 to I6, each `SKIP` line with its cause, and the `INFO` facts. It has the date and the commit of warren.
+5. Condition: the policy file has no runtime class, and no pod of warren has a runtime class. The only changes of behaviour are then the changes E1 to E7 of section 5.8 (R6). The tests of this time change only in the helpers that section 6.1 gives, and where a test examines one of these changes. The condition and the result of each other test stay.
+6. Each requirement S1 to S12 has a result in the record: a `PASS` row of section 6.2.5, or a correct result of an inspection. The result of inspection I1 is the result for R7.
+7. With two classes of which one has the proof, `/readyz` gives the status 200 with the line of the other class. The metric `warren_network_test_proven` has the values 1 and 0.
+8. The run of item 2 obeys R8. After the run, the cluster has no namespace with the label of the run, and no PersistentVolume of the run.
+9. The facts of O4, O5, O8, and O18 are in the record or in this document.
