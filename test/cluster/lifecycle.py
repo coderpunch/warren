@@ -1,12 +1,16 @@
 # Lifecycle checks for a warren deployment on the kind cluster of setup.sh.
 # Start this script with run.sh. The file README.md gives the procedure.
-import asyncio, json, subprocess, sys, time, urllib.request, urllib.error
+import asyncio, json, re, subprocess, sys, time, urllib.request, urllib.error
 import websockets
 
 NODE = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "warren-dev-control-plane"], capture_output=True, text=True).stdout.strip()
 W = f"http://{NODE}:30080"
 ADMIN = f"http://{NODE}:30090"
 KEY = "connection-key-0123456789abcdef0123456789"
+# The recorded result of open-terminal-api.md, section 8.6: a shell of
+# /api/terminals does not get the limit variables and the other variables
+# that start with OPEN_TERMINAL_, except OPEN_TERMINAL_BROWSER_NO_SANDBOX.
+SHELL_GETS_PREFIX_VARIABLES = False
 fails = []
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -98,13 +102,22 @@ async def ws():
     sid = json.loads(b)["id"]
     async with websockets.connect(f"ws://{NODE}:30080/api/terminals/{sid}?user_id=alice", additional_headers=hdr, proxy=None) as c:
         await c.send(json.dumps({"type": "auth", "token": KEY, "chat_id": "chat-1"}))
-        await c.send(b"echo ws-$((40+2))\n")
+        # The terminal shows the input with "$((40+2))", thus only the
+        # output contains "ws-42 B=[".
+        await c.send(b'echo "ws-$((40+2)) B=[$OPEN_TERMINAL_MEMORY_BYTES]"\n')
         buf = b""
         try:
-            while b"ws-42" not in buf:
+            while not re.search(rb"ws-42 B=\[[^\]]*\]", buf):
                 m = await asyncio.wait_for(c.recv(), 10); buf += m if isinstance(m, bytes) else m.encode()
         except Exception as e: pass
         check("interactive terminal over WebSocket", b"ws-42" in buf, buf[-120:])
+        # The check C5 of specification 03, section 5.1. The policy
+        # "personal" has the default memory limit 2Gi.
+        found = re.search(rb"ws-42 B=\[[^\]]*\]", buf)
+        got = found.group(0).decode() if found else None
+        print(f"INFO variables of a shell of the user: {got!r}", flush=True)
+        want = "ws-42 B=[2147483648]" if SHELL_GETS_PREFIX_VARIABLES else "ws-42 B=[]"
+        check("C5 a shell of the user gets the recorded variables", got == want, buf[-120:])
         return c, sid
 asyncio.run(ws())
 

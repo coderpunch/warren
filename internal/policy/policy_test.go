@@ -418,6 +418,11 @@ func TestParseRejectsBadSettings(t *testing.T) {
 		"env pip packages":         policy("    env: {OPEN_TERMINAL_PIP_PACKAGES: requests}\n"),
 		"env allowed domains":      policy("    env: {OPEN_TERMINAL_ALLOWED_DOMAINS: example.com}\n"),
 		"env HOME":                 policy("    env: {HOME: /tmp}\n"),
+		"env CPU limit":            policy("    env: {OPEN_TERMINAL_CPU_LIMIT: \"4\"}\n"),
+		"env CPU count":            policy("    env: {OPEN_TERMINAL_CPU_COUNT: \"4\"}\n"),
+		"env memory limit":         policy("    env: {OPEN_TERMINAL_MEMORY_LIMIT: 8Gi}\n"),
+		"env memory bytes":         policy("    env: {OPEN_TERMINAL_MEMORY_BYTES: \"8589934592\"}\n"),
+		"very large CPU":           policy("    resources:\n      limits: {cpu: 1000001}\n"),
 		"env in defaults":          "defaults:\n  env: {OPEN_TERMINAL_API_KEY: x}\n" + policy(""),
 		"env long timeout":         policy("    env: {OPEN_TERMINAL_EXECUTE_TIMEOUT: \"301\"}\n"),
 		"env timeout not number":   policy("    env: {OPEN_TERMINAL_EXECUTE_TIMEOUT: \"5m\"}\n"),
@@ -455,6 +460,42 @@ func TestErrorsHaveLineNumbers(t *testing.T) {
 	_, err = Parse([]byte("policies:\n  - id: a\n    name: A\n    scope: user\n    env:\n      HOME: /x\n"))
 	if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "HOME") {
 		t.Errorf("error = %v, want the line of the policy and the name of the variable", err)
+	}
+}
+
+func TestLimitVariableErrorsHaveTheName(t *testing.T) {
+	for _, name := range []string{"OPEN_TERMINAL_CPU_LIMIT", "OPEN_TERMINAL_CPU_COUNT", "OPEN_TERMINAL_MEMORY_LIMIT", "OPEN_TERMINAL_MEMORY_BYTES"} {
+		_, err := Parse([]byte("policies:\n  - id: a\n    name: A\n    scope: user\n    env:\n      " + name + ": \"1\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: error = %v, want the line of the policy and the name of the variable", name, err)
+		}
+	}
+}
+
+func TestCPUHasAMaximum(t *testing.T) {
+	// The request is also more than the default limit. The maximum must
+	// come first.
+	_, err := Parse([]byte("policies:\n  - id: a\n    name: A\n    scope: user\n    resources:\n      requests: {cpu: 1000001}\n"))
+	if err == nil || !strings.Contains(err.Error(), "resources.requests.cpu") || !strings.Contains(err.Error(), "the maximum is") {
+		t.Errorf("error = %v, want the maximum of the CPU request", err)
+	}
+	if _, err := Parse([]byte("policies:\n  - id: a\n    name: A\n    scope: user\n    resources:\n      limits: {cpu: 1000000}\n")); err != nil {
+		t.Errorf("a CPU limit of 1000000 is not valid: %v", err)
+	}
+}
+
+func TestCPUTextIsADecimalNumber(t *testing.T) {
+	for in, want := range map[string]string{
+		"700m":    "0.7",
+		"1":       "1",
+		"2500m":   "2.5",
+		"1m":      "0.001",
+		"1.0001":  "1.001",
+		"1000000": "1000000",
+	} {
+		if got := CPUText(resource.MustParse(in)); got != want {
+			t.Errorf("CPUText(%s) = %q, want %q", in, got, want)
+		}
 	}
 }
 
