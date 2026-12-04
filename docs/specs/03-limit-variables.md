@@ -1,6 +1,6 @@
 # Specification 03: variables for the CPU limit and the memory limit
 
-Status: proposal. The owner decided the names and the rule for the CPU count on 2026-11-28 (open item O1). The design and the open items of section 6 need the approval of the owner.
+Status: approved. The owner decided the names and the rule for the CPU count on 2026-11-28 (open item O1). The owner approved the design on 2026-12-04, with the recommended option of each open item of section 6.
 
 ## 1. Purpose
 

@@ -7,6 +7,10 @@ W = f"http://{NODE}:30080"
 ADMIN = f"http://{NODE}:30090"
 KEY = "connection-key-0123456789abcdef0123456789"
 P = "warren.coderpunch.io/"
+# The recorded result of open-terminal-api.md, section 8.6: a command of
+# POST /execute does not get the limit variables and the other variables
+# that start with OPEN_TERMINAL_, except OPEN_TERMINAL_BROWSER_NO_SANDBOX.
+EXECUTE_GETS_PREFIX_VARIABLES = False
 fails = []
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -157,13 +161,27 @@ check("an ephemeral home is empty after a stop", s == 200 and "No such file" in 
 mgmt("POST", "by-chat/stop", {"user_id": "alice", "chat_id": "chat-1", "model_id": None})
 
 # ---- policy with env, resources, and a user list ----
-s, out = run("echo G=$GREETING; echo L=$LITERAL; echo S=$SHARED_SETTING; echo T=$OPEN_TERMINAL_EXECUTE_TIMEOUT", template="tuned")
+s, out = run("echo G=$GREETING; echo L=$LITERAL; echo S=$SHARED_SETTING", template="tuned")
 check("policy variables are in the sandbox", s == 200 and "G=hello from the policy" in out and "S=from-defaults" in out, out)
 check("a variable with $(...) stays as text and has no key", "L=$(OPEN_TERMINAL_API_KEY) $HOME" in out, out)
 tp = find(pods(), "user:alice", "tuned")[0]
 r = tp["spec"]["containers"][0]["resources"]
 check("policy resources are in the pod", r["limits"]["cpu"] == "500m" and r["limits"]["memory"] == "512Mi" and r["requests"]["memory"] == "128Mi" and r["limits"]["ephemeral-storage"] == "700Mi", r)
 check("idle time of the policy is on the pod", tp["metadata"]["annotations"].get(P + "idle-timeout") == "45s", tp["metadata"]["annotations"])
+
+# ---- limit variables (specification 03, section 5.1) ----
+limits = {"OPEN_TERMINAL_CPU_LIMIT": "0.5", "OPEN_TERMINAL_CPU_COUNT": "1", "OPEN_TERMINAL_MEMORY_LIMIT": "512Mi", "OPEN_TERMINAL_MEMORY_BYTES": "536870912"}
+env = {e["name"]: e for e in tp["spec"]["containers"][0]["env"]}
+check("C1 limit variables are in the pod", all(n in env and env[n].get("value") == v and "valueFrom" not in env[n] for n, v in limits.items()), [env.get(n) for n in limits])
+s, out = run("tr '\\0' '\\n' < /proc/1/environ | grep -E '^OPEN_TERMINAL_(CPU|MEMORY)_'", template="tuned")
+lines = [l.strip() for l in out.replace("\r", "").splitlines() if l.strip()]
+check("C2 a command reads the limit variables of the first process", s == 200 and sorted(lines) == sorted(f"{n}={v}" for n, v in limits.items()), out)
+s, out = run('echo "C=[$OPEN_TERMINAL_CPU_LIMIT] N=[$OPEN_TERMINAL_CPU_COUNT] M=[$OPEN_TERMINAL_MEMORY_LIMIT] B=[$OPEN_TERMINAL_MEMORY_BYTES] T=[$OPEN_TERMINAL_EXECUTE_TIMEOUT]"', template="tuned")
+print(f"INFO variables of a command of POST /execute: {out.strip()!r}", flush=True)
+want = "C=[0.5] N=[1] M=[512Mi] B=[536870912] T=[120]" if EXECUTE_GETS_PREFIX_VARIABLES else "C=[] N=[] M=[] B=[] T=[]"
+check("C3 a command gets the recorded variables", s == 200 and out.strip() == want, out)
+s, out = run('grep -rlE \'OPEN_TERMINAL_(CPU|MEMORY)_\' "$(/usr/local/bin/python3 -I -c \'import open_terminal, os; print(os.path.dirname(open_terminal.__file__))\')"; echo "status=$?"', template="tuned")
+check("C4 the server package does not contain the limit variables", s == 200 and out.strip() == "status=1", out)
 s, _, b = call("GET", "/files/cwd", user="bob", template="tuned")
 check("a user that is not in the list gets 403", s == 403 and b"detail" in b, (s, b))
 s, _, b = call("GET", "/openapi.json", user="bob", template="tuned")

@@ -129,7 +129,7 @@ resources:
 The values in this example are the defaults of warren.
 A sandbox always has a limit for each of the three resources. A sandbox with no limit could use all memory or all disk space of its node.
 
-- A CPU value is a number of processors, for example `500m`, `0.5`, or `2`.
+- A CPU value is a number of processors, for example `500m`, `0.5`, or `2`. The maximum is `1000000`.
 - A size is a whole number of bytes with a unit, for example `512Mi` or `2Gi`. The minimum for memory is `16Mi`. The maximum for each size is `1Ei`.
 - A request must not be more than its limit. If a policy sets a limit that is less than the default request, warren uses the limit as the request.
 - The limit for `ephemeral-storage` is for the temporary directory, the changes to the container file system, and the logs.
@@ -240,10 +240,38 @@ A policy cannot set these variables:
 | `OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE` | Warren depends on the default value. |
 | `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` | Warren mounts the home directory at a fixed path. |
 | `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`, `BASH_ENV`, `ENV` | They select the programs and libraries that the server loads. Change the image. |
+| `OPEN_TERMINAL_CPU_LIMIT`, `OPEN_TERMINAL_CPU_COUNT`, `OPEN_TERMINAL_MEMORY_LIMIT`, `OPEN_TERMINAL_MEMORY_BYTES` | Warren sets them from the limits of the policy (section 6). |
+
+A new version of warren can add a name to this table. A policy file that sets such a name is not valid for the new version. The new warren process then does not start (section 3). Remove such a name from the file before the upgrade.
 
 `OPEN_TERMINAL_EXECUTE_TIMEOUT` must be a number of seconds from 1 to 300. Open WebUI stops a request after 300 seconds.
 
-Open Terminal does not give the variables that start with `OPEN_TERMINAL_` to the shells of the user.
+Warren sets four variables in each sandbox from the limits of the policy (section 6).
+
+| Variable | Form | Example for a limit of `500m` and `2Gi` |
+|---|---|---|
+| `OPEN_TERMINAL_CPU_LIMIT` | A decimal number of processors, with a maximum of three decimal places | `0.5` |
+| `OPEN_TERMINAL_CPU_COUNT` | A whole number: the CPU limit, rounded up. The minimum is 1. | `1` |
+| `OPEN_TERMINAL_MEMORY_LIMIT` | A size in the text form of Kubernetes. The text can be different from the text of the policy file. | `2Gi` |
+| `OPEN_TERMINAL_MEMORY_BYTES` | A whole number of bytes, with no unit | `2147483648` |
+
+`OPEN_TERMINAL_MEMORY_LIMIT` has the text that Kubernetes gives for the size:
+
+- The text can have a binary unit (`512Mi`), a decimal unit (`2G`, which is 2000000000 bytes), or no unit (`2147483648`).
+- The text can be different from the text of the policy file. `1.5Gi` in the file gives `1536Mi`. `1024Mi` in the file gives `1Gi`.
+- A program that needs a number reads `OPEN_TERMINAL_MEMORY_BYTES`.
+
+Open Terminal 0.18.1 does not use these variables (`open-terminal-api.md`, section 8.6). The first process of the sandbox has them. This command prints them in a sandbox:
+
+```bash
+tr '\0' '\n' < /proc/1/environ | grep -E '^OPEN_TERMINAL_(CPU|MEMORY)_'
+```
+
+Do not print the full file. It also has the key of the sandbox.
+
+Warren gives the limits to no system prompt. To give them to a model, write them as text in the value of `OPEN_TERMINAL_INFO`. With Open Terminal 0.18.1, a model gets that text through the tool `/info` (`open-terminal-api.md`, section 3.1). Open Terminal 0.18.1 also adds that text to its system prompt when `OPEN_TERMINAL_SYSTEM_PROMPT` has no value (`open-terminal-api.md`, section 8.6).
+
+Open Terminal 0.18.1 does not give the variables that start with `OPEN_TERMINAL_` to a command of `POST /execute`, except `OPEN_TERMINAL_BROWSER_NO_SANDBOX` (`open-terminal-api.md`, section 8.6). Open Terminal 0.18.1 does not give the variables that start with `OPEN_TERMINAL_` to a shell of the user, except `OPEN_TERMINAL_BROWSER_NO_SANDBOX` (`open-terminal-api.md`, section 8.6).
 
 ## 9. User lists
 

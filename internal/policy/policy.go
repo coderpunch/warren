@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -517,6 +518,12 @@ var reservedEnv = map[string]string{
 	"OPEN_TERMINAL_NPM_PACKAGES":    "it needs a writable package directory and network access at each start",
 	"OPEN_TERMINAL_ALLOWED_DOMAINS": "it needs root privilege in the sandbox",
 	"OPEN_TERMINAL_USER_PREFIX":     "it is for the multi-user mode",
+	// The sandbox gets its limits in these variables
+	// (internal/kube, buildPod).
+	"OPEN_TERMINAL_CPU_LIMIT":    "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_CPU_COUNT":    "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_MEMORY_LIMIT": "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_MEMORY_BYTES": "warren sets it from the limits of the policy",
 	// The proxy closes an idle connection before the server does. A
 	// different time on the server breaks requests.
 	"OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE": "warren depends on the default value",
@@ -548,7 +555,18 @@ var (
 	// maxSize is the maximum of each size. The parser of Kubernetes changes
 	// a larger value to 2^63-1 with no error.
 	maxSize = resource.MustParse("1Ei")
+	// maxCPU is the maximum of each CPU value. MilliValue overflows for a
+	// larger value, and CPUText then gives a wrong text.
+	maxCPU = resource.MustParse("1000000")
 )
+
+// CPUText gives a CPU quantity as a decimal number of processors, for
+// example "0.5" for 500m.
+func CPUText(q resource.Quantity) string {
+	// A division gives the nearest number. AsApproximateFloat64
+	// multiplies, and it gives 0.7000000000000001 for 700m.
+	return strconv.FormatFloat(float64(q.MilliValue())/1000, 'f', -1, 64)
+}
 
 // MinRetention is the minimum retention time of a volume. The reaper needs
 // two runs to delete a volume, and a sandbox that starts again must have
@@ -706,6 +724,10 @@ func validateResources(r corev1.ResourceRequirements) error {
 			}
 			if q.Cmp(minimum) < 0 {
 				return fmt.Errorf("resources.%s.%s is %s, and the minimum is %s", kind, name, q.String(), minimum.String())
+			}
+			// String gives 1M for maxCPU.
+			if name == corev1.ResourceCPU && q.Cmp(maxCPU) > 0 {
+				return fmt.Errorf("resources.%s.%s is %s, and the maximum is %d", kind, name, q.String(), maxCPU.Value())
 			}
 			if name != corev1.ResourceCPU && q.Cmp(maxSize) > 0 {
 				return fmt.Errorf("resources.%s.%s is %s, and the maximum is %s", kind, name, q.String(), maxSize.String())

@@ -15,10 +15,11 @@ All file paths in this document are relative to the root of that repository.
 A reference such as `main.py:489` means line 489 of `open_terminal/main.py`. The same rule applies to `cli.py`, `env.py`, `config.py`, and `dependencies.py`.
 All other references give the full path.
 
-This document uses two labels for facts that the repository does not state:
+This document uses three labels for facts that the repository does not state:
 
 - "Test result:" a small test program gave this result. The test used the FastAPI and uvicorn versions that `pyproject.toml` permits. The test did not start Open Terminal.
 - "Inference:" a conclusion from the behaviour of Linux or Kubernetes. A test on a cluster must make sure that it is correct before the implementation uses it.
+- "Cluster check:" a script of `test/cluster` gave this result with the named image.
 
 The repository refers to the enterprise orchestrator only as a recommendation for one container for each user (`README.md:138`, `SECURITY.md:41`, `docs/deployment.md:203-208`).
 It does not describe the API of that product.
@@ -498,6 +499,50 @@ Result for warren: the pod must mount the volume at `$HOME` (`/home/user`). The 
 13. The browser starts with `--no-sandbox` in all images (`Dockerfile:95`).
 
 Items 4, 6, 7, and the `slim` entry point need a test on a cluster before the implementation selects the default image.
+
+### 8.6 The limit variables and the environment of the child processes
+
+Warren sets four variables in each sandbox from the limits of the policy: `OPEN_TERMINAL_CPU_LIMIT`, `OPEN_TERMINAL_CPU_COUNT`, `OPEN_TERMINAL_MEMORY_LIMIT`, and `OPEN_TERMINAL_MEMORY_BYTES` (`policies.md`, section 8).
+This section records what Open Terminal 0.18.1 does with them, and with the other variables that start with `OPEN_TERMINAL_`.
+The record is for version 0.18.1 at the commit of section 1. It is the version of the default image of warren. Warren makes no statement about the server of a different image.
+
+#### The environment of the child processes
+
+The function `sanitized_environ` makes the environment of most child processes (`env.py:7-15`):
+
+1. It copies the environment of the server, but it removes each variable whose name starts with `OPEN_TERMINAL_` (`env.py:9`).
+2. If `OPEN_TERMINAL_BROWSER_NO_SANDBOX` is on, it adds `OPEN_TERMINAL_BROWSER_NO_SANDBOX=true` again (`env.py:10-12`, `env.py:156-158`).
+3. It adds the variables that the caller gives (`env.py:13-14`).
+
+| Process type | Code | Result |
+|---|---|---|
+| A command of `POST /execute` | The route (`main.py:1823-1866`) gives the variables of the request body to `create_runner`. On Linux, `create_runner` uses `PtyRunner` (`open_terminal/utils/runner.py:345-358`). `PtyRunner` starts the command with `sanitized_environ` (`open_terminal/utils/runner.py:123`). In the multi-user mode, `sudo` also resets the environment (`open_terminal/utils/runner.py:102-110`). | Does not get the variables with the prefix `OPEN_TERMINAL_`, except `OPEN_TERMINAL_BROWSER_NO_SANDBOX=true` when that variable is on (`env.py:10-12`). It gets a variable that the request body gives by name. |
+| A shell of `/api/terminals` | `POST /api/terminals` starts the shell with `sanitized_environ()` and the default value of `TERM` (`main.py:2209`, `main.py:2263-2264`). | Does not get the variables with the prefix `OPEN_TERMINAL_`, except `OPEN_TERMINAL_BROWSER_NO_SANDBOX=true` when that variable is on (`env.py:10-12`). |
+
+The `openshift` image sets `OPEN_TERMINAL_BROWSER_NO_SANDBOX=true` (`Dockerfile.openshift:17`). Thus with the default image of warren, a command and a shell get this one variable with the prefix.
+The four limit variables are not in the environment of a command or of a shell. Process 1 of the container has them.
+A command in the sandbox reads them from the environment of process 1 (`/proc/1/environ`). `policies.md`, section 8, gives the read command.
+
+#### A use of the limit variables
+
+The package `open_terminal` does not contain these names. A search of the package for `OPEN_TERMINAL_CPU_` and `OPEN_TERMINAL_MEMORY_` found no file.
+Two functions read all variables with the prefix `OPEN_TERMINAL_`. Each one removes them from the environment of a child process and uses no value: `sanitized_environ` (`env.py:9`) and `child_environment` (`open_terminal/tunnel.py:191-196`).
+
+#### The system prompt
+
+- `GET /system` operates only when `OPEN_TERMINAL_ENABLE_SYSTEM_PROMPT` is on. The default is on (`env.py:189-192`, `main.py:536-545`).
+- The route gives the result of `get_system_prompt` (`main.py:112-137`). That function reads `OPEN_TERMINAL_SYSTEM_PROMPT` (`env.py:194-197`, `main.py:114-115`).
+- If `OPEN_TERMINAL_SYSTEM_PROMPT` has a value, the function replaces each placeholder `{{ name }}` in that value and gives the result (`main.py:102-109`). The placeholders are `os`, `kernel`, `arch`, `hostname`, `user`, `shell`, `python_version`, and `home` (`main.py:89-99`). They use the variables `USER`, `SHELL`, and `HOME`, and data of the system. No placeholder gives a limit. A different placeholder stays as text. The function then does not add the text of `OPEN_TERMINAL_INFO`.
+- If `OPEN_TERMINAL_SYSTEM_PROMPT` has no value, the function makes a default prompt with the variables `SHELL` and `USER` and data of the system (`main.py:117-131`). It adds the text of `OPEN_TERMINAL_INFO` to the prompt (`main.py:134-135`, `env.py:222-225`).
+- A value of `OPEN_TERMINAL_INFO` that is not empty also adds the route `GET /info` (`main.py:548-558`, section 3.1).
+
+The public documentation of the current version gives the same eight placeholders, and says that Open Terminal adds the text of `OPEN_TERMINAL_INFO` to the prompt (`docs.openwebui.com/features/open-terminal/terminals/orchestration/system-prompts`, read on 2026-12-04, documentation of the current version).
+
+#### Cluster checks
+
+The checks C3 and C4 of `test/cluster/storage.py` and the check C5 of `test/cluster/lifecycle.py` make sure of the two records above with the image of version 0.18.1 (`specs/03-limit-variables.md`, section 5.1).
+The constants `EXECUTE_GETS_PREFIX_VARIABLES` and `SHELL_GETS_PREFIX_VARIABLES` of the scripts are `False`. This agrees with the table of the child processes.
+No result of these checks is recorded at this time. Add each result after the first run, with the label "Cluster check:", the name of the script, and the image tag.
 
 ## 9. Proxy requirements
 

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -140,9 +139,7 @@ func (h *Handler) toTemplate(p policy.Policy) template {
 	if cpu, ok := p.Resources.Limits[corev1.ResourceCPU]; ok {
 		// The user interface of Open WebUI reads a decimal number of
 		// processors (docs/protocol.md, section 4.6).
-		// A division gives the nearest number. AsApproximateFloat64
-		// multiplies, and it gives 0.7000000000000001 for 700m.
-		t.Data.CPULimit = text(strconv.FormatFloat(float64(cpu.MilliValue())/1000, 'f', -1, 64))
+		t.Data.CPULimit = text(policy.CPUText(cpu))
 	}
 	if memory, ok := p.Resources.Limits[corev1.ResourceMemory]; ok {
 		t.Data.MemoryLimit = text(memory.String())
