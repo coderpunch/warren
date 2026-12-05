@@ -823,10 +823,10 @@ The requirements change: `run.sh` needs Helm on the host. The `kubectl` commands
 
 For each check, `run.sh` does these steps. They replace the function `deploy` and the `sed` command:
 
-1. Delete all pods and all volumes, and the ConfigMaps with the label `warren.coderpunch.io/kind=template`, in the namespace `warren-sandboxes`. Specification 06, section 8, added the ConfigMaps.
+1. Delete all pods and all volumes, and the ConfigMaps with the label `warren.coderpunch.io/kind=template`, in the namespace `warren-sandboxes`. Specification 06, section 8, added the ConfigMaps. Specification 07, section 6.2.5 (row C11), adds the delete of the ResourceQuota `warren-check-quota`.
 2. Make the namespace `warren-system` if it is absent.
-3. Make the ConfigMap `warren-test-policies` from the file `policies.yaml`, with `kubectl apply`. Apply `key.yaml`.
-4. Run `helm upgrade --install warren ../../deploy/helm/warren --namespace warren-system -f values.yaml`, with the values of the check from the table below.
+3. Make the ConfigMap `warren-test-policies` from the file `policies.yaml`, with `kubectl apply`. Apply `key.yaml`. Specification 07, section 6.2.1, adds lines to a copy of the file when its variables have a value.
+4. Run `helm upgrade --install warren ../../deploy/helm/warren --namespace warren-system -f values.yaml`, with the values of the check from the table below. Specification 07, section 6.2.1, adds a values file of the run with the lists of the network values.
 5. Apply `nodeport.yaml`.
 6. Start warren again with `kubectl rollout restart`, and wait for `kubectl rollout status`, as at this time.
 
@@ -834,12 +834,14 @@ For each check, `run.sh` does these steps. They replace the function `deploy` an
 |---|---|
 | `lifecycle` | `--set limits.maxSandboxesPerUser=2` |
 | `storage` | None |
-| `isolation` | `--set limits.maxSandboxesPerUser=10` and `--set 'network.egressBlockedCIDRs={203.0.113.20/32}'`. The address is the constant `PUBLIC_BLOCKED` of `isolation.py`. |
+| `isolation` | `--set limits.maxSandboxesPerUser=10`, and `network.egressBlockedCIDRs` with `203.0.113.20/32` in the values file of the run (specification 07, section 6.2.1). The address is the address of the constant `KIND_PUBLIC_BLOCKED` of `test/cluster/common.py`, with the prefix /32. |
 | `chart` | `-f values-chart.yaml` |
 | `lifetime` | None (specification 04) |
 | `templates` | `--set templates.rbac=true` (specification 06, section 10.1) |
+| `runtimeclass` | None (specification 07, section 6.4) |
+| `kata` | None (specification 07, section 6.2.5) |
 
-`run.sh` with no argument does the checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`. Specifications 04 and 06 added `lifetime` and `templates`.
+`run.sh` with no argument does the checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`, `runtimeclass`. Specifications 04, 06, and 07 added `lifetime`, `templates`, and `runtimeclass`. Specification 07, section 6.2, adds a second mode for a cluster that exists. This section describes the kind mode.
 
 Changes of the check programs:
 
@@ -860,7 +862,7 @@ Rule for a check of a different specification that needs one more policy:
 - The file `policies.yaml` keeps exactly its five policies. `lifecycle.py` counts them, and `storage.py` and `isolation.py` find parts of the text.
 - A check that needs one more policy adds it to the ConfigMap `warren-test-policies` while it runs, with `kubectl patch`, as `isolation.py` does. Or it uses a values file of its own, as the check `chart` does.
 - Such a check uses a policy ID and a user that the other checks do not use.
-- Each new check gets a program `<name>.py`, and an entry in the `case` list and in the default list of `run.sh`.
+- Each new check gets a program `<name>.py`, and an entry in the `case` list and in the default list of `run.sh`. Exception: the check `kata` (specification 07, section 6.2.1) is only in the `case` list. It is not in the default list of the kind mode, because it needs Kata.
 - It also gets a row in section 1 of `test/cluster/README.md`.
 
 ### 7.4 The check `chart`

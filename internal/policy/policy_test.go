@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -944,5 +945,61 @@ func TestResetCloneAndOverlay(t *testing.T) {
 	dst.Overlay(Spec{})
 	if dst.Reset == nil || dst.Reset.String() != "0 4 * * 1 Europe/Berlin" {
 		t.Errorf("overlay with no reset: reset = %v", dst.Reset)
+	}
+}
+
+// RuntimeClasses gives the classes of the file policies, sorted, with no
+// duplicates. A policy with no class gives the empty value
+// (docs/specs/07-kata-microvm.md, section 5.2.1).
+func TestStoreRuntimeClasses(t *testing.T) {
+	set, err := Parse([]byte(`
+policies:
+  - {id: c, name: C, scope: user, runtimeClassName: kata-sandbox}
+  - {id: a, name: A, scope: user}
+  - {id: b, name: B, scope: user, runtimeClassName: gvisor}
+  - {id: d, name: D, scope: user, runtimeClassName: gvisor}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := NewStore(set).RuntimeClasses()
+	if want := []string{"", "gvisor", "kata-sandbox"}; !slices.Equal(got, want) {
+		t.Errorf("RuntimeClasses = %q, want %q", got, want)
+	}
+	set, err = Parse([]byte("defaults: {runtimeClassName: kata-sandbox}\npolicies:\n  - {id: a, name: A, scope: user}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := NewStore(set).RuntimeClasses(); !slices.Equal(got, []string{"kata-sandbox"}) {
+		t.Errorf("RuntimeClasses with a class in defaults = %q", got)
+	}
+}
+
+// A policy with userNamespace: true and a runtime class is valid.
+// ClassWarning gives the text of the warning for it, and an empty text for
+// a policy with only one of the two keys (docs/specs/07-kata-microvm.md,
+// section 5.4).
+func TestClassWarning(t *testing.T) {
+	set, err := Parse([]byte(`
+policies:
+  - {id: both, name: Both, scope: user, userNamespace: true, runtimeClassName: kata-sandbox}
+  - {id: userns, name: Userns, scope: user, userNamespace: true}
+  - {id: class, name: Class, scope: user, runtimeClassName: kata-sandbox}
+  - {id: off, name: Off, scope: user, userNamespace: false, runtimeClassName: kata-sandbox}
+`))
+	if err != nil {
+		t.Fatalf("a policy with userNamespace and a runtime class is not valid: %v", err)
+	}
+	for id, want := range map[string]string{"both": ClassWarningText, "userns": "", "class": "", "off": ""} {
+		p, ok := set.Get(id)
+		if !ok {
+			t.Fatalf("no policy %s", id)
+		}
+		if got := p.ClassWarning(); got != want {
+			t.Errorf("%s: ClassWarning = %q, want %q", id, got, want)
+		}
+	}
+	if !strings.HasPrefix(ClassWarningText, "The policy has userNamespace: true and a runtime class.") {
+		t.Errorf("text = %q", ClassWarningText)
 	}
 }

@@ -52,7 +52,7 @@ The work of specification 01 records the answers in `protocol.md`. Do not start 
 Specifications 06 and 07 each use a part of the other one.
 06 uses two definitions of 07: the readiness with more than one runtime class (07, section 5.2.6), and the count of start failures (07, section 5.3).
 07 uses the key `templates.base`, the type `template.Source`, and the check `templates` of 06.
-06 comes first. Before the work of 07, warren has one test of the network plugin and no count of start failures. The work of 07 then makes these parts complete for the file policies and for the user templates.
+06 came first. The work of 07 made these two parts complete for the file policies and for the user templates. Warren does one test of the network plugin for each runtime class in use, and it counts the start failures of each sandbox.
 
 ## 2. Gaps that have no specification
 

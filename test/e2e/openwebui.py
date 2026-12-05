@@ -156,7 +156,7 @@ MIB = 1024 * 1024
 
 
 def node_address():
-    # The address of the node, as test/cluster/lifecycle.py gets it.
+    # The address of the node, as test/cluster/run.sh gets it.
     try:
         r = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", NODE_NAME],
                            capture_output=True, text=True)

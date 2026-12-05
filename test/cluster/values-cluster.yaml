@@ -1,0 +1,23 @@
+# More values for the cluster mode of the cluster checks
+# (docs/specs/07-kata-microvm.md, section 6.2.2). run.sh gives this file
+# after values.yaml, and the names of the run with --set-string:
+# sandboxNamespace.name, and the label kubernetes.io/metadata.name of
+# openWebUI.namespaceSelector. Do not use these values for a real
+# installation.
+#
+# Rule M3: run.sh makes the sandbox namespace with the label of the run and
+# the Pod Security labels. Thus the chart does not make it.
+sandboxNamespace: {create: false}
+# Rule M6: run.sh makes this Secret from a new random key for each run.
+connectionKey: {existingSecret: {name: warren-check-key}}
+# Rule M8: no pod of the cluster can connect to warren. The checks connect
+# through a port forward (rule M7), which continues to operate. run.sh sets
+# the namespace selector to the release namespace of the run. No pod has the
+# label of the pod selector.
+networkPolicy: {enabled: true}
+openWebUI:
+  podSelector:
+    matchLabels: {warren.coderpunch.io/check-client: none}
+metrics: {allowFrom: []}
+# Rule M9: the records that the checks read have the level info or warn.
+logLevel: info

@@ -114,6 +114,11 @@ const operationWait = 90 * time.Second
 // reaper continues the delete.
 const deleteWait = 60 * time.Second
 
+// textStartFailed is the reply to a start or restart operation while warren
+// waits before the next start of a sandbox whose pods did not start
+// (docs/specs/07-kata-microvm.md, section 5.3).
+const textStartFailed = "The sandbox did not start. Examine the log of warren."
+
 // Handler serves the management API. The caller must authenticate the
 // request before it calls the handler.
 type Handler struct {
@@ -608,6 +613,12 @@ func (h *Handler) instanceOperation(w http.ResponseWriter, r *http.Request, p po
 	case errors.Is(err, backend.ErrNotReady):
 		w.Header().Set("Retry-After", "5")
 		httpx.Error(w, http.StatusServiceUnavailable, "The server starts. Try again in a short time.")
+		return
+	case errors.Is(err, backend.ErrStartFailed):
+		// The pods of the sandbox did not start, and warren waits before
+		// the next start (docs/specs/07-kata-microvm.md, section 5.3).
+		info.Detail += ": start failed"
+		httpx.Error(w, http.StatusBadGateway, textStartFailed)
 		return
 	case err != nil:
 		info.Detail += ": " + err.Error()

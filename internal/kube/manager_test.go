@@ -165,7 +165,7 @@ func (e *testEnv) startManager(cfg Config, workers bool) *Manager {
 	}
 	// The tests of the pod lifecycle do not do the test of the network
 	// plugin. The canary tests do it.
-	m.enforcement.Store(enforcementProven)
+	m.setEnforcement(enforcementProven)
 	m.otherPolicies.Store(0)
 	waitFor(e.t, "start of the pod cache", m.Ready)
 	// The simulated cluster does not keep events for a watch that starts

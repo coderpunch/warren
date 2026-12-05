@@ -358,7 +358,7 @@ func TestNoSandboxBeforeTheNamespacePolicy(t *testing.T) {
 	}
 	// All other conditions are good: only the policy of the namespace
 	// decides.
-	m.enforcement.Store(enforcementProven)
+	m.setEnforcement(enforcementProven)
 	m.otherPolicies.Store(0)
 	if m.Ready() || !strings.Contains(m.NotReadyReason(), "forbidden") {
 		t.Errorf("ready = %v, reason = %q with no policy for the namespace", m.Ready(), m.NotReadyReason())

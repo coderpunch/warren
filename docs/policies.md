@@ -84,7 +84,7 @@ The file has three keys at the top level: `defaults` (section 4.1), `policies` (
 | `image` | No | The flag `--sandbox-image` | The container image of the sandbox. |
 | `imagePullPolicy` | No | The default of Kubernetes | `Always`, `IfNotPresent`, or `Never`. |
 | `imagePullSecrets` | No | None | Names of Secrets in the sandbox namespace. |
-| `runtimeClassName` | No | None | The name of a RuntimeClass, for example for gVisor or Kata Containers. |
+| `runtimeClassName` | No | None | The name of a RuntimeClass, for example for gVisor or Kata Containers. Warren tests the network plugin for each class in use, and starts a sandbox only when its class has the proof. A value in `defaults` also applies to the user templates, unless `templates.base` has a different value. With `userNamespace: true`, warren writes a warning: the result of the two keys together is not defined for a runtime that uses virtual machines. Refer to [isolation.md](isolation.md), sections 2.2, 2.3, and 4. |
 | `resources` | No | Refer to section 6 | Requests and limits for `cpu`, `memory`, and `ephemeral-storage`. |
 | `storage` | No | Refer to section 7 | The home directory of the sandbox. |
 | `env` | No | None | Environment variables. Refer to section 8. |
@@ -371,6 +371,10 @@ A sandbox always has a limit for each of the three resources. A sandbox with no 
 If a sandbox uses more memory than its limit, Kubernetes stops the process.
 If a sandbox uses more ephemeral storage than its limit, Kubernetes stops the pod. Warren then starts a new pod at the next request.
 
+A policy with a Kata class sets `resources.requests.memory` to the value of `resources.limits.memory`. The memory of each microVM is a file in `/dev/shm` of its node, and the scheduler does not know this limit. Warren cannot enforce this rule, because it does not know which class is a Kata class ([isolation.md](isolation.md), section 2.3.5).
+
+After 2 start failures of a sandbox, the next start of that sandbox has a wait of 5 seconds to 5 minutes ([isolation.md](isolation.md), section 7.3). A start failure includes each refusal of an admission step: a RuntimeClass that does not exist, the Pod Security Standard, a LimitRange, and a ResourceQuota that is full. After 2 such refusals, a sandbox has the wait also when the cause is a full quota.
+
 ## 7. Storage
 
 ```yaml
@@ -570,6 +574,8 @@ The instance list shows a sandbox that has a volume and no pod as stopped.
 A sandbox stays on the account of the user that started it first, also when a different person starts it again.
 If a manager starts a new sandbox of the scope `chat`, `model`, or `shared`, the sandbox is on the account of no user. It does not count for the limits of a user.
 A start or restart operation waits while warren deletes the volume of the sandbox.
+A start or restart operation needs the proof of the runtime class of the policy ([isolation.md](isolation.md), section 4.3). Without it, the operation gets the status 503, and warren deletes no pod. A restart thus does not stop a sandbox whose runtime class has no proof.
+A start or restart operation in the wait after 2 start failures gets the status 502 with the text `The sandbox did not start. Examine the log of warren.` Warren then makes no pod. A restart operation in the wait first stops the pod of the sandbox, and then gets the status 502 ([isolation.md](isolation.md), section 7.3). Open item O23 of [specs/07-kata-microvm.md](specs/07-kata-microvm.md) is about this sequence, and it is not decided.
 A delete or reset operation waits while a scheduled reset of the sandbox is in progress, a maximum of 70 seconds (section 4.3.5). It then operates on the new volume of that reset.
 
 The stop, restart, delete, and reset operations give a notice to the open connections of the sandbox before warren deletes the pod ([isolation.md](isolation.md), section 7.2).
@@ -591,7 +597,7 @@ If the new file is not valid, warren writes an error to its log and continues wi
 
 | Change | Result |
 |---|---|
-| Image, resources, storage, environment, runtime class, node selector, tolerations, command, user ID, user namespace | Applies to pods that start after the change. A pod that operates keeps its settings. Send a restart operation to apply the change. |
+| Image, resources, storage, environment, runtime class, node selector, tolerations, command, user ID, user namespace | Applies to pods that start after the change. A pod that operates keeps its settings. Send a restart operation to apply the change. A pod that operates keeps its runtime class, and continues while that class has the proof. A new class has no proof at first: a new pod of the policy starts after the first test of that class. After each change, warren writes a warning for each policy whose pods operate with a different class ([isolation.md](isolation.md), section 2.3.4). |
 | Network: a new permission. This is a new item of `allow`, `egress` from `none` to `internet`, or `dns` from `false` to `true`. | Applies a maximum of 30 seconds after warren reads the file, also to the pods that operate. |
 | Network: a removed permission. This is `egress` from `internet` to `none`, `dns` from `true` to `false`, or an item of `allow` that you remove or change. | Warren stops the sandboxes of the policy. An open connection gets the notice ([isolation.md](isolation.md), section 7.2), and the stop comes a maximum of 2 seconds later because of the notice. The next request starts them again with the new settings. A network plugin can let an open connection continue after a change, thus only a stop closes it. Warren compares complete items of `allow`. Thus each change of `ports`, `cidr`, `namespace`, or `podLabels` of an item stops the sandboxes, also a change that makes the item wider. To add a port or a network with no stop, add a second item. Refer to [isolation.md](isolation.md), section 7.1. |
 | Idle time | Applies immediately, also to the pods that operate. |
@@ -679,7 +685,8 @@ The network policies and the test pod of warren are in [isolation.md](isolation.
 | `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `max_lifetime`, `scheduled_reset`, `api`, `api_restart`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, `other`, and the reasons of [isolation.md](isolation.md), section 7. `max_lifetime` is the maximum lifetime (section 4.2). `scheduled_reset` is the scheduled reset (section 4.3). `api_restart` is the restart operation (section 10). `template_deleted` is the stop of a pod of a user template in deletion. `other` is the stop of a pod whose annotation `warren.coderpunch.io/stop-reason` has a reason that warren does not know, for example from a different version of warren. |
 | `warren_scheduled_resets_total{result}` | Scheduled resets that ended. The result is `done`, `dropped` (the reset did not start), or `failed`. Refer to section 4.3.5. |
 | `warren_scheduled_resets_due` | The sandboxes that the last run of the reaper found due for a scheduled reset. This includes the sandboxes that wait for the delete delay, for a pod in deletion, or for a worker, and the resets in progress. |
-| `warren_proxy_errors_total{kind}` | Requests that warren could not send to a sandbox. The kinds are `limit`, `not_ready`, `rules`, `backend`, `upstream`, and `stopped`. `stopped` is a request or a WebSocket that got the notice of a stop ([isolation.md](isolation.md), section 7.2). `rules` is a start that the template rules refused (section 4.4). `not_ready` also counts a request for a user template that warren cannot read, and a request before warren read the user templates. |
+| `warren_proxy_errors_total{kind}` | Requests that warren could not send to a sandbox. The kinds are `limit`, `not_ready`, `rules`, `backend`, `upstream`, and `stopped`. `stopped` is a request or a WebSocket that got the notice of a stop ([isolation.md](isolation.md), section 7.2). `rules` is a start that the template rules refused (section 4.4). `not_ready` also counts a request for a user template that warren cannot read, a request before warren read the user templates, and a request for a runtime class with no proof. `backend` also counts a request in the wait after start failures ([isolation.md](isolation.md), section 7.3). |
+| `warren_network_test_proven{runtime_class}` | The result of the test of the network plugin for each runtime class in use: 1 for a class with the proof, and 0 for a class with no proof. The label is empty for a pod with no runtime class. Use this metric for an alert: `/readyz` has the status 200 when one class has the proof ([isolation.md](isolation.md), section 4.4). |
 
 Warren writes an audit record (`"log":"audit"`) when it makes a volume and when it deletes a volume. The record has the sandbox name, the policy, and the context.
 The record of a new volume also has the user and the size. The record of a deleted volume also has the reason.

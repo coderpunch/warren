@@ -237,3 +237,61 @@ func TestSourceSetRulesRebuildsTheStore(t *testing.T) {
 		t.Errorf("Rules gives the scopes %v", r.Scopes())
 	}
 }
+
+// classFile has a class in defaults and a different class in each file
+// policy (docs/specs/07-kata-microvm.md, section 5.2.1).
+const classFile = `
+defaults:
+  runtimeClassName: kata-sandbox
+templates:
+  enabled: true
+%s
+policies:
+  - {id: a, name: A, scope: user, runtimeClassName: runc}
+  - {id: b, name: B, scope: user, runtimeClassName: gvisor}
+`
+
+// sourceWith makes a source of a policy file. With on, the user templates
+// are on.
+func sourceWith(t *testing.T, file string, on bool) *Source {
+	t.Helper()
+	set, err := policy.Parse([]byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Source{File: policy.NewStore(set)}
+	if on {
+		s.SetRules(NewRules(set.TemplateRules()))
+	}
+	return s
+}
+
+// With the function on, RuntimeClasses has the class of the base policy,
+// also with no user template: the class of defaults, or the class of
+// templates.base.
+func TestSourceRuntimeClassesWithTheFunctionOn(t *testing.T) {
+	s := sourceWith(t, strings.Replace(classFile, "%s\n", "", 1), true)
+	if got, want := s.RuntimeClasses(), []string{"gvisor", "kata-sandbox", "runc"}; !slices.Equal(got, want) {
+		t.Errorf("RuntimeClasses = %q, want %q", got, want)
+	}
+	base, ok := s.Base()
+	if !ok || base.ID != BaseID || base.RuntimeClassName != "kata-sandbox" {
+		t.Errorf("Base = %q, %q, %v", base.ID, base.RuntimeClassName, ok)
+	}
+	s = sourceWith(t, strings.Replace(classFile, "%s", "  base: {runtimeClassName: kata-other}", 1), true)
+	if got, want := s.RuntimeClasses(), []string{"gvisor", "kata-other", "runc"}; !slices.Equal(got, want) {
+		t.Errorf("RuntimeClasses with a class in templates.base = %q, want %q", got, want)
+	}
+}
+
+// With the function off, RuntimeClasses has only the classes of the file
+// policies, and Base returns false.
+func TestSourceRuntimeClassesWithTheFunctionOff(t *testing.T) {
+	s := sourceWith(t, strings.Replace(classFile, "%s\n", "", 1), false)
+	if got, want := s.RuntimeClasses(), []string{"gvisor", "runc"}; !slices.Equal(got, want) {
+		t.Errorf("RuntimeClasses = %q, want %q", got, want)
+	}
+	if _, ok := s.Base(); ok {
+		t.Error("Base gave true with the function off")
+	}
+}

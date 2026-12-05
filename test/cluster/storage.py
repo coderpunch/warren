@@ -1,43 +1,20 @@
-# Storage and policy checks for a warren deployment on the kind cluster of setup.sh.
-# Start this script with run.sh. The file README.md gives the procedure.
-import calendar, json, subprocess, sys, time, urllib.request, urllib.error
+# Storage and policy checks for a warren deployment, in the kind mode or in
+# the cluster mode (docs/specs/07-kata-microvm.md, section 6.2). Start this
+# script with run.sh. The file README.md gives the procedure.
+import calendar, json, sys, time
+import common
+from common import ADMIN, KEY, P, SBX, SYS, W, check, fails, kubectl, restart_warren
 
-NODE = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "warren-dev-control-plane"], capture_output=True, text=True).stdout.strip()
-W = f"http://{NODE}:30080"
-ADMIN = f"http://{NODE}:30090"
-KEY = "connection-key-0123456789abcdef0123456789"
-P = "warren.coderpunch.io/"
 # The recorded result of open-terminal-api.md, section 8.6: a command of
 # POST /execute does not get the limit variables and the other variables
 # that start with OPEN_TERMINAL_, except OPEN_TERMINAL_BROWSER_NO_SANDBOX.
 EXECUTE_GETS_PREFIX_VARIABLES = False
-fails = []
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-def check(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name + (" " + str(extra)[:300] if (not cond or extra) else ""), flush=True)
-    if not cond: fails.append(name)
-    return cond
 
 def call(method, path, user="alice", body=None, template="personal", chat=None, timeout=70, key=KEY, base=W):
-    h = {}
-    if key: h["Authorization"] = "Bearer " + key
-    if user:
-        h["X-User-Id"] = user; h["X-Terminal-Template-Id"] = template; h["X-Session-Id"] = chat or "chat-1"
-        if chat: h["X-Terminal-Chat-Id"] = chat
-    if body is not None: h["Content-Type"] = "application/json"; body = json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=body, method=method, headers=h)
-    try:
-        r = opener.open(req, timeout=timeout)
-        return r.status, dict(r.headers), r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read()
-
-def kubectl(*args):
-    return subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", *args], capture_output=True, text=True).stdout
+    return common.call(method, path, user=user, body=body, template=template, chat=chat, timeout=timeout, key=key or "", base=base)
 
 def items(kind):
-    return json.loads(kubectl("-n", "warren-sandboxes", "get", kind, "-o", "json"))["items"]
+    return common.items(kind, SBX)
 
 def pods(): return [x for x in items("pods") if "deletionTimestamp" not in x["metadata"]]
 def pvcs(): return items("pvc")
@@ -57,11 +34,7 @@ def mgmt(method, path, body=None, timeout=170):
     return call(method, "/api/v1/terminals/templates/" + path, user=None, body=body, timeout=timeout)
 
 def wait(what, cond, seconds=60):
-    end = time.time() + seconds
-    while time.time() < end:
-        if cond(): return True
-        time.sleep(1)
-    return False
+    return common.wait(cond, seconds, 1)
 
 # ---- templates show the policy settings ----
 s, _, b = mgmt("GET", "tuned")
@@ -140,7 +113,7 @@ check("after a delete, the next start has an empty home", s == 200 and "No such 
 # ---- a volume that a person deletes under a running sandbox ----
 cname = find(pvcs(), "user:carol", "personal")[0]["metadata"]["name"]
 cuid = find(pvcs(), "user:carol", "personal")[0]["metadata"]["uid"]
-kubectl("-n", "warren-sandboxes", "delete", "pvc", cname, "--wait=false")
+kubectl("-n", SBX, "delete", "pvc", cname, "--wait=false")
 check("warren stops the pod whose volume is in deletion", wait("volume_gone", lambda: not [x for x in items("pods") if ctx(x) == "user:carol"], 90))
 s, out = run("echo carol-again", user="carol")
 nc = find(pvcs(), "user:carol", "personal")
@@ -234,43 +207,41 @@ check("bob comes back before the retention time", "bob-data" in out, out)
 bv = find(pvcs(), "user:bob", "personal")
 check("a start removes the unused mark", len(bv) == 1 and P + "unused-since" not in bv[0]["metadata"]["annotations"], bv and bv[0]["metadata"]["annotations"])
 # a restart of warren must not reset the retention clock of alice.
-kubectl("-n", "warren-system", "rollout", "restart", "deploy/warren")
-kubectl("-n", "warren-system", "rollout", "status", "deploy/warren", "--timeout=90s")
+restart_warren()
 av = find(pvcs(), "user:alice", "personal")
 check("the mark survives a restart of warren", len(av) == 1 and av[0]["metadata"]["annotations"].get(P + "unused-since") == marks.get("user:alice"), (av and av[0]["metadata"]["annotations"], marks))
 print("INFO wait for the retention time (2 m)", flush=True)
 check("the unused volume of alice is deleted after the retention time", wait("retention", lambda: not find(pvcs(), "user:alice", "personal"), 240))
 check("the volume of bob stays while his sandbox operates or was used", len(find(pvcs(), "user:bob", "personal")) == 1)
-pvs = json.loads(kubectl("get", "pv", "-o", "json"))["items"]
+# Only the PersistentVolume objects whose claim is in the sandbox namespace.
+pvs = [x for x in json.loads(kubectl("get", "pv", "-o", "json"))["items"] if (x["spec"].get("claimRef") or {}).get("namespace") == SBX]
 check("the cluster removed the storage of deleted volumes", len([x for x in pvs if x["status"]["phase"] == "Bound"]) == len(pvcs()), [(x["metadata"]["name"], x["status"]["phase"]) for x in pvs])
-log = kubectl("-n", "warren-system", "logs", "deploy/warren")
+log = common.log()
 check("audit record for the deleted volume", '"msg":"volume deleted"' in log and '"reason":"retention"' in log, log[-300:])
 
 # ---- policy change with no restart ----
-warren_pod = kubectl("-n", "warren-system", "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}")
+warren_pod = kubectl("-n", SYS, "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}")
 s, out = run("echo team-data > /home/user/t.txt", template="team")
 check("shared sandbox with a volume", s == 200 and len(find(pvcs(), "default", "team")) == 1, out)
-cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-test-policies", "-o", "json"))
-text = cm["data"]["policies.yaml"]
+text = common.policies_text()
 new = text.replace('users: ["alice"]', 'users: ["alice", "bob"]')
 a = new.index("  - id: team"); b2 = new.index("  - id: chat-kept")
 new = new[:a] + new[b2:]
 assert new != text and "id: team" not in new
-patch = json.dumps({"data": {"policies.yaml": new}})
-subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", "-n", "warren-system", "patch", "cm", "warren-test-policies", "--type=merge", "-p", patch], capture_output=True)
+common.patch_policies(new)
 print("INFO wait until Kubernetes and warren read the new policy file (up to 3 minutes)", flush=True)
 def bob_ok():
     s, _, _ = call("GET", "/openapi.json", user="bob", template="tuned", timeout=10)
     return s == 200
 check("the new user list is in use with no restart", wait("reload", bob_ok, 200))
-check("warren did not start again", warren_pod != "" and kubectl("-n", "warren-system", "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}") == warren_pod, warren_pod)
+check("warren did not start again", warren_pod != "" and kubectl("-n", SYS, "get", "pods", "-l", "app.kubernetes.io/name=warren", "-o", "jsonpath={.items[*].metadata.name}") == warren_pod, warren_pod)
 s, _, b = mgmt("GET", "team")
 check("the removed policy is not a template", s == 404, s)
 s, _, b = call("GET", "/files/cwd", template="team")
 check("a request for the removed policy gets 404", s == 404, (s, b))
 check("warren stops the pod of the removed policy", wait("no_policy", lambda: not [x for x in items("pods") if ctx(x) == "default"], 90))
 check("warren keeps the volume of the removed policy", len(find(pvcs(), "default", "team")) == 1)
-kubectl("-n", "warren-sandboxes", "delete", "pvc", find(pvcs(), "default", "team")[0]["metadata"]["name"])
+kubectl("-n", SBX, "delete", "pvc", find(pvcs(), "default", "team")[0]["metadata"]["name"])
 
 # ---- scheduled reset (specification 05, section 6.3) ----
 # The policy "scheduled" has one date and time as its schedule: a schedule
@@ -310,16 +281,14 @@ def scheduled_reset():
     # Step 1: the time of the schedule is 8 minutes after now.
     t = int(time.time()) + 8 * 60
     T = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
-    cm = json.loads(kubectl("-n", "warren-system", "get", "cm", "warren-test-policies", "-o", "json"))
-    text = cm["data"]["policies.yaml"].rstrip("\n") + "\n" + (
+    text = common.policies_text().rstrip("\n") + "\n" + (
         f"  - id: {SCHEDULED}\n"
         "    name: Sandbox with a scheduled reset\n"
         "    scope: user\n"
         "    idleTimeout: 10m\n"
         "    storage: {size: 100Mi}\n"
         f'    reset: {{schedule: "{T}"}}\n')
-    patch = json.dumps({"data": {"policies.yaml": text}})
-    subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", "-n", "warren-system", "patch", "cm", "warren-test-policies", "--type=merge", "-p", patch], capture_output=True)
+    common.patch_policies(text)
     print(f"INFO the time of the schedule is {T}. Wait until warren reads the new policy file (up to 200 s)", flush=True)
     if not check("S1 the policy with a schedule is a template", wait("reload", lambda: mgmt("GET", SCHEDULED)[0] == 200, 200)):
         return
@@ -339,9 +308,7 @@ def scheduled_reset():
         return
 
     # Step 4: a new warren process finds the mark of the previous process.
-    kubectl("-n", "warren-system", "rollout", "restart", "deploy/warren")
-    out = kubectl("-n", "warren-system", "rollout", "status", "deploy/warren", "--timeout=90s")
-    check("S4 the rollout is complete", "successfully rolled out" in out, out)
+    check("S4 the rollout is complete", restart_warren())
     v = dave_volumes()
     check("S4 the mark stays after a restart of warren", len(v) == 1 and v[0]["metadata"]["uid"] == old_uid and v[0]["metadata"]["annotations"].get(P + "reset-schedule") == old_mark, v and v[0]["metadata"]["annotations"])
 
@@ -366,7 +333,7 @@ def scheduled_reset():
     inst = {i["context_id"]: i["status"] for i in json.loads(b)} if s == 200 else {}
     check("S7 the instance stays in the list as stopped", inst.get("user:dave") == "stopped", (s, b))
     check("S7 the new volume stays on the account of dave", nv["metadata"]["annotations"].get(P + "created-by") == "dave", nv["metadata"]["annotations"])
-    log = kubectl("-n", "warren-system", "logs", "deploy/warren")
+    log = common.log()
     deleted = [r for r in records(log, "volume deleted") if r.get("sandbox") == name and r.get("reason") == "scheduled_reset"]
     check("S7 audit record of the deleted volume with the time of the schedule", len(deleted) == 1 and deleted[0].get("schedule_time") == T, deleted)
     stopped = [r for r in records(log, "sandbox deleted") if r.get("sandbox") == name and r.get("reason") == "scheduled_reset"]
@@ -377,7 +344,7 @@ def scheduled_reset():
     check("S8 after the scheduled reset, the old file is absent", s == 200 and "old.txt" not in out, (s, out))
 
     # Step 9: one time of the schedule gives one reset.
-    print("INFO wait 70 s: no second reset", flush=True)
+    print("INFO wait 70 s and make sure that no second reset occurs", flush=True)
     time.sleep(70)
     s, out = run("cat /home/user/new.txt", user="dave", template=SCHEDULED)
     v = dave_volumes()

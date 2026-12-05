@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/schedule"
@@ -152,15 +154,19 @@ func (m *Manager) Reap(ctx context.Context) {
 	// of a pod has the same name.
 	live := map[string]bool{}
 	var pods []*corev1.Pod
+	// The records of the runtime classes follow the classes in use. A
+	// class that goes out of the list loses its result.
+	m.syncClasses(m.classList(), m.canaryNow())
 	// A pod of a previous version of warren has no network policy of its
 	// own. The policy of the namespace refuses its connections only when
-	// that policy exists and the cluster applies network policies. Without
-	// the two conditions, this process starts no sandbox, and such a pod can
-	// operate for a process of the previous version, for example in a
-	// rollout that does not complete. The reaper then does not stop the pod
-	// because of its version. The other rules apply to the pod: possibly no
-	// process of the previous version operates.
-	stopPrevious := m.networkReady.Load() && m.enforcement.Load() == enforcementProven
+	// that policy exists and the cluster applies network policies to a pod
+	// of the runtime class of that pod. Without the two conditions, this
+	// process starts no sandbox of the class, and such a pod can operate for
+	// a process of the previous version, for example in a rollout that does
+	// not complete. The reaper then does not stop the pod because of its
+	// version. The other rules apply to the pod: possibly no process of the
+	// previous version operates.
+	namespaceReady := m.networkReady.Load()
 	previous := 0
 	// stops has the stops of this run. The delete requests come after the
 	// wait for the notice.
@@ -190,7 +196,7 @@ func (m *Manager) Reap(ctx context.Context) {
 			m.forceDelete(ctx, pod, now)
 			continue
 		}
-		if pod.Labels[LabelStart] == "" && stopPrevious {
+		if pod.Labels[LabelStart] == "" && namespaceReady && m.classProven(podClass(pod)) {
 			// A previous version of warren made this pod. It has no network
 			// policy of its own, thus the policy of the namespace refuses
 			// all its connections, also the connections from warren.
@@ -217,6 +223,7 @@ func (m *Manager) Reap(ctx context.Context) {
 		m.mu.Unlock()
 
 		m.warnUnschedulable(pod, now)
+		m.warnNoSandbox(pod, now)
 		startError := m.startError(pod, now)
 		lifetime := m.maxLifetime(pod)
 		_, status := m.cfg.Policies.Lookup(pod.Labels[LabelTemplate])
@@ -272,6 +279,7 @@ func (m *Manager) Reap(ctx context.Context) {
 			m.persistActivity(ctx, pod, last)
 		}
 	}
+	m.reportClasses(m.policiesSince())
 	m.deleteOrphanSecrets(ctx, live, now)
 	// The repair of the network policies comes before the wait for the
 	// notice. It is not later than without a notice.
@@ -298,6 +306,11 @@ func (m *Manager) Reap(ctx context.Context) {
 	for name, bad := range m.badKeys {
 		if now.Sub(bad.last) > time.Hour {
 			delete(m.badKeys, name)
+		}
+	}
+	for name, failure := range m.startFailures {
+		if now.Sub(failure.last) > time.Hour {
+			delete(m.startFailures, name)
 		}
 	}
 	for name, failure := range m.resetFailures {
@@ -419,6 +432,45 @@ func (m *Manager) warnUnschedulable(pod *corev1.Pod, now time.Time) {
 	}
 }
 
+// noSandboxAfter is the time after which warren writes a log record for a
+// pod whose node does not make the pod sandbox.
+const noSandboxAfter = time.Minute
+
+// warnNoSandbox writes one log record for a pod whose node does not make
+// the pod sandbox: the pod has a node, and its condition
+// PodReadyToStartContainers has the status False for more than
+// noSandboxAfter (docs/specs/07-kata-microvm.md, section 5.3). A usual
+// cause is a node that does not have the handler of the runtime class.
+// Warren does not read the events of Kubernetes: the record gives the
+// command that shows them. An older Kubernetes version does not set the
+// condition. The pod stops with the reason not_ready after the time of
+// --start-timeout, as without the record.
+func (m *Manager) warnNoSandbox(pod *corev1.Pod, now time.Time) {
+	// The kubelet destroys the pod sandbox of a pod that stopped. A pod that
+	// a warren process decided to stop can also be such a pod. Neither is
+	// a node that does not make the pod sandbox.
+	if pod.Spec.NodeName == "" || podTerminal(pod) || stopDecided(pod) {
+		return
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type != corev1.PodReadyToStartContainers || c.Status != corev1.ConditionFalse ||
+			now.Sub(c.LastTransitionTime.Time) <= noSandboxAfter {
+			continue
+		}
+		m.mu.Lock()
+		st := m.stateLocked(pod.Name)
+		logged := st.noSandbox == pod.UID
+		st.noSandbox = pod.UID
+		m.mu.Unlock()
+		if !logged {
+			m.cfg.Logger.Warn("the node of a sandbox does not make the pod sandbox", "sandbox", pod.Name,
+				"template", pod.Labels[LabelTemplate], "runtime_class", podClass(pod), "node", pod.Spec.NodeName,
+				"command", sandboxCommand(m.cfg.Namespace))
+		}
+		return
+	}
+}
+
 // startErrorAfter is the time after which warren stops a pod whose container
 // cannot start. It counts from the time at which warren saw a cause that
 // stops the pod first, until the pod is ready again.
@@ -468,7 +520,8 @@ func (m *Manager) startError(pod *corev1.Pod, now time.Time) bool {
 		m.mu.Unlock()
 		if !logged {
 			m.cfg.Logger.Warn("the container of a sandbox cannot start. Examine the image, the command, and the user ID of the policy.",
-				"sandbox", pod.Name, "template", pod.Labels[LabelTemplate], "reason", w.Reason, "message", w.Message)
+				"sandbox", pod.Name, "template", pod.Labels[LabelTemplate], "reason", w.Reason, "message", w.Message,
+				"runtime_class", podClass(pod))
 		}
 		// The time counts from the first sight of a cause that stops the
 		// pod, not from the start of the pod. A sandbox that operated, and
@@ -627,6 +680,49 @@ func (m *Manager) reportVolumes(now, since time.Time, hold bool) {
 	if orphans > 0 {
 		m.cfg.Logger.Warn("volumes have no policy: their policy is not in the file, or it has a different scope. "+
 			"Warren keeps them. Delete them with kubectl if they are not necessary.", "volumes", orphans)
+	}
+}
+
+// reportClasses writes warnings after the start of warren and after each
+// change of the policies: one record for each pair of a policy ID and a
+// runtime class of its pods, when that class is not the class of the
+// policy. A pod keeps its class when its policy gets a different class
+// (docs/specs/07-kata-microvm.md, section 5.1). The count has the pods of
+// the cache that are not in deletion and whose policy is in the source.
+func (m *Manager) reportClasses(since time.Time) {
+	m.mu.Lock()
+	done := m.classesReported.Equal(since)
+	m.classesReported = since
+	m.mu.Unlock()
+	if done {
+		return
+	}
+	type pair struct{ template, class string }
+	counts := map[pair]int{}
+	policyClass := map[string]string{}
+	for _, obj := range m.informer.GetStore().List() {
+		pod := obj.(*corev1.Pod)
+		if pod.Labels[LabelManagedBy] != ManagedByValue || pod.DeletionTimestamp != nil {
+			continue
+		}
+		id := pod.Labels[LabelTemplate]
+		pol, status := m.cfg.Policies.Lookup(id)
+		if status != policy.StatusUsable && status != policy.StatusBlocked && status != policy.StatusHeld {
+			continue
+		}
+		class := podClass(pod)
+		if class == pol.RuntimeClassName || (class != "" && len(validation.IsDNS1123Subdomain(class)) > 0) {
+			continue
+		}
+		policyClass[id] = pol.RuntimeClassName
+		counts[pair{id, class}]++
+	}
+	pairs := slices.SortedFunc(maps.Keys(counts), func(a, b pair) int {
+		return cmp.Or(strings.Compare(a.template, b.template), strings.Compare(a.class, b.class))
+	})
+	for _, p := range pairs {
+		m.cfg.Logger.Warn("sandboxes operate with a different runtime class than their policy",
+			"template", p.template, "pod_class", p.class, "policy_class", policyClass[p.template], "sandboxes", counts[p])
 	}
 }
 

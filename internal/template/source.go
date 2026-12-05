@@ -121,6 +121,37 @@ func (s *Source) List() []policy.Policy {
 	return out
 }
 
+// BaseID is the ID of the base policy (Base) in the order of the policies
+// and in a log record.
+const BaseID = "templates.base"
+
+// Base returns the base policy: the policy of the defaults and of
+// templates.base, with no data of a user (Rules.Base), with the ID BaseID.
+// It returns false with the function off. Each user template has the
+// runtime class, the pull secrets, the node selector, and the tolerations
+// of the base policy (docs/specs/07-kata-microvm.md, section 5.2.1).
+func (s *Source) Base() (policy.Policy, bool) {
+	rules, ok := s.Rules()
+	if !ok {
+		return policy.Policy{}, false
+	}
+	return rules.Base(BaseID), true
+}
+
+// RuntimeClasses returns the runtime classes of the file policies and,
+// with the function on, the class of the base policy, sorted, with no
+// duplicates. A user template has the class of the base policy, thus it
+// adds no class. The class of the base policy is in the result also when
+// no user template exists (docs/specs/07-kata-microvm.md, section 5.2.1).
+func (s *Source) RuntimeClasses() []string {
+	out := s.File.RuntimeClasses()
+	if base, ok := s.Base(); ok && !slices.Contains(out, base.RuntimeClassName) {
+		out = append(out, base.RuntimeClassName)
+		slices.Sort(out)
+	}
+	return out
+}
+
 // ChangedAt returns the time of the last change of the policy file. A write
 // of a user template does not change it: it must not start the delete
 // delay of the volumes again (docs/policies.md, section 7.1).

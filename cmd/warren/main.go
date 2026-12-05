@@ -553,7 +553,9 @@ func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, sto
 		if templates.Templates != nil && templates.Synced() {
 			logConflicts(templates, logger)
 		}
-		warnShortLifetime(logger, withTemplateBase(set.List(), templates), idleTimeout, maxLifetime)
+		policies := withTemplateBase(set.List(), templates)
+		warnShortLifetime(logger, policies, idleTimeout, maxLifetime)
+		warnUserNamespaceClass(logger, policies)
 	}
 }
 
@@ -614,7 +616,7 @@ func applyTemplateRules(set *policy.Set, templates *template.Source, enabled boo
 }
 
 // templateBaseID is the name of the policy of Rules.Base in a log record.
-const templateBaseID = "templates.base"
+const templateBaseID = template.BaseID
 
 // withTemplateBase adds the policy of Rules.Base to a list of policies,
 // with the user templates on. Thus the warnings of warnShortLifetime are
@@ -661,6 +663,19 @@ func warnShortLifetime(logger *slog.Logger, policies []policy.Policy, idleTimeou
 		if idle > 0 && life > 0 && life < idle {
 			logger.Warn("the maximum lifetime of a policy is less than its idle time. The idle time never applies.",
 				"policy", p.ID, "maxLifetime", life.String(), "idleTimeout", idle.String())
+		}
+	}
+}
+
+// warnUserNamespaceClass writes one warning for each policy with
+// userNamespace: true and a runtime class (docs/specs/07-kata-microvm.md,
+// section 5.4). The field template has the policy ID. Warren does not
+// refuse the combination. With the user templates on, the list has the
+// policy of Rules.Base, with the ID templates.base.
+func warnUserNamespaceClass(logger *slog.Logger, policies []policy.Policy) {
+	for _, p := range policies {
+		if text := p.ClassWarning(); text != "" {
+			logger.Warn(text, "template", p.ID)
 		}
 	}
 }
@@ -713,6 +728,37 @@ func (l *certLoader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return l.cert, nil
 }
 
+// readyzHandler serves the address /readyz of the admin port
+// (docs/specs/07-kata-microvm.md, section 5.2.6). After a stop signal, the
+// status is 503 with the text "warren stops". If not, the status is 200 when
+// readiness reports ready, and 503 when not. The body has each line of
+// readiness with a line feed at its end. With readiness nil (development
+// mode, no Kubernetes), warren is always ready.
+func readyzHandler(draining *atomic.Bool, readiness func() (bool, []string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		// After a stop signal, tell Kubernetes to send no more requests.
+		if draining.Load() {
+			http.Error(w, "warren stops", http.StatusServiceUnavailable)
+			return
+		}
+		ready, lines := true, []string{"ok"}
+		if readiness != nil {
+			ready, lines = readiness()
+		}
+		if !ready {
+			// http.Error adds the line feed of the last line.
+			http.Error(w, strings.Join(lines, "\n"), http.StatusServiceUnavailable)
+			return
+		}
+		var b strings.Builder
+		for _, line := range lines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		_, _ = w.Write([]byte(b.String()))
+	}
+}
+
 func run(args []string) error {
 	c, err := parseFlags(args)
 	if errors.Is(err, errVersion) {
@@ -740,7 +786,9 @@ func run(args []string) error {
 	}
 	policies := policy.NewStore(policySet)
 	templates, templatesEnabled := newTemplateSource(policySet, policies, c.devUpstreamURL != "", logger)
-	warnShortLifetime(logger, withTemplateBase(policySet.List(), templates), c.idleTimeout, c.maxLifetime)
+	startPolicies := withTemplateBase(policySet.List(), templates)
+	warnShortLifetime(logger, startPolicies, c.idleTimeout, c.maxLifetime)
+	warnUserNamespaceClass(logger, startPolicies)
 	tools := openapi.Default()
 	if c.openAPIFile != "" {
 		data, err := os.ReadFile(c.openAPIFile)
@@ -831,21 +879,11 @@ func run(args []string) error {
 	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) }
 	adminMux.HandleFunc("GET /healthz", ok)
 	var draining atomic.Bool
-	adminMux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		// After a stop signal, tell Kubernetes to send no more requests.
-		if draining.Load() {
-			http.Error(w, "warren stops", http.StatusServiceUnavailable)
-			return
-		}
-		// Warren is ready when it knows the sandboxes of the cluster.
-		if manager != nil {
-			if reason := manager.NotReadyReason(); reason != "" {
-				http.Error(w, reason, http.StatusServiceUnavailable)
-				return
-			}
-		}
-		ok(w, r)
-	})
+	var readiness func() (bool, []string)
+	if manager != nil {
+		readiness = manager.Readiness
+	}
+	adminMux.HandleFunc("GET /readyz", readyzHandler(&draining, readiness))
 	adminMux.Handle("GET /metrics", metric.Handler())
 	admin := &http.Server{
 		Addr:              c.adminListen,

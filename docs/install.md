@@ -161,6 +161,8 @@ curl -i http://127.0.0.1:9090/readyz
 - The commands operate also with the network policy of warren, because the connection does not come from a different pod.
 - A command in the container is not possible, because the image has no shell.
 
+Runtime class: warren does the test of the network plugin one time for each runtime class in use, for example a Kata class (`runtimeClassName`, [policies.md](policies.md), section 4). A sandbox starts only when the class of its policy has the proof. Warren is ready when one class or more has the proof. The body of `/readyz` then has the line `ok`, and one line for each class that has no proof. The line of a named class has the name of the class. The line of the class of pods with no runtime class has no name. Thus the status 200 does not show that each class operates. For an alert, use the metric `warren_network_test_proven`: it has the value 0 for a class with no proof. The runtime class is a key of the policy file. The chart needs no other value for it, and its Role needs no rule for it. Refer to [isolation.md](isolation.md), sections 2.3 and 4.
+
 This command shows the log of warren:
 
 ```bash

@@ -1,6 +1,6 @@
 # The Secret with the connection key of the cluster checks. It is not a part
-# of the chart: the chart makes no Secret. The check programs have the same
-# key in the constant KEY. Do not use this key for a real installation.
+# of the chart: the chart makes no Secret. common.py has the same key in the
+# constant KIND_KEY. Do not use this key for a real installation.
 apiVersion: v1
 kind: Secret
 metadata: {name: warren-key, namespace: warren-system}

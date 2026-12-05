@@ -53,10 +53,14 @@ jobs:
     #   - specification 04 (check lifetime and case E62): 10 minutes
     #   - specification 05 (scheduled reset in the check storage): 10 minutes
     #   - specification 06 (check templates and cases E80 to E86): 25 minutes
-    # Total: approximately 105 minutes. A specification that adds a cluster
-    # check or a case adds its time here. If the total then comes near the
-    # limit, change the limit in the same work (specification 01, section 7).
-    timeout-minutes: 150
+    #   - specification 07 (check runtimeclass): 25 minutes when Kubernetes
+    #     refuses the pod of a RuntimeClass that does not exist, a maximum of
+    #     50 minutes when it makes the pod (specification 07, section 6.4)
+    # Total: approximately 130 minutes, and a maximum of 155 minutes. A
+    # specification that adds a cluster check or a case adds its time here.
+    # If the total then comes near the limit, change the limit in the same
+    # work (specification 01, section 7).
+    timeout-minutes: 200
     steps:
       # Each action has a full commit ID. A tag can change, a commit cannot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

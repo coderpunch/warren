@@ -67,6 +67,11 @@ var (
 	// ErrTemplateRules means that the template of the sandbox violates the
 	// template rules. A second attempt of the user does not help.
 	ErrTemplateRules = errors.New("the template violates the template rules")
+	// ErrStartFailed means that the pods of the sandbox did not start in
+	// sequence, and the backend waits before the next start
+	// (docs/specs/07-kata-microvm.md, section 5.3). The user cannot correct
+	// this. An administrator finds the cause in the log of warren.
+	ErrStartFailed = errors.New("the sandbox did not start")
 )
 
 // RulesError is the error of a start that the template rules refuse

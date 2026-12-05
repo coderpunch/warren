@@ -26,7 +26,7 @@ Read these warnings before you turn the function on.
 7. **The name of a template is not unique.** Warren does not compare the name of a user template with the names of other templates and policies. A person can give a user template the name of a file policy, or a name with characters that look the same. Open WebUI shows the names.
 8. **Do not give a file policy an ID in the form of a UUID.** Open WebUI makes the ID of each user template as a UUID. A file policy with the same ID has priority, and the user template is then not in use (section 9.3).
 9. **A schedule of `defaults` or of `templates.base` clears the files of each user template.** The template data does not show it. Section 3.3 gives the rule.
-10. **A template that cannot start uses the sandbox places of its users.** An image or a setup script that never becomes ready holds one place of a user for a maximum of `--start-timeout` at each attempt. The reaper stops such a pod after 2 minutes for a start error, or with the reason `not_ready`. Warren has no count of start failures for each template.
+10. **A template that cannot start uses the sandbox places of its users.** An image or a setup script that never becomes ready holds one place of a user for a maximum of `--start-timeout` at each attempt. The reaper stops such a pod after 2 minutes for a start error, or with the reason `not_ready`. After 2 such start failures of one sandbox, each next start of that sandbox has a wait of 5 seconds to 5 minutes ([isolation.md](isolation.md), section 7.3). The count is for one sandbox. Warren has no count of start failures for each template.
 
 ### 1.1 What Open WebUI permits with the Write permission
 

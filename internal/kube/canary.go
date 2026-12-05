@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -18,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/coderpunch/warren/internal/policy"
 )
@@ -44,6 +49,12 @@ import (
 //
 // A connection is successful only when the HTTP server of the test pod
 // answers. Refer to dialCanary.
+//
+// A different runtime connects a pod to the network in a different way.
+// Thus warren does the test one time for each runtime class in use, and it
+// keeps one result for each class (docs/specs/07-kata-microvm.md, section
+// 5.2). The empty value is the class "no value": a pod with no runtime
+// class.
 
 const (
 	// LabelCanary is on the test pod. The pod does not have the label of
@@ -75,7 +86,225 @@ const (
 	// canarySlow is the time after which warren writes a warning: a
 	// connection was still possible that long after the delete of the policy.
 	canarySlow = 3 * time.Second
+	// maxRetryFactor gives the maximum retry wait after tests in sequence
+	// whose test pod did not start: maxRetryFactor times CanaryRetry, thus
+	// 15 minutes with the default.
+	maxRetryFactor = 15
+	// warnAgain is the time after which warren writes the warning for a test
+	// that is not possible again, also with the same problem text.
+	warnAgain = time.Hour
+	// canaryMemory is the memory limit of the test pod. The test pod of a
+	// named class also has it as its memory request
+	// (docs/specs/07-kata-microvm.md, section 5.5).
+	canaryMemory = "512Mi"
 )
+
+// classState is the record of the test of one runtime class. Manager.classMu
+// protects it.
+type classState struct {
+	// result is enforcementUnknown, enforcementProven, or enforcementAbsent.
+	result int32
+	// problem is the text of the last problem of the test, with no line
+	// feed. The readiness report uses it.
+	problem string
+	// due is the time of the next test.
+	due time.Time
+	// misses is the number of tests in sequence in which the test pod did
+	// not start.
+	misses int
+	// logged is the last problem text that warren wrote to its log for this
+	// class, with the name of the test pod replaced, and loggedAt is the
+	// time of that record.
+	logged   string
+	loggedAt time.Time
+}
+
+// canaryStartError marks a test in which the test pod did not start:
+// Kubernetes refused the create request, the pod did not become ready in
+// canaryStartTimeout, or the pod stopped before it was ready. After such
+// tests in sequence, the retry wait becomes longer.
+type canaryStartError struct{ error }
+
+func (e canaryStartError) Unwrap() error { return e.error }
+
+// canaryName matches the name of a test pod. The name has a random part.
+var canaryName = regexp.MustCompile(canaryPrefix + "[0-9a-f]{8}")
+
+// podClass returns the runtime class of a pod, or the empty value for a
+// pod with no runtime class.
+func podClass(pod *corev1.Pod) string {
+	if pod.Spec.RuntimeClassName == nil {
+		return ""
+	}
+	return *pod.Spec.RuntimeClassName
+}
+
+// classList returns the runtime classes in use: the classes of the
+// policies, of the user templates, and of the pods of warren in the cache.
+// The class "no value" comes first, and then the names in sorted order. With
+// no class of a policy and no pod, the list has only the class "no value".
+func (m *Manager) classList() []string {
+	var out []string
+	add := func(class string) {
+		// The API server accepts only a valid name. This check is a
+		// second protection: the name goes into the log and into the
+		// readiness report.
+		if class != "" && len(validation.IsDNS1123Subdomain(class)) > 0 {
+			return
+		}
+		if !slices.Contains(out, class) {
+			out = append(out, class)
+		}
+	}
+	if p, ok := m.cfg.Policies.(interface{ RuntimeClasses() []string }); ok {
+		for _, class := range p.RuntimeClasses() {
+			add(class)
+		}
+	}
+	for _, obj := range m.informer.GetStore().List() {
+		if pod, ok := obj.(*corev1.Pod); ok && pod.Labels[LabelManagedBy] == ManagedByValue {
+			add(podClass(pod))
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	// The empty value sorts first.
+	slices.Sort(out)
+	return out
+}
+
+// syncClasses makes the records of the classes agree with the list: a new
+// class gets a record whose test is due at the time now, and the record of
+// a class that is not in the list goes away. A class that comes back thus
+// has no proof.
+func (m *Manager) syncClasses(list []string, now time.Time) {
+	m.classMu.Lock()
+	defer m.classMu.Unlock()
+	for class := range m.classes {
+		if !slices.Contains(list, class) {
+			delete(m.classes, class)
+		}
+	}
+	for _, class := range list {
+		if m.classes[class] == nil {
+			m.classes[class] = &classState{result: enforcementUnknown, due: now}
+		}
+	}
+}
+
+// classProven reports whether the test of a class showed that the cluster
+// applies network policies. With the flag --skip-network-policy-test, each
+// class has the proof.
+func (m *Manager) classProven(class string) bool {
+	if m.cfg.Network.SkipEnforcementCheck {
+		return true
+	}
+	m.classMu.Lock()
+	defer m.classMu.Unlock()
+	st := m.classes[class]
+	return st != nil && st.result == enforcementProven
+}
+
+// classLine returns the line of the readiness report for a class with no
+// proof, or an empty text for a class with the proof
+// (docs/specs/07-kata-microvm.md, section 5.2.6).
+func (m *Manager) classLine(class string) string {
+	if m.classProven(class) {
+		return ""
+	}
+	m.classMu.Lock()
+	var result int32
+	var problem string
+	if st := m.classes[class]; st != nil {
+		result, problem = st.result, st.problem
+	}
+	m.classMu.Unlock()
+	line := "the test of the network policies is not complete"
+	switch {
+	case result == enforcementAbsent:
+		line = "the cluster does not apply network policies"
+	case problem != "":
+		line += ": " + problem
+	}
+	if class != "" {
+		line += " (runtime class " + class + ")"
+	}
+	return line
+}
+
+// retryWait returns the time before the next test of a class with no
+// proof. After tests in sequence whose test pod did not start, the wait
+// becomes 2 times longer with each test, to a maximum of maxRetryFactor
+// times CanaryRetry: 1, 2, 4, 8, and then 15 minutes with the default.
+func (m *Manager) retryWait(misses int) time.Duration {
+	wait := m.cfg.CanaryRetry
+	for i := 1; i < misses && wait < maxRetryFactor*m.cfg.CanaryRetry; i++ {
+		wait *= 2
+	}
+	return min(wait, maxRetryFactor*m.cfg.CanaryRetry)
+}
+
+// enforcementStep does the test of the class whose test is due, and returns
+// zero. If no class is due, it returns the time until the next test, with a
+// maximum of ReapInterval. In one process, the tests of two classes do not
+// operate at the same time: a test pod must not be the cause of a failure
+// of a different test, for example through a ResourceQuota.
+func (m *Manager) enforcementStep(ctx context.Context) time.Duration {
+	if m.cfg.Network.SkipEnforcementCheck {
+		return m.cfg.ReapInterval
+	}
+	list := m.classList()
+	now := m.canaryNow()
+	m.syncClasses(list, now)
+	class, wait := m.dueClass(list, now)
+	if wait > 0 {
+		return wait
+	}
+	m.examineEnforcement(ctx, class)
+	return 0
+}
+
+// dueClass selects the class with the oldest time of its next test that is
+// not after now. For two equal times, the order of the list applies. If no
+// class is due, it returns the time until the next test, with a maximum of
+// ReapInterval.
+func (m *Manager) dueClass(list []string, now time.Time) (string, time.Duration) {
+	m.classMu.Lock()
+	defer m.classMu.Unlock()
+	best, found := "", false
+	wait := m.cfg.ReapInterval
+	for _, class := range list {
+		st := m.classes[class]
+		if st == nil {
+			continue
+		}
+		if st.due.After(now) {
+			wait = min(wait, st.due.Sub(now))
+			continue
+		}
+		if !found || st.due.Before(m.classes[best].due) {
+			best, found = class, true
+		}
+	}
+	if found {
+		return best, 0
+	}
+	return "", wait
+}
+
+// clipText returns a text with a maximum of maxErrorText bytes, cut at the
+// start of a character.
+func clipText(text string) string {
+	if len(text) <= maxErrorText {
+		return text
+	}
+	cut := maxErrorText
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
 
 // errNotEnforced means that the cluster does not apply network policies.
 var errNotEnforced = errors.New("the cluster does not apply network policies")
@@ -108,9 +337,10 @@ func dialCanary(ctx context.Context, address string) error {
 	return nil
 }
 
-// buildCanary makes the test pod. It has the security settings of a sandbox,
-// and it listens on the port of a sandbox.
-func (m *Manager) buildCanary(name string) *corev1.Pod {
+// buildCanary makes the test pod of a runtime class. It has the security
+// settings of a sandbox, and it listens on the port of a sandbox. The test
+// pod of a named class has that class.
+func (m *Manager) buildCanary(name, class string) *corev1.Pod {
 	no, yes := false, true
 	grace, deadline := int64(1), int64(900)
 	user, group := int64(defaultUser), int64(volumeGroup)
@@ -161,7 +391,7 @@ func (m *Manager) buildCanary(name string) *corev1.Pod {
 						corev1.ResourceEphemeralStorage: resource.MustParse("16Mi"),
 					},
 					Limits: corev1.ResourceList{
-						corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("512Mi"),
+						corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse(canaryMemory),
 						corev1.ResourceEphemeralStorage: resource.MustParse("128Mi"),
 					},
 				},
@@ -179,42 +409,73 @@ func (m *Manager) buildCanary(name string) *corev1.Pod {
 			}},
 		},
 	}
+	if class != "" {
+		pod.Spec.RuntimeClassName = &class
+		// The memory request of a microVM is its memory limit
+		// (docs/specs/07-kata-microvm.md, section 5.5).
+		pod.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse(canaryMemory)
+	}
 	// The test pod must get the image as a sandbox gets it, on a node on
 	// which a sandbox can operate: a private registry needs the pull secrets
 	// of the policy, and the nodes of the sandboxes can have a taint. Use
-	// the settings of one policy that has the image of the test pod: the
-	// policy with the smallest node selector, and of two such policies the
-	// first one in the order of the IDs. The test pod must not go to the
-	// nodes of one special policy when a different policy can use all nodes.
+	// the settings of one policy of the class that has the image of the test
+	// pod: the policy with the smallest node selector, and of two such
+	// policies the first one in the order of the IDs. The test pod must not
+	// go to the nodes of one special policy when a different policy can use
+	// all nodes. For a named class, the base policy of the user templates
+	// is also a policy for this rule. It comes after each policy of List
+	// (docs/specs/07-kata-microvm.md, section 5.2.3): it wins only with a
+	// node selector that has fewer entries. The test pod of the class "no
+	// value" never uses the base policy: it keeps the settings of this time
+	// (R6).
+	usable := func(pol *policy.Policy) bool {
+		return pol.RuntimeClassName == class && (pol.Image == "" || pol.Image == m.cfg.Image)
+	}
+	var list []policy.Policy
 	if all, ok := m.cfg.Policies.(interface{ List() []policy.Policy }); ok {
-		var source *policy.Policy
-		list := all.List()
-		for i := range list {
-			pol := &list[i]
-			if pol.Image != "" && pol.Image != m.cfg.Image {
-				continue
-			}
-			if source == nil || len(pol.NodeSelector) < len(source.NodeSelector) {
-				source = pol
+		list = all.List()
+	}
+	var source *policy.Policy
+	for i := range list {
+		pol := &list[i]
+		if !usable(pol) {
+			continue
+		}
+		if source == nil || len(pol.NodeSelector) < len(source.NodeSelector) {
+			source = pol
+		}
+	}
+	if class != "" {
+		if base, ok := m.cfg.Policies.(interface{ Base() (policy.Policy, bool) }); ok {
+			// The strict comparison keeps a policy of List on a tie.
+			if pol, on := base.Base(); on && usable(&pol) && (source == nil || len(pol.NodeSelector) < len(source.NodeSelector)) {
+				source = &pol
 			}
 		}
-		if source != nil {
-			for _, s := range source.ImagePullSecrets {
-				pod.Spec.ImagePullSecrets = append(pod.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: s})
-			}
-			pod.Spec.NodeSelector = source.NodeSelector
-			pod.Spec.Tolerations = source.Tolerations
+	}
+	if source != nil {
+		for _, s := range source.ImagePullSecrets {
+			pod.Spec.ImagePullSecrets = append(pod.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: s})
 		}
+		pod.Spec.NodeSelector = source.NodeSelector
+		pod.Spec.Tolerations = source.Tolerations
 	}
 	return pod
 }
 
 // canaryProblem returns the cause for which the test pod is not ready, as
-// Kubernetes reports it, or an empty text.
+// Kubernetes reports it, or an empty text. For a pod that stopped, the text
+// also has the message of Kubernetes.
 func canaryProblem(pod *corev1.Pod) string {
 	if pod == nil {
 		return ""
 	}
+	return podProblem(pod) + stopMessage(pod)
+}
+
+// podProblem returns the first cause for which a pod is not ready, or an
+// empty text.
+func podProblem(pod *corev1.Pod) string {
 	for _, c := range pod.Status.ContainerStatuses {
 		if w := c.State.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" && w.Reason != "PodInitializing" {
 			return fmt.Sprintf(" The state of its container is %s: %s.", w.Reason, w.Message)
@@ -225,7 +486,36 @@ func canaryProblem(pod *corev1.Pod) string {
 			return fmt.Sprintf(" Kubernetes finds no node for it (%s): %s.", c.Reason, c.Message)
 		}
 	}
+	// The kubelet sets this condition to False while the pod has no pod
+	// sandbox. A node that does not have the handler of the runtime class
+	// cannot make it. An older Kubernetes version does not set the
+	// condition. The kubelet also destroys the pod sandbox of a pod that
+	// stopped: that is not this cause.
+	if pod.Spec.NodeName != "" && !podTerminal(pod) {
+		for _, c := range pod.Status.Conditions {
+			if c.Type == corev1.PodReadyToStartContainers && c.Status == corev1.ConditionFalse {
+				return fmt.Sprintf(" The node %s did not make the pod sandbox. Examine the handler of the runtime class on that node. For the cause: %s.",
+					pod.Spec.NodeName, sandboxCommand(pod.Namespace))
+			}
+		}
+	}
 	return ""
+}
+
+// sandboxCommand returns the command that shows why a node did not make
+// the pod sandbox of a pod in a namespace. Warren does not read the events
+// of Kubernetes.
+func sandboxCommand(namespace string) string {
+	return "kubectl -n " + namespace + " get events --field-selector reason=FailedCreatePodSandBox"
+}
+
+// stopMessage returns the message of Kubernetes for a pod that stopped,
+// with a maximum of maxErrorText bytes, or an empty text.
+func stopMessage(pod *corev1.Pod) string {
+	if !podTerminal(pod) || pod.Status.Message == "" {
+		return ""
+	}
+	return " The message of Kubernetes: " + clipText(pod.Status.Message)
 }
 
 // errUnreachable means that warren cannot connect to a pod whose network
@@ -246,12 +536,13 @@ func (m *Manager) namespacePolicy(ctx context.Context) (*networkingv1.NetworkPol
 	return cur, nil
 }
 
-// checkEnforcement does the test one time. It returns nil if the cluster
-// lets warren connect to a sandbox and refuses a connection with no
-// permission. It returns errUnreachable or errNotEnforced if one of the two
-// steps gives the wrong result, and a different error if the test was not
-// possible.
-func (m *Manager) checkEnforcement(ctx context.Context) error {
+// checkEnforcement does the test of a runtime class one time. It returns
+// nil if the cluster lets warren connect to a sandbox of the class and
+// refuses a connection with no permission. It returns errUnreachable or
+// errNotEnforced if one of the two steps gives the wrong result, and a
+// different error if the test was not possible. The error of a test pod
+// that did not start is a canaryStartError.
+func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 	pods := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace)
 	policies := m.cfg.Client.NetworkingV1().NetworkPolicies(m.cfg.Namespace)
 	zero := int64(0)
@@ -304,16 +595,31 @@ func (m *Manager) checkEnforcement(ctx context.Context) error {
 	}
 	defer cleanup(func(c context.Context) { _ = removePolicy(c) })
 
-	made, err := pods.Create(ctx, m.buildCanary(name), metav1.CreateOptions{})
+	made, err := pods.Create(ctx, m.buildCanary(name, class), metav1.CreateOptions{})
 	if err != nil {
-		return fmt.Errorf("make the test pod: %w", err)
+		err = fmt.Errorf("make the test pod: %w", err)
+		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+			// Kubernetes refused the test pod, with the rule of event A of
+			// docs/specs/07-kata-microvm.md, section 5.3: the test pod did
+			// not start (section 5.2.4). A connection error, a time limit,
+			// or a status such as 429 or 500 is not a refusal. That test
+			// was only not possible, and the retry wait stays short.
+			return canaryStartError{err}
+		}
+		return err
 	}
 	defer cleanup(func(c context.Context) {
 		_ = pods.Delete(c, name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &made.UID}})
 	})
 
-	// Wait until the server of the test pod listens.
-	waitCtx, cancel := context.WithTimeout(ctx, canaryStartTimeout)
+	// Wait until the server of the test pod listens. The text of a test pod
+	// that does not become ready names its class.
+	notReady, ofClass := "the test pod did not become ready.", ""
+	if class != "" {
+		notReady = "the test pod of the runtime class " + class + " did not become ready."
+		ofClass = " and the runtime class " + class
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, m.canaryWait)
 	defer cancel()
 	var address string
 	var last *corev1.Pod
@@ -322,22 +628,22 @@ func (m *Manager) checkEnforcement(ctx context.Context) error {
 		if err != nil {
 			if waitCtx.Err() != nil && ctx.Err() == nil {
 				// The time limit ended during the request.
-				return errors.New("the test pod did not become ready." + canaryProblem(last))
+				return canaryStartError{errors.New(notReady + canaryProblem(last))}
 			}
 			return fmt.Errorf("read the test pod: %w", err)
 		}
 		last = pod
 		switch {
 		case podTerminal(pod):
-			return fmt.Errorf("the test pod stopped (%s).%s", pod.Status.Reason, canaryProblem(pod))
+			return canaryStartError{fmt.Errorf("the test pod stopped (%s).%s", pod.Status.Reason, canaryProblem(pod))}
 		case podReady(pod):
 			address = net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(m.cfg.Port))
 		default:
 			select {
 			case <-waitCtx.Done():
-				return errors.New("the test pod did not become ready." + canaryProblem(last) +
+				return canaryStartError{errors.New(notReady + canaryProblem(last) +
 					" Examine the image of the sandboxes (--sandbox-image): the test pod uses it with the program /usr/local/bin/python3, " +
-					"and with the imagePullSecrets, the node selector, and the tolerations of the policy with the smallest node selector that has this image")
+					"and with the imagePullSecrets, the node selector, and the tolerations of the policy with the smallest node selector that has this image" + ofClass)}
 			case <-time.After(m.cfg.CanaryPoll):
 			}
 		}
@@ -488,39 +794,101 @@ func (m *Manager) checkEnforcement(ctx context.Context) error {
 	if late := lastSuccess.Sub(start); late >= canarySlow {
 		m.cfg.Logger.Warn("the network plugin of the cluster needed some seconds to apply a change of the network policies. "+
 			"If it is also slow for a new pod, a sandbox has no network isolation in its first seconds. Examine the configuration of the network plugin.",
-			"seconds", int(late.Seconds()))
+			"seconds", int(late.Seconds()), "runtime_class", class)
 	}
 	return nil
 }
 
-// examineEnforcement does the test and records the result.
-func (m *Manager) examineEnforcement(ctx context.Context) {
+// examineEnforcement does the test of a runtime class and records the
+// result (docs/specs/07-kata-microvm.md, sections 5.2.2 and 5.2.4).
+func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 	if m.cfg.Network.SkipEnforcementCheck {
-		m.enforcement.Store(enforcementProven)
 		return
 	}
-	err := m.checkEnforcement(ctx)
+	// The record of the test. If the class goes out of the list during the
+	// test, the record goes away, and the result is for no class.
+	m.classMu.Lock()
+	rec := m.classes[class]
+	if rec == nil {
+		rec = &classState{result: enforcementUnknown}
+		m.classes[class] = rec
+	}
+	m.classMu.Unlock()
+
+	err := m.checkEnforcement(ctx, class)
+	if err != nil && ctx.Err() != nil {
+		// The test stopped with warren. It shows nothing.
+		return
+	}
+	end := m.canaryNow()
+	var started canaryStartError
+	notStarted := errors.As(err, &started)
+	text := ""
+	if err != nil {
+		text = strings.ReplaceAll(err.Error(), "\n", " ")
+	}
+
+	m.classMu.Lock()
+	wasProven := rec.result == enforcementProven
+	warn := true
 	switch {
 	case err == nil:
-		if m.enforcement.Swap(enforcementProven) != enforcementProven {
-			m.cfg.Logger.Info("the cluster applies network policies", "log", "audit")
+		rec.result = enforcementProven
+	case errors.Is(err, errNotEnforced):
+		rec.result = enforcementAbsent
+		// That test used the data path of one runtime. Each other class
+		// keeps its proof until its own test ends, and that test is due
+		// now. A class with no proof keeps its time: two classes with no
+		// proof would else do their tests one after the other with no
+		// pause. This applies also when the class of the test went out of
+		// the list during the test: the result still shows a network
+		// plugin that does not apply the policies.
+		for other, st := range m.classes {
+			if other != class && st.result == enforcementProven {
+				st.due = end
+			}
+		}
+	default:
+		// errUnreachable, or a test that was not possible. The result of a
+		// previous test stays. With no previous test, warren starts no
+		// sandbox of the class.
+		rec.problem = text
+		if !errors.Is(err, errUnreachable) {
+			// The warning comes only for a new text, or after warnAgain.
+			// The name of the test pod has a random part.
+			logged := canaryName.ReplaceAllString(text, "warren-canary")
+			warn = logged != rec.logged || end.Sub(rec.loggedAt) >= warnAgain
+			if warn {
+				rec.logged, rec.loggedAt = logged, end
+			}
+		}
+	}
+	if notStarted {
+		rec.misses++
+	} else {
+		rec.misses = 0
+	}
+	if rec.result == enforcementProven {
+		rec.due = end.Add(m.cfg.CanaryInterval)
+	} else {
+		rec.due = end.Add(m.retryWait(rec.misses))
+	}
+	m.classMu.Unlock()
+
+	switch {
+	case err == nil:
+		if !wasProven {
+			m.cfg.Logger.Info("the cluster applies network policies", "log", "audit", "runtime_class", class)
 		}
 	case errors.Is(err, errUnreachable):
-		// The result of a previous test stays.
-		m.testProblem.Store(err.Error())
 		m.cfg.Logger.Error("warren cannot connect to a test pod whose network policy permits warren. No request could get to a sandbox. "+
 			"Examine the configuration: the namespace and the pod labels of warren (--warren-namespace, --warren-pod-labels) must be those of the warren pods, "+
 			"and the pod of warren must not use the network of its node.",
-			"namespace", m.cfg.Network.WarrenNamespace, "labels", m.cfg.Network.WarrenPodLabels, "error", err.Error())
+			"namespace", m.cfg.Network.WarrenNamespace, "labels", m.cfg.Network.WarrenPodLabels, "error", err.Error(), "runtime_class", class)
 	case errors.Is(err, errNotEnforced):
-		m.enforcement.Store(enforcementAbsent)
 		m.cfg.Logger.Error("THE CLUSTER DOES NOT APPLY NETWORK POLICIES. A pod with no permission could connect to a pod in the sandbox namespace. "+
-			"Warren starts no sandbox. Install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit")
-	case ctx.Err() != nil:
-	default:
-		// The result of a previous test stays. With no previous test, warren
-		// starts no sandbox.
-		m.testProblem.Store(err.Error())
-		m.cfg.Logger.Warn("warren cannot test if the cluster applies network policies", "error", err.Error())
+			"Warren starts no sandbox. Install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "runtime_class", class)
+	case warn:
+		m.cfg.Logger.Warn("warren cannot test if the cluster applies network policies", "error", err.Error(), "runtime_class", class)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,22 @@ func (p *templatePolicies) List() []policy.Policy {
 			out = append(out, e.pol)
 		}
 	}
+	return out
+}
+
+// RuntimeClasses returns the classes of the file policies and of the user
+// templates. template.Source gives the class of the base policy, which is
+// the class of each user template.
+func (p *templatePolicies) RuntimeClasses() []string {
+	out := p.file.RuntimeClasses()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.templates {
+		if !slices.Contains(out, e.pol.RuntimeClassName) {
+			out = append(out, e.pol.RuntimeClassName)
+		}
+	}
+	slices.Sort(out)
 	return out
 }
 

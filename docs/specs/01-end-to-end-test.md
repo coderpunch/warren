@@ -582,11 +582,12 @@ The owner decided on 2026-11-28: the end-to-end test runs each night and on a ma
 - It installs Python with the package of `test/e2e/requirements.txt`: `pip install --require-hashes -r test/e2e/requirements.txt`. `lifecycle.py` uses the same package.
 - It installs one exact version of Helm. The variable `HELM_VERSION` at the top of the workflow file gives the version (specification 02, section 7.1).
 - It makes the kind cluster on the runner with `test/cluster/setup.sh`.
-- It runs `test/cluster/run.sh` with no argument. Thus it runs each check of the default list of that script. A specification that adds a cluster check adds its name to that list.
+- It runs `test/cluster/run.sh` with no argument. Thus it runs each check of the default list of that script. A specification that adds a cluster check adds its name to that list. Exception: a check that needs a function that the kind cluster of the workflow does not have. The check `kata` of specification 07 needs Kata, thus it is not in that list (07, section 6.2.1).
 - It then runs `test/e2e/run.sh`. This step also runs when a cluster check failed. Thus one run gives the results of the two scripts.
-- The job has the key `timeout-minutes: 150`. Without the key, a wait with no end holds a hosted runner for 6 hours (`docs.github.com`, "Actions limits").
+- The job has the key `timeout-minutes: 200`. Without the key, a wait with no end holds a hosted runner for 6 hours (`docs.github.com`, "Actions limits").
 - The checks and the cases of this specification and of specification 02 take approximately one hour (specification 02, section 6.2). With the times of specifications 04, 05, and 06, a run takes approximately 105 minutes.
-- The work of specification 06 changed the value from 120 to 150. The comment of the key in `e2e.yml` gives the time of each specification.
+- The check `runtimeclass` of specification 07 adds approximately 25 minutes, and a maximum of 50 minutes (specification 07, section 6.4). Thus a run takes approximately 130 minutes, and a maximum of 155 minutes.
+- The work of specification 06 changed the value from 120 to 150. The work of specification 07 changed it from 150 to 200. The comment of the key in `e2e.yml` gives the time of each specification.
 - A specification that adds a cluster check or a case gives the time that it adds. If the run then takes more than the limit permits, that work also changes `timeout-minutes`. Specification 05, section 6.3, specification 06, sections 10.1 and 10.2, and specification 07, section 6.4, give such times.
 - A run is green only when the two scripts end with the status 0. A `SKIP` line that section 5 permits does not make a run fail.
 - It keeps these files as an artifact: the `.out` files of the two scripts, `test/e2e/warren-before-restart.log`, and the last logs of warren, of Open WebUI, and of the model server.

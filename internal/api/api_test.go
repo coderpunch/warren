@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -282,6 +283,21 @@ func TestTemplateShowsThePolicySettings(t *testing.T) {
 		data, _ := item["data"].(map[string]any)
 		if data["image"] == nil || data["cpu_limit"] == nil || data["memory_limit"] == nil {
 			t.Errorf("list item %v has no image or limits", item["id"])
+		}
+	}
+}
+
+// backend.ErrStartFailed: the start and restart operations get the status
+// 502 with the text of docs/specs/07-kata-microvm.md, section 5.3.
+func TestStartOperationAfterStartFailures(t *testing.T) {
+	for _, op := range []string{"start", "restart"} {
+		inst := &fakeInstances{ready: true, err: fmt.Errorf("wrapped: %w", backend.ErrStartFailed)}
+		rec, out := do(newHandler(t, inst), "POST", base+"personal/"+op, `{"user_id":"a"}`)
+		if rec.Code != http.StatusBadGateway || out["detail"] != "The sandbox did not start. Examine the log of warren." {
+			t.Errorf("%s: %d %s", op, rec.Code, rec.Body)
+		}
+		if inst.waited {
+			t.Errorf("%s: the handler waited for the sandbox", op)
 		}
 	}
 }

@@ -377,6 +377,10 @@ func (p *Proxy) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
 	p.rp.ServeHTTP(w, r.WithContext(ctx))
 }
 
+// TextStartFailed is the reply to a request for a sandbox whose pods did
+// not start, while warren waits before the next start.
+const TextStartFailed = "The terminal cannot start. Tell an administrator."
+
 func (p *Proxy) acquireFailed(w http.ResponseWriter, r *http.Request, err error) {
 	info := httpx.InfoFrom(r.Context())
 	switch {
@@ -408,6 +412,13 @@ func (p *Proxy) acquireFailed(w http.ResponseWriter, r *http.Request, err error)
 		info.Detail = "volume limit"
 		p.opts.Metrics.ProxyError("limit")
 		httpx.Error(w, http.StatusTooManyRequests, "You have too many terminals with saved files. Ask an administrator to delete one.")
+	case errors.Is(err, backend.ErrStartFailed):
+		// The pods of the sandbox did not start, and warren waits before the
+		// next start (docs/specs/07-kata-microvm.md, section 5.3). The log of
+		// warren has the cause.
+		info.Detail = "sandbox start failed"
+		p.opts.Metrics.ProxyError("backend")
+		httpx.Error(w, http.StatusBadGateway, TextStartFailed)
 	default:
 		info.Detail = "acquire: " + truncate(err.Error(), maxErrorText)
 		p.opts.Metrics.ProxyError("backend")

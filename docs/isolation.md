@@ -16,7 +16,7 @@ A sandbox runs code of a user or of a model. Warren treats that code as hostile.
 | Key | Each pod has its own random API key in its own Secret. The key is valid for that pod only. |
 | Network, ingress | Only the pods of warren can connect to a sandbox, and only to the port of the server. |
 | Network, egress | A sandbox can connect to public addresses, or to nothing. It cannot connect to the cluster. |
-| Proof | Warren tests at its start that the cluster applies network policies. If the test fails, warren starts no sandbox. |
+| Proof | Warren tests at its start, and each hour, that the cluster applies network policies. It does the test one time for each runtime class in use. It starts no sandbox of a class that has no proof (section 4). |
 
 ## 2. Pod security
 
@@ -84,10 +84,260 @@ The cluster must support user namespaces: the Kubernetes API (the feature `UserN
 
 Kubernetes gives a pod 65536 user IDs by default. With `userNamespace: true`, use a `runAsUser` value from 1 to 65535.
 
-### 2.3 Runtime class
+Limit with a runtime class that uses virtual machines, for example Kata Containers:
+
+- The Kubernetes documentation about user namespaces applies to runtimes that use Linux namespaces. It names Kata as a runtime that uses virtual machines (`kubernetes.io/docs/concepts/workloads/pods/user-namespaces/`, read on 2026-11-28). Thus the result of `userNamespace: true` together with such a class is not defined.
+- Warren does not refuse the combination. A different runtime class, for example a second `runc` class, can support it.
+- Warren writes a warning to its log for each policy with the two keys, at its start and at each read of a changed policy file that it accepts. The field `template` has the policy ID. With the user templates on, the base policy of the user templates gets the value `templates.base`. The text is: "The policy has userNamespace: true and a runtime class. The cluster checks of warren do not prove this combination. With a runtime that uses virtual machines, the user IDs in the sandbox show nothing about the user IDs on the node."
+- A check in a microVM reads the kernel of the microVM. It cannot show the user IDs on the node. Thus the cluster check with a runtime class records the result of the policy `userns` only as a fact (section 2.3.7).
+- Do not rely on `userNamespace: true` together with a class for virtual machines.
+
+### 2.3 Runtime class and Kata Containers
 
 The key `runtimeClassName` of a policy selects a container runtime with a stronger boundary, for example gVisor or Kata Containers.
 Use it when the users are not known persons.
+
+This section describes Kata Containers. Kata starts each pod in a small virtual machine with its own kernel. This document calls the virtual machine of a sandbox a microVM.
+The design is in [specs/07-kata-microvm.md](specs/07-kata-microvm.md). In this section, a fact with a number, for example F17, is a fact of section 3 of that document.
+
+- A "runtime" is one runtime entry of the container runtime on a node, with its Kata configuration file.
+- A "runtime class", or a "class", is a RuntimeClass object of Kubernetes. Its handler is the name of a runtime.
+
+The Kata configuration is not tested at this time. No record of the cluster check exists (section 2.3.9).
+
+#### 2.3.1 What a microVM adds
+
+- Without a runtime class, all sandboxes use the kernel of their node. An error in that kernel can let code of a sandbox get to the node.
+- Code that breaks the kernel of a microVM is still in the microVM.
+- A microVM does not replace a different protection. The pod security settings (section 2), the network policies (section 3), the limits ([policies.md](policies.md), section 6), and the rules for the responses of a sandbox ([threat-model.md](threat-model.md), sections 4.1 and 4.4) continue to be necessary.
+- Kata connects the `veth` interface of the pod to a `tap` interface of the microVM with traffic control rules. The `veth` interface that the network plugin made stays on the host (F4). Thus the network plugin applies the network policies on the host side, as for a usual pod. This is an inference. Warren tests connections to a pod of each class (section 4). The cluster check proves the connections from a microVM (section 2.3.9).
+- Some processes of Kata operate on the node for each microVM, for example the hypervisor and `virtiofsd`. A sandbox is hostile, and it controls the input of these processes. Requirements S10 and S12 of section 2.3.3 limit them.
+
+#### 2.3.2 Requirements of the cluster
+
+- Nodes that can start virtual machines. Kata operates on hardware, or in a virtual machine that permits a second level of virtual machines. The CPU must have its virtualization function on in the firmware, and the device `/dev/kvm` must exist on each node that has Kata pods (`kata-containers.github.io/kata-containers/installation/`, read on 2026-11-28).
+- An installation of Kata on these nodes. The program `kata-deploy` installs Kata on the nodes and makes RuntimeClass objects (F1). A different method of installation is also possible.
+- A runtime and a RuntimeClass object that are only for sandboxes (requirement S1 of section 2.3.3).
+- A network plugin that applies NetworkPolicy objects to a pod of the class. Warren tests this for each class (section 4).
+- With Cilium as the replacement of kube-proxy: the setting `socketLB.hostNamespaceOnly: true`. With the full socket load balancer, a pod with a Kata class got to no Service address, and thus not to the DNS service (specification 07, section 3.1, fact K8). Without the setting, a Kata sandbox has no DNS.
+  - The test of the network plugin does not show this fault: the test pod makes no DNS request, and warren connects to the address of the pod.
+  - The check `alice can use the DNS of the cluster` of the cluster check `isolation` shows it.
+- With the default configuration, Cilium does not compare an `ipBlock` rule with the address of a pod or of a node of the cluster (`docs.cilium.io/en/stable/network/kubernetes/policy/`, read on 2026-12-04). Thus use the form with `namespace` and `podLabels` for a pod of the cluster (section 3.5).
+
+#### 2.3.3 Hypervisor, shim, and the runtime for sandboxes
+
+Use QEMU with the `runtime-rs` shim. For general use, the Kata documentation recommends the class `kata-qemu-runtime-rs`. From Kata Containers 4.0, `runtime-rs` is the default runtime (F2).
+Firecracker (the class `kata-fc`) needs a devmapper snapshotter that the operator of the cluster configures (F3). Thus it is not the first selection.
+
+Do not give a general class of `kata-deploy` to a policy, for example `kata-qemu-runtime-rs`. F2 shows only which hypervisor and which shim to select.
+
+- Other workloads use such a class, and its default configuration permits annotations for the hypervisor (F19). It does not obey S1 and S3.
+- On a cluster with `kata-deploy`, make a second runtime and a second RuntimeClass object with the settings of the table below.
+
+The administrator of the cluster makes the runtime for sandboxes. It must obey these requirements. Warren cannot examine them. The column "Check" gives the row of the cluster check (`specs/07-kata-microvm.md`, section 6.2.5) or the inspection ([test/cluster/README.md](../test/cluster/README.md), section 8) that examines each one.
+
+| No. | Requirement | Cause | Check |
+|---|---|---|---|
+| S1 | The runtime, its Kata configuration file, and its RuntimeClass object are only for sandboxes. Kubernetes does not limit a RuntimeClass object to a namespace, and it does not enforce this rule. | A change for a different workload must not change the sandboxes of the users. | I1 |
+| S2 | The Kata configuration sets no block mode for `emptyDir`: the key `emptydir_mode` has the value `shared-fs`, which is the default. The configuration file is in a directory of its own, with a directory `config.d` of its own. No drop-in file of a different runtime applies to it. | F6. The shim reads each file of the directory `config.d` next to the configuration file. The size limits of [policies.md](policies.md), sections 6 and 7.3, must have their usual effect. | C5, I1 |
+| S3 | No pod annotation can change the microVM. The entry of the container runtime has `pod_annotations = []` and `container_annotations = []`. The Kata configuration has `enable_annotations = []`. | A sandbox is hostile. Warren sets no such annotation, and a different client of the Kubernetes API must not get more than the policy gives. The Kata key alone is not sufficient: it controls only the annotations for the hypervisor (F19). | C6, I2 |
+| S4 | The entry of the container runtime sets `privileged_without_host_devices`, and the sandbox namespace enforces the "restricted" Pod Security Standard. | A sandbox pod is never privileged (section 2). No setting of the runtime refuses a privileged container (F20). | I2, and the check of the namespace label in the cluster check `isolation` |
+| S5 | The guest has no debug console (`debug_console_enabled = false`). The key `cpu_features` removes the virtualization function of the processor from the guest: `vmx=off` on an Intel processor, `svm=off` on an AMD processor. | Less code that a sandbox can get to. | C9, I2 |
+| S6 | The RuntimeClass object selects the nodes that have the runtime: `scheduling.nodeSelector`, and `scheduling.tolerations` for a taint. Kubernetes adds them to the pod (F9). | A pod on a node with no Kata does not start. The test pod of a class gets the node selector of a policy only when a policy of the class has the image of the test pod (section 4.1). | C10 |
+| S7 | The RuntimeClass object has an overhead (`overhead.podFixed`) that a measurement gives, with a margin. Each of its two values is more than its Kata key: `overhead_memory` and `overhead_vcpus` (F17). | The scheduler and the ResourceQuota of the sandbox namespace then count the real memory (F10). The kubelet limits the cgroup of the pod to the limits plus the overhead. With S12, an overhead that is too small stops the microVM. | C10, C11, I6 |
+| S8 | The memory overhead of S7 is in the sum that the ResourceQuota of the sandbox namespace permits. | [threat-model.md](threat-model.md), section 6, item 9. | I5 |
+| S9 | The Kata configuration sets `disable_guest_seccomp = false`, and the agent of the guest image applies seccomp profiles. | F14. Each sandbox has the default seccomp profile (section 2). Without the setting, that profile has no effect in the microVM. | C8 |
+| S10 | The Kata configuration sets the seccomp filter of the hypervisor process (`seccomp_sandbox`) to the value of F15. | F15. The hypervisor process operates on the node, and a sandbox is hostile. | I3 |
+| S11 | On each node of the runtime, `/dev/shm` has a minimum size: the allocatable memory of the node minus the sum of the memory requests of the pods on that node that have no Kata class. Its size is not more than the allocatable memory of the node. | F16. Without it, one sandbox can stop other sandboxes of the node. The minimum is the memory that the scheduler can give to Kata pods on that node. | I4 |
+| S12 | The Kata configuration sets `sandbox_cgroup_only = true`. | F18. A sandbox controls the input and the output that the Kata processes on the node do. With the value `false`, these processes have no limit. | I6 |
+
+- The sum of S11 changes with the pods of the node. A size of `/dev/shm` that is equal to the allocatable memory of the node obeys S11 for each sum.
+- S2 names the key of the `runtime-rs` shim. The Go shim has a different key for `emptyDir`, `disable_guest_empty_dir`. Check C5 must pass on the runtime in use.
+- The release already has values for the two Kata keys of S7. S7 does not tell the administrator to change them.
+- The release `4.4.0` gives `true` for the key of S12 with QEMU and `runtime-rs` (F18). S12 makes the value explicit, because the general Kata documents give a different default.
+
+The Kata facts:
+
+| No. | Fact | Source |
+|---|---|---|
+| F2 | For general use, the documentation recommends the class `kata-qemu-runtime-rs`. The default installation also has classes for Cloud Hypervisor and Dragonball. From Kata Containers 4.0, `runtime-rs` is the default runtime. | `kata-containers.github.io/kata-containers/kata-deploy-runtimeclasses/`, read on 2026-11-28 and on 2026-12-04 |
+| F3 | The class `kata-fc` (Firecracker) needs a devmapper snapshotter that the operator of the cluster configures. | The same |
+| F4 | Kata connects the `veth` interface of the pod to a `tap` interface of the virtual machine with traffic control rules. The `veth` interface that the network plugin made stays on the host. | `docs/design/architecture/networking.md`, branch `main`, read on 2026-11-28 |
+| F5 | Kata does not support the network of the host, and it does not support `subPath` in a volume mount. A privileged container is different from a usual one. | `docs/Limitations.md`, branch `main`, read on 2026-11-28 |
+| F6 | With the block modes of `emptyDir`, Kata does not use `emptyDir.sizeLimit` as the size of the device. A pod with a small limit can exceed the limit with no data of its own. | The same |
+| F7 | Without a block driver, Kata shares the files of a container with the virtual machine through `virtio-fs`: the image, the volumes, the Secrets, and the ConfigMaps. One daemon (`virtiofsd`) on the host does this for each virtual machine. | `docs/design/architecture/storage.md`, branch `main`, read on 2026-11-28. `docs/how-to/how-to-use-virtio-fs-with-kata.md`, release `4.4.0`, read on 2026-12-04 |
+| F14 | The key `disable_guest_seccomp` of the Kata configuration has the default `true`. Kata then does not apply the seccomp profile of a container in the virtual machine. The pod annotation `io.katacontainers.config.runtime.disable_guest_seccomp` can change the value. | Release `4.4.0`, read on 2026-12-04: `src/runtime-rs/config/configuration-qemu-runtime-rs.toml.in` with `src/runtime-rs/Makefile`, and `docs/how-to/how-to-set-sandbox-config-kata.md` |
+| F15 | With QEMU, the seccomp filter of the hypervisor process is off by default. The key `seccomp_sandbox` turns it on. The documentation gives the value `on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`. | Release `4.4.0`, read on 2026-12-04: `docs/how-to/how-to-use-seccomp-with-runtime-rs.md`. `kata-deploy-runtimeclasses`, read on 2026-12-04 |
+| F16 | With QEMU, `virtio-fs`, and no huge pages, the memory of each virtual machine is a file in `/dev/shm` of the node. The default size of `/dev/shm` is half of the memory of the node. When `/dev/shm` is full, a new virtual machine does not start, and a virtual machine that operates stops with the signal `SIGBUS`. The kubelet does not know the size of `/dev/shm`. | Release `4.4.0`, read on 2026-12-04: `docs/how-to/how-to-use-virtio-fs-with-kata.md` |
+| F17 | With the `runtime-rs` shim and QEMU, Kata sets the size of the virtual machine before its start (`static_sandbox_resource_mgmt`, default `true`). The memory is the memory limit of the pod plus the key `overhead_memory`. The number of processors is the CPU limit plus the key `overhead_vcpus`, rounded up, with a minimum of 1. The defaults of the two keys are 32 MiB and 0.2. Kata does not read the overhead of the RuntimeClass object. | Release `4.4.0`, read on 2026-12-04: `docs/how-to/how-to-size-sandbox-overhead-runtime-rs.md`, and the configuration file of F14 |
+| F18 | With `sandbox_cgroup_only = true`, all Kata processes of a pod are in the cgroup of the pod. The limits of the pod plus the overhead then apply to them. With the value `false`, the Kata processes that are not processor threads of the virtual machine are in the cgroup `/kata_overhead`. Kata gives no limit to that cgroup. The build file of the release gives `true` for the QEMU configuration of `runtime-rs`. The general documents give `false` as the default. The pod annotation `io.katacontainers.config.runtime.sandbox_cgroup_only` can change the value. | Release `4.4.0`, read on 2026-12-04: `docs/design/host-cgroups.md`, the configuration file of F14, and `docs/how-to/how-to-set-sandbox-config-kata.md` |
+| F19 | The key `enable_annotations` of the Kata configuration controls only the annotations for the hypervisor. Its default permits `default_memory`, `default_vcpus`, `kernel_params`, and two more names. No key of the Kata configuration controls the annotations for the runtime and for the agent. Examples are `io.katacontainers.config.runtime.disable_guest_seccomp` and `io.katacontainers.config.agent.kernel_modules`. The container runtime sends an annotation to Kata only when its keys `pod_annotations` and `container_annotations` permit the name. | Release `4.4.0`, read on 2026-12-04: `docs/how-to/how-to-set-sandbox-config-kata.md`, and the configuration file of F14 |
+| F20 | Kata can make a privileged container. The page gives one control: the key `privileged_without_host_devices` of the container runtime. With it, a privileged container gets no device of the host. The page names no key that refuses a privileged container. | Release `4.4.0`, read on 2026-12-04: `docs/how-to/privileged.md` |
+
+The facts F14 to F20 are for the release `4.4.0`. The facts of the branch `main` are for the date of the read. Read the sources again for the Kata release of your nodes, and record that release (section 2.3.9).
+
+#### 2.3.4 The policy file
+
+No key of the policy file is only for Kata. The three places for the class are:
+
+```yaml
+defaults:
+  runtimeClassName: kata-sandbox   # all file policies, and all user templates
+
+policies:
+  - id: personal
+    name: Personal sandbox
+    scope: user
+    runtimeClassName: kata-sandbox # one policy
+
+templates:
+  base:
+    runtimeClassName: kata-sandbox # all user templates
+```
+
+- The name is the name of the RuntimeClass object for sandboxes (S1). `kata-sandbox` is an example.
+- The class of the user templates is the value after the merge of `defaults` and then `templates.base` ([templates.md](templates.md), section 3.2). Thus a value in `defaults` also applies to the user templates, unless `templates.base` has a different value. A user cannot change the class.
+- Put the node selector, the tolerations, and the overhead of the Kata nodes into the RuntimeClass object (S6, S7), and not into each policy.
+
+A change of the class applies to the pods that start after the change ([policies.md](policies.md), section 11).
+
+- A pod that operates keeps its class, also when the policy file gives a different class. Warren cannot know which of two classes is the stronger one.
+- A restart operation moves one sandbox to the new class. The maximum lifetime ([policies.md](policies.md), section 4.2) gives a time limit to the pods of the previous class.
+- After its start, and after each change of the policies, warren writes the warning `sandboxes operate with a different runtime class than their policy`. It writes one record for each pair of a policy ID and a class of its pods.
+- The fields of the record are `template` (the policy ID), `pod_class`, `policy_class`, and `sandboxes` (the number of the pods). An empty value is the class "no value": a pod or a policy with no runtime class.
+- The count has the pods that are not in deletion. A pod whose policy is not in the policy source does not count.
+
+#### 2.3.5 Resources
+
+- With the `runtime-rs` shim, Kata sets the size of the microVM before its start. The size does not change while the pod operates (F17).
+- The memory of the microVM is the memory limit of the pod plus the Kata key `overhead_memory`. The number of processors is the CPU limit plus `overhead_vcpus`, rounded up, with a minimum of 1.
+- A sandbox always has these limits ([policies.md](policies.md), section 6). The limits of the container apply in the microVM.
+- The overhead of the RuntimeClass object (S7) is a different value. Kata does not read it. It must be more than the two Kata keys, because it also includes the Kata processes on the node.
+- Kubernetes adds the overhead to the resources of the pod for the scheduler and for a ResourceQuota (F10). The kubelet limits the cgroup of the pod to the sum of the container limits and the overhead. With S12, each Kata process of the sandbox is in that cgroup. An overhead that is too small then stops the microVM.
+- A ResourceQuota for the sandbox namespace counts the overhead of each pod. Its memory sum must include the overhead for the maximum number of sandboxes (S8).
+
+The size of `/dev/shm`:
+
+- With QEMU and `virtio-fs`, the memory of each microVM is a file in `/dev/shm` of its node (F16). The scheduler and the kubelet do not know this limit.
+- When `/dev/shm` is full, a new sandbox does not start, and a sandbox that operates stops. One sandbox that uses its memory can thus stop other sandboxes of the node.
+- Thus two rules apply to a cluster with this configuration. The node rule is S11. The policy rule is: each policy with a Kata class sets `resources.requests.memory` to the value of `resources.limits.memory`.
+- With the two rules and the overhead of S7, the scheduler gives a node only the microVMs that fit in `/dev/shm` of that node.
+- Warren cannot enforce the policy rule: it does not know which class is a Kata class.
+- For the user templates, set `templates.base.resources.requests.memory` to the value of `templates.limits.memory`. Warren makes a request that is more than the memory limit of a user template equal to that limit ([templates.md](templates.md), section 3.2). Thus the request of each user template is its limit.
+- The test pod of a named class obeys the policy rule: its memory request is its memory limit, `512Mi` (section 4.1).
+
+The start of a microVM takes more time than the start of a container. The time limits of warren need no change: 50 seconds for a request, and the time of `--start-timeout` for the pod. The metric `warren_sandbox_cold_start_seconds` shows the real time.
+
+#### 2.3.6 Seccomp
+
+- Each sandbox has the setting `seccompProfile: RuntimeDefault` (section 2). With the default configuration of Kata, Kata does not apply that profile in the microVM (F14). Requirement S9 turns it on.
+- With the default configuration, the hypervisor process on the node has no seccomp filter (F15). Requirement S10 turns it on.
+- The cluster check `isolation` reads the line `Seccomp` of the processes of a sandbox. It must have the value 2 (row C8). Inspection I3 reads the same line for the hypervisor process on the node.
+
+#### 2.3.7 Limits
+
+- The user namespace: the result of `userNamespace: true` together with a class for virtual machines is not defined (section 2.2). Do not rely on that combination. The cluster check records the result of the policy `userns` with a runtime class as an `INFO` line, and not as a proof.
+- Ephemeral storage: with a block mode for `emptyDir`, Kata does not use `emptyDir.sizeLimit` as the size of the device (F6). Each sandbox has an `emptyDir` for `/tmp`. A policy with ephemeral storage has a second one, with a size limit, for the home directory. The data of the disk image counts for the `ephemeral-storage` limit of the pod. Kubernetes can then stop a sandbox that wrote no data.
+- This also applies to the test pod, which has two such volumes. Thus a class with a block mode can get no proof, because Kubernetes stops the test pod.
+- Kata does not support the network of the host and `subPath`, and a privileged container is different (F5). A sandbox pod uses none of these.
+- Warren does not test connections from a pod (section 4.5). For a Kata class, the cluster check proves that direction.
+- Until a record of section 2.3.9 exists, no cluster check proves a function of warren with Kata.
+
+#### 2.3.8 A class that does not operate
+
+A class name with no RuntimeClass object, and a class whose handler a node does not have, are faults of the configuration. The test pod of the class has the fault first. Thus the class gets no proof, and no sandbox of the class starts.
+
+- A user of the class gets the status 503 with `Retry-After: 5`, or the close code 1013 (section 4.3). The clients try again.
+- The body of `/readyz` has one line for the class, with the name of the class (section 4.4). If a different class has the proof, `/readyz` has the status 200. Thus use the metric `warren_network_test_proven` for an alert: it has the value 0 for the class.
+- The log has the warning `warren cannot test if the cluster applies network policies`, with the field `runtime_class` (section 4.2).
+- When the test pod has a node and its node did not make the pod sandbox, the problem text names the node. It gives the command for the cause: `kubectl -n <sandbox namespace> get events --field-selector reason=FailedCreatePodSandBox`. Warren does not read the events of Kubernetes.
+- After each test in sequence whose test pod did not start, the retry wait becomes 2 times longer: 1, 2, 4, 8, and then 15 minutes. Thus from the fifth such test in sequence, the cluster gets a maximum of one test pod in each 15 minutes for that class.
+- After you correct the fault, the class gets its proof at the next test. That test comes after a maximum of 15 minutes. A new start of warren (`kubectl rollout restart`) does the test immediately.
+
+A sandbox pod of a class with the proof can also not start, for example on a node that does not have the handler, or after a person deleted the RuntimeClass object. Section 7.3 gives the count and the wait for such a sandbox.
+
+- After 2 start failures, a user gets the status 502 with the text `The terminal cannot start. Tell an administrator.`, or the close code 1011 with the same text.
+- The log has the warning `a sandbox did not start` for each failure, with the fields `runtime_class` and `node`.
+- A pod whose node does not make the pod sandbox for more than one minute, and that did not stop, gets the warning `the node of a sandbox does not make the pod sandbox`. The field `command` has the command above.
+- A ResourceQuota that is full is also a start failure of a sandbox. Kubernetes refuses the pod with the status 403. Thus after 2 such refusals, a sandbox has the wait, for a maximum of 5 minutes after the quota has free space again.
+
+#### 2.3.9 Cluster check, inspections, and the record
+
+The cluster check of a cluster with Kata is the mode "cluster" of [test/cluster/README.md](../test/cluster/README.md). It runs the checks `isolation`, `storage`, `lifecycle`, `kata`, and `templates`, with the class for sandboxes in `defaults`. It makes only namespaces of its own and objects in those namespaces, and it changes no node.
+A check program has no access to a node. Thus the administrator of the cluster also does the inspections I1 to I6 of [test/cluster/README.md](../test/cluster/README.md), section 8.
+
+The check `runtimeclass` of the kind cluster needs no Kata. It examines a class whose test pod cannot start, and a sandbox whose pod cannot start (sections 2.3.8 and 7.3). The workflow `e2e.yml` runs it with the other checks of the kind cluster.
+
+Rules for the cluster check with Kata:
+
+| No. | Rule |
+|---|---|
+| N1 | The administrator of the cluster with Kata does the checks of the cluster mode and the inspections. The person who makes the record can be the same person. |
+| N2 | The first run comes before [feature-parity.md](feature-parity.md) and this document call the Kata configuration "tested". |
+| N3 | Do the checks and the inspections again after each change of one of four items on the cluster. The items are the Kata release, the configuration of the runtime for sandboxes, the network plugin with its configuration, and the minor version of Kubernetes. |
+| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go`). |
+| N5 | A release of warren does not wait for these checks. The release gate uses only the workflows of the CI. |
+| N6 | The record gives the commit of warren and the date. Thus a reader can see which version has the proof. |
+
+The command `python3 test/cluster/common.py record` prints the form of the record with the results of the `.out` files of the five checks. It replaces each address with `<address>`. The person who makes the record adds the facts of the cluster and the results of the inspections. The record has no address, no host name, and no key.
+
+The record:
+
+No run on a cluster with Kata exists yet. Thus the form below has no values.
+
+- Date: (no run)
+- Commit of warren: (no run)
+- Kata release of the nodes: (no run)
+- Hypervisor: (no run)
+- Name of the runtime class: (no run)
+- Kubernetes version: (no run)
+- Network plugin: (no run)
+- Storage system: (no run)
+- `overhead.podFixed`, `overhead_memory`, `overhead_vcpus`: (no run)
+
+| Check | `PASS` | `FAIL` | `SKIP` |
+|---|---|---|---|
+| `isolation` | | | |
+| `storage` | | | |
+| `lifecycle` | | | |
+| `kata` | | | |
+| `templates` | | | |
+
+- `SKIP` lines, each with its cause: (no run)
+- `INFO` facts, the policy `userns`: (no run)
+- `INFO` facts, the owner of the file and the groups (row C4): (no run)
+- `INFO` facts, the time from the write to the stop of the pod (row C5): (no run)
+- `INFO` facts, `overhead.podFixed` (row C10): (no run)
+- `INFO` facts, the memory limit (row C12): (no run)
+- `INFO` facts, the time of a cold start (row C16): (no run)
+- Other `INFO` facts: (no run)
+
+| Row | Subject | Result |
+|---|---|---|
+| C1 | The class of the pods | |
+| C2 | The kernel | |
+| C3 | The network rules | |
+| C4 | A persistent home directory | |
+| C5 | Ephemeral storage with a small size | |
+| C6 | Annotations | |
+| C7 | The root file system and `/tmp` | |
+| C8 | Seccomp in the guest | |
+| C9 | Virtual machines in the guest | |
+| C10 | The RuntimeClass object | |
+| C11 | The overhead in a ResourceQuota | |
+| C12 | The memory limit | |
+| C13 | A terminal WebSocket | |
+| C14 | The port proxy | |
+| C15 | A file transfer | |
+| C16 | The time of a cold start | |
+| C17 | The images | |
+| C18 | A user template | |
+| I1 | The runtime class is only for sandboxes (S1, S2) | |
+| I2 | The entry of the container runtime and the Kata configuration (S3, S4, S5) | |
+| I3 | The seccomp filter of the hypervisor (S10) | |
+| I4 | The size of `/dev/shm` (S11) | |
+| I5 | The ResourceQuota (S8) | |
+| I6 | The cgroup of the Kata processes and the overhead (S7, S12) | |
 
 ## 3. Network policies
 
@@ -177,9 +427,10 @@ Warren cannot see policies that are not NetworkPolicy objects of the namespace, 
 ## 4. Test of the network plugin
 
 A network policy is a request to the network plugin of the cluster. Some plugins ignore it, and Kubernetes gives no error.
-Warren thus makes a test at its start, and again each hour:
+A different runtime connects a pod to the network in a different way. Thus the proof for one runtime class is not the proof for a different one.
+Warren thus makes a test for each runtime class in use (section 4.1), at its start, and again each hour:
 
-1. Warren starts one small pod in the sandbox namespace, with a network policy as a sandbox has it.
+1. Warren starts one small pod of the class in the sandbox namespace, with a network policy as a sandbox has it.
 2. Warren connects to the pod. The connection must be successful. This shows that the namespace and the pod labels in the configuration of warren are correct.
 3. Warren deletes the policy of the pod. Only the policy of the namespace applies now.
 4. Warren connects again, 3 times or more. The connection must fail 3 times, one after the other. One failure is not sufficient: a connection can fail one time for a different cause.
@@ -189,51 +440,145 @@ Warren thus makes a test at its start, and again each hour:
 A connection is successful only when the HTTP server of the test pod answers with the status 200. An open TCP connection is not sufficient.
 A proxy of a service mesh on the pod of warren can accept a connection that does not get to the test pod.
 
-The test pod uses the image of the flag `--sandbox-image`, and the program `/usr/local/bin/python3` of that image.
-It does not use the `command` of a policy.
-It gets the `imagePullSecrets`, the node selector, and the tolerations of one policy that uses this image.
-Warren selects the policy with the smallest number of node selector labels. If two policies have that number, warren selects the first one in the order of the IDs.
-If the test pod cannot start, the test is not possible. The log of warren then gives the cause of Kubernetes.
+Warren keeps one result for each class. A class has the proof when its last test with a result showed that the cluster applies network policies.
 
 | Result | What warren does |
 |---|---|
-| Step 2 fails | The result of the previous test stays, and warren writes an error to its log. With no previous test, warren is not ready and starts no sandbox. The log names the flags `--warren-namespace` and `--warren-pod-labels`. |
-| A connection in step 4 is still successful after 20 seconds | The cluster does not apply network policies. Warren is not ready and starts no sandbox. |
-| Step 5 fails, or the test is not possible | The result of the previous test stays. With no previous test, warren is not ready. |
+| Step 2 fails | The result of the previous test of the class stays, and warren writes an error to its log. With no previous test, the class has no proof. The log names the flags `--warren-namespace` and `--warren-pod-labels`. |
+| A connection in step 4 is still successful after 20 seconds | The cluster does not apply network policies to a pod of this class. The class has no proof. Warren writes an error to its log. The next test of each other class that has the proof is due immediately. That class keeps its proof until its own test ends. |
+| Step 5 fails, or the test is not possible | The result of the previous test of the class stays. With no previous test, the class has no proof. |
 
-Warren does the test again each minute while it has no proof that the cluster applies network policies.
-While the proof of a previous test stays, warren does the next test after one hour. This is also the case after a test that had no result.
+Thus a network plugin that stopped takes the proof from each class after one test for each class, and not after one hour.
 
 The test is not possible in these conditions, for example:
 
 - Kubernetes refuses the test pod.
 - The test pod does not become ready in 4 minutes.
-- The test pod goes away before the end of the test.
+- The test pod stops before it is ready, or it goes away before the end of the test.
 - The policy of the namespace (section 3.1) is absent, or it changes before the end of step 4. Only that policy refuses the connections of step 4.
 
-A second warren process can do its test at the same time, for example during a rollout. Warren thus removes a test pod of a different test only when it stopped or when it is older than 7 minutes.
+A second warren process can do its tests at the same time, for example during a rollout. Warren thus removes a test pod of a different test only when it stopped or when it is older than 7 minutes.
+
+Each log record of the test has the field `runtime_class`. The value is empty for the class "no value" (section 4.1). When the test shows the proof of a class that had no proof, warren writes the record `the cluster applies network policies`.
+
+The flag `--skip-network-policy-test` turns the test off. Warren then makes no test pod, and each class has the proof at once. Do not use the flag on a cluster with users.
+
+### 4.1 The classes in use, and the test pod of a class
+
+The list of the classes in use has these values:
+
+- The value `runtimeClassName` of each file policy, after the merge with `defaults`. A policy with no value gives the class "no value": a pod with no runtime class.
+- The class of the user templates, when the user templates are on (`templates.enabled`): the value after the merge of `defaults` and `templates.base`. It is in the list also when no user template exists. Warren reads `templates.enabled` only at its start.
+- The runtime class of each pod of warren in the pod cache, also a pod of a previous version of warren. A pod keeps its class when its policy gets a different class (section 2.3.4).
+
+The class "no value" is in the list when a policy, the base policy of the user templates, or a pod has no runtime class. It is then the first class, and the names follow in sorted order. When each policy and each pod has a runtime class, the list has no class "no value", and `/readyz` and the metric have no line or series for it. A name that is not a valid name of a Kubernetes object is not in the list.
+A new class in a changed policy file gets its first test a maximum of 30 seconds after warren reads the file. A test of a different class that is in progress ends first.
+Warren keeps the result of a class while the class is in the list. Warren compares the list with its records at each run of the reaper (each 30 seconds) and before each selection of a test. When a class is not in the list at such a time, warren removes its result. A class that comes back after that has no proof. A class that goes out of the list and comes back between two such times keeps its result. The readiness report and the metric always use the current list.
+
+The test pod:
+
+- It uses the image of the flag `--sandbox-image`, and the program `/usr/local/bin/python3` of that image. It does not use the `command` of a policy.
+- The test pod of a named class has that class in `spec.runtimeClassName`. The test pod of the class "no value" has no runtime class.
+- It gets the `imagePullSecrets`, the node selector, and the tolerations of one policy of its class that uses the image of the test pod. Warren selects the policy with the smallest number of node selector labels. If two policies have that number, warren selects the first one in the order of the IDs.
+- With the user templates on, the base policy of the user templates is also a policy for this rule for a named class: the policy of `defaults` and `templates.base` with no data of a user. The class and the image of the base policy must match. The base policy comes after each file policy in the order of the IDs. Thus a file policy of the class with the same number of node selector labels comes before the base policy. A named class that only the user templates have gets the three settings of `defaults` and `templates.base`. The test pod of the class "no value" never gets the settings of the base policy (open item O24 of [specs/07-kata-microvm.md](specs/07-kata-microvm.md), not decided).
+- If no policy of the class uses that image, the test pod gets none of the three settings. This is also the case for a class that only pods have. Such a test pod can start on a wrong node. Thus put the node selector and the tolerations of the nodes of a class into its RuntimeClass object (section 2.3.3, S6).
+- The memory limit of the test pod is `512Mi`. The test pod of a named class also has a memory request of `512Mi` (section 2.3.5). The test pod of the class "no value" has a memory request of `128Mi`.
+- If the test pod cannot start, the test is not possible. The log of warren then gives the cause of Kubernetes. The text for a test pod that does not become ready names its class.
+- When the test pod has a node, did not stop, and its condition `PodReadyToStartContainers` has the status `False`, the node did not make the pod sandbox. The text then names the node and gives a command for the cause: `kubectl -n <sandbox namespace> get events --field-selector reason=FailedCreatePodSandBox`. Warren does not read the events of Kubernetes. An older Kubernetes version does not set the condition.
+- For a test pod that stopped, the text also has the message of Kubernetes, with a maximum of 256 bytes.
+
+### 4.2 The sequence of the tests, the retry wait, and the warning
+
+In one process, the tests of two classes do not operate at the same time. A test pod must not be the cause of a failure of a different test, for example through a ResourceQuota.
+
+Each class has the time of its next test:
+
+| Event | Time of the next test |
+|---|---|
+| The class comes into the list. | The time when warren adds the class to its records (section 4.1): a maximum of 30 seconds after the class comes into the list |
+| A test of the class ends, and the class then has the proof. | One hour after the end of the test |
+| A test of the class ends, and the class then has no proof. | The end of the test plus the retry wait |
+| A test of a different class shows that the cluster does not apply network policies, and the class has the proof. | Immediately |
+
+- The retry wait is one minute.
+- Exception: the test pod did not start. This means that Kubernetes refused the test pod with the status 403 or 422, that the test pod did not become ready in 4 minutes, or that it stopped before it was ready.
+- After each such test in sequence, the retry wait becomes 2 times longer: 1, 2, 4, 8, and then 15 minutes. A test with a different result sets the retry wait to one minute again.
+- Warren first does the test of the class whose test is due for the longest time. For two equal times, the order of section 4.1 applies.
+- A new class is due at the time when warren adds it to its records. A class whose test failed comes before the new class only when its retry time is before that time. Thus each class whose test pod cannot start adds a maximum of one test time to the first test of each other class.
+- One test takes a maximum of 7 minutes. A test with a result usually takes less than one minute.
+- A new start of warren (`kubectl rollout restart`) does the test of each class immediately.
+
+When a test is not possible, warren writes the warning `warren cannot test if the cluster applies network policies` for the class only in two conditions:
+
+- The problem text is different from the text of the last such warning of the class. A different name of the test pod is not a different text.
+- One hour passed since the last such warning of the class.
+
+The two error records, for step 2 and for step 4, come after each such test.
+
+### 4.3 The class that a request needs
+
+A sandbox starts only when the class of its policy has the proof. A sandbox gets a request only when the class of its pod has the proof.
+
+| Operation | Class |
+|---|---|
+| A request to a sandbox | The class of the pod, when the sandbox has a pod that is not in deletion and did not stop. If not, the class of the policy. |
+| A new pod for a request | The class of the policy |
+| The start and the restart operations of the management API | The class of the policy. Warren examines it before it deletes a pod. A restart thus does not stop a sandbox whose class has no proof. The wait after start failures comes after the stop of the pod: in the wait, a restart stops the pod and then gets the status 502 (section 7.3; open item O23 of [specs/07-kata-microvm.md](specs/07-kata-microvm.md), not decided). |
+| The stop, the delete, and the reset operations | None |
+
+- A sandbox that operates with the class of a previous policy file continues while the class of its pod has the proof. Only a new start needs the proof of the new class.
+- If the policy of a request is not in the policy file, no class of a policy applies. Warren must then be ready (section 4.4): one class or more must have the proof. If warren is ready, the request gets the error of a policy that does not exist. A request to a sandbox whose pod operates still needs the class of that pod.
+- With no proof for the class, the reply is the reply of a warren that is not ready (section 4.4). An HTTP request gets the status 503 with the header `Retry-After: 5`. A WebSocket gets the close code 1013. The management API gives the status 503.
+
+### 4.4 Readiness, the readiness address, and the metric
+
+Warren is ready when these two conditions are true:
+
+1. The cache of the pods and of the volumes is complete. With the user templates on, the cache of the user templates is also complete. The sandbox namespace has its policy (section 3.1). Warren examined the other network policies of the namespace (section 3.6).
+2. One class or more of the list has the proof.
+
+- A class with no proof does not stop the sandboxes of a class that has the proof. For example, if the nodes of a Kata class do not operate, the policies of the other classes continue.
+- A new class in a changed policy file has no proof at first. It does not make warren not ready.
+- After a rollout, the new warren process becomes ready when the first class has the proof. Kubernetes then stops the old pod. From that time, a request for a class with no proof gets the status 503 or the close code 1013 until the first test of that class ends. The clients try again ([protocol.md](protocol.md), section 4.2.3).
+
+The readiness address (`GET /readyz` on the admin port):
+
+| Condition | Status | Body |
+|---|---|---|
+| Warren stops. | 503 | `warren stops` |
+| Condition 1 is not true. | 503 | The text of the first part of condition 1 that is not true |
+| No class has the proof. | 503 | One line for each class of the list |
+| One class or more has the proof. | 200 | The line `ok`, and then one line for each class that has no proof |
+
+The line of a class with no proof:
+
+- The test showed that the cluster does not apply network policies: `the cluster does not apply network policies`.
+- No result: `the test of the network policies is not complete`. If the class has a problem text, the line continues with `: ` and that text.
+- For a named class, the line then has the text ` (runtime class <name>)`.
+
+The lines are in the order of section 4.1. With only the class "no value", the body has no name of a class.
+
+With one class or more that has the proof, `/readyz` has the status 200. Thus an alert for a class with no proof must use the metric `warren_network_test_proven{runtime_class}`. It has one series for each class of the list: the value 1 for a class with the proof, and 0 for a class with no proof. The label is empty for the class "no value". A class that went out of the list has no series.
 
 While warren is not ready, it continues to stop idle sandboxes and to repair the network policies of the sandboxes that operate.
 The management API of warren still stops and deletes sandboxes. A start and a restart are not possible.
 Warren also refuses each new request to a sandbox, also when the sandbox operates. A terminal that is open stays open.
-There is one exception: a stop that warren decides also applies while warren is not ready, for example the maximum lifetime ([policies.md](policies.md), section 4.2). An open terminal of such a pod closes with the notice of section 7.2. The sandbox starts again only when warren is ready.
+There is one exception: a stop that warren decides also applies while warren is not ready, for example the maximum lifetime ([policies.md](policies.md), section 4.2). An open terminal of such a pod closes with the notice of section 7.2. The sandbox starts again only when warren is ready for its class.
 
 - An HTTP request gets the status 503.
 - A new WebSocket does not get the status 503. Warren accepts it with the status 101, and then closes it with the close code 1013. The browser client of Open WebUI tries again after that code. The log record `access` of the WebSocket has the status 101 and the detail `sandbox not ready`.
-- An HTTP request or a WebSocket that waits for the start of a sandbox gets the same result as a new one. It gets no sandbox after warren became not ready. The result can come some seconds later.
+- An HTTP request or a WebSocket that waits for the start of a sandbox gets the same result as a new one. It gets no sandbox after warren became not ready, or after the class of the sandbox lost its proof. The result can come some seconds later.
 - Warren does not refuse `GET /openapi.json`. It replies with the status 200 and its complete tool list, and it sends no request to the sandbox.
+
+These replies also apply to a request for a class with no proof while warren is ready (section 4.3).
 
 But a request must get to warren first. If the readiness probe of the warren pod uses `/readyz`, Kubernetes sends no request to a warren that is not ready. In that condition, stop the sandboxes with `kubectl delete pod`.
 
-The readiness address of warren (`/readyz` on the admin port) gives the cause.
+### 4.5 Limits of the test
 
-Limits of the test:
-
-- It examines connections to a pod, not connections from a pod.
-- It examines one node.
+- It examines connections to a pod, not connections from a pod. A test of the connections from a pod needs a control step: the test pod must first get a connection to a destination in the cluster. That needs a rule that permits connections from the sandbox namespace, and such a rule makes the isolation weaker. Without the control step, a destination that does not answer gives the same result as a refused connection. Thus warren has no such test. The cluster check examines that direction (section 2.3.9).
+- It examines one node for each class, and only the first address of the test pod.
 - Some network plugins apply a policy to a new pod some seconds after its start. In that time the pod has no isolation. Warren writes a warning if a connection in step 4 is successful 3 seconds or more after the delete of the policy. Warren waits 4 seconds between two attempts, thus it does not find a shorter delay. On the AWS VPC CNI, use the strict mode.
-
-The flag `--skip-network-policy-test` turns the test off. Do not use it on a cluster with users.
 
 ## 5. Checks at the start of warren
 
@@ -272,7 +617,7 @@ Warren is not ready, and writes the cause to its log, in these conditions:
 
 - The sandbox namespace has pods of a different owner, and the policy of the namespace does not exist. This applies at the start, and also after a person deleted the policy. The flag `--allow-other-pods` accepts the pods.
 - Warren cannot make or repair the policy of the namespace.
-- The test of the network plugin did not have the correct result.
+- No runtime class in use has the proof of the test of the network plugin (section 4.4).
 
 ## 6. Flags
 
@@ -305,6 +650,8 @@ Warren stops a pod in these conditions, in addition to the conditions of [polici
 | `public_address` | An address of the pod is not in a blocked network. |
 | `no_network_policy` | A version of warren before the network policies started the pod. Warren uses this reason only in the conditions of section 8. |
 | `template_deleted` | A person deleted the user template of the sandbox ([policies.md](policies.md), section 4.4). Warren also deletes the volume of the sandbox. |
+
+A stop with the reason `start_error`, `failed`, or `not_ready` can be a start failure of the sandbox. After 2 start failures, the next start of the sandbox has a wait (section 7.3).
 
 ### 7.1 Changes of the network settings
 
@@ -376,13 +723,56 @@ The code and the text are information for the user. They are not proof that warr
 Warren passes a close code and a text of a sandbox to the client. Thus a sandbox can also send the code 1012 with each text.
 The proof for an administrator is the log of warren. The audit text of a WebSocket starts with `sandbox stopped: ` for a notice, and with `closed by sandbox` for a close message of the sandbox.
 
+### 7.3 A sandbox that does not start
+
+Warren counts the start failures of each sandbox. After 2 start failures, it waits before the next start of that sandbox. Thus a sandbox whose pods cannot start does not make warren start and delete pods with no end.
+Examples of a cause are a node that does not have the handler of the runtime class, a RuntimeClass object that a person deleted, a node with no free disk space, and an image or a command that cannot start.
+
+A start failure is one of these two events:
+
+| Event | Condition |
+|---|---|
+| A refused pod | Kubernetes refuses the create request of the pod with the status 403 or 422. The record has the reason `refused`. |
+| A pod that did not start | Warren stops a pod with the reason `failed`, `start_error`, or `not_ready`, and the pod gave no lease in this warren process. A pod gave a lease when a request of this process got the use of the pod. |
+
+- The status 403 includes each refusal of an admission step. Examples are a RuntimeClass that does not exist, the Pod Security Standard, a LimitRange, and a ResourceQuota that is full. Warren cannot know the admission step from the status.
+- Thus after 2 refusals of a full ResourceQuota, a sandbox has the wait. After the quota has free space again, the sandbox starts at the first request after the end of its wait.
+- The limits `--max-sandboxes` and `--max-sandboxes-per-user` of warren are not a start failure. Warren examines them before the create request.
+- Each pod counts one time, also when two parts of warren stop it at the same time, and also when its delete request fails and warren stops it again.
+
+The count and the wait:
+
+- A count of less than 2 gives no wait. The count 2 gives a wait of 5 seconds after the last failure. Each more failure makes the wait 2 times longer. The maximum is 5 minutes. This is the wait of a sandbox that refuses its key (`bad_key`).
+- A lease on a pod of the sandbox removes the count. Warren removes a count whose last failure is more than one hour old.
+- The count is for one sandbox. With the scope `chat` or `model`, each new chat ID or model ID is a new sandbox with a count of its own. The limits for the sandboxes of each user and for all sandboxes then limit the pods.
+- The count is in the memory of the warren process. A restart of warren sets each count to zero. After a restart, a pod that gave a lease to the previous process counts as a pod with no lease.
+
+In the wait, warren makes no pod for the sandbox:
+
+| Caller | Reply |
+|---|---|
+| HTTP request | The status 502 with the text `The terminal cannot start. Tell an administrator.` The metric `warren_proxy_errors_total` counts the kind `backend`. The log record `access` has the detail `sandbox start failed`. |
+| WebSocket | The close code 1011 with the same text. The browser client tries again after this code ([protocol.md](protocol.md), section 4.2.3). Each attempt in the wait gets the same reply. The metric `warren_proxy_errors_total` counts the kind `backend`. The log record `access` has the status 101 and the detail `sandbox start failed`. |
+| Start or restart operation of the management API | The status 502 with the text `The sandbox did not start. Examine the log of warren.` The log record `access` has the detail `instance operation: start: start failed` or `instance operation: restart: start failed`. A start operation first deletes a pod of the sandbox that stopped, and a restart operation first stops the pod of the sandbox. Then they examine the wait. |
+
+- The request of a refused pod gets the status 502 with the text `The terminal is not available`, or the close code 1011.
+- A request that waits while a pod of its sandbox fails continues. If the count then gives a wait, the request gets the replies of the table. If not, warren starts a new pod. If the time of the request ends first, it gets the status 503, or the close code 1013.
+
+The log records:
+
+- For each start failure, warren writes the warning `a sandbox did not start`. Its fields are `sandbox`, `template` (the policy ID), `runtime_class`, `node`, `reason`, and `count`. A refused pod has the class of the policy and no node.
+- For the reason `failed`, the record also has `pod_reason` and `pod_message`: the reason and the message of the pod. For the reason `not_ready`, it has `conditions`, with each condition of the pod that is not true, and `waiting`, with the reasons of the containers that wait. For a refused pod, it has `error`: the message of the Kubernetes API. For the reason `start_error`, the earlier record of the container that cannot start gives the cause (section 7).
+- Each text value has a maximum of 256 bytes. The record has the policy ID, and not the policy name: a user can set the name of a user template.
+- A pod that has a node, that did not stop, that no warren process decided to stop, and whose condition `PodReadyToStartContainers` has the status `False` for more than one minute, gets one warning `the node of a sandbox does not make the pod sandbox`. Its fields are `sandbox`, `template`, `runtime_class`, `node`, and `command`. The field `command` has the command that shows the cause: `kubectl -n <sandbox namespace> get events --field-selector reason=FailedCreatePodSandBox`. Warren stops that pod with the reason `not_ready` after the time of `--start-timeout`, as each pod that does not become ready.
+- The record of a container that cannot start (reason `start_error`) has the field `runtime_class`.
+
 ## 8. Upgrade from a version with no network policies
 
 - The upgrade stops all sandboxes. Their volumes stay. Files of a sandbox with ephemeral storage are lost.
 - The new version stops the sandboxes of the previous version with the reason `no_network_policy` only when these two conditions are true:
   - The sandbox namespace has its policy (section 3.1).
-  - The new version has the proof that the cluster applies network policies (section 4). With the flag `--skip-network-policy-test`, the new version does not wait for a test.
-- While one of the two conditions is not true, the new version is not ready, and it does not use that reason. It makes no network policy for those sandboxes.
+  - The runtime class of the pod has the proof that the cluster applies network policies (section 4). With the flag `--skip-network-policy-test`, the new version does not wait for a test.
+- While one of the two conditions is not true, the new version does not use that reason for the pod. It makes no network policy for those sandboxes. Without the policy of the namespace, the new version is not ready.
   It stops them with these reasons, as it stops a sandbox of the new version: `idle`, `failed`, `not_ready`, `volume_gone`, `no_policy`, and `start_error`.
 - If warren and the sandboxes are in one namespace, warren does not start. Keep the namespace with the volumes as the sandbox namespace, and move warren to a new namespace.
 - To go back to the previous version: stop the new version, then delete the network policies of warren:
@@ -397,7 +787,7 @@ kubectl -n <sandbox namespace> delete networkpolicy -l app.kubernetes.io/managed
 |---|---|---|
 | NetworkPolicy | `warren-default-deny` | As long as warren operates. |
 | NetworkPolicy | The name of the Secret of the same start | The same as its pod. |
-| Pod, NetworkPolicy | `warren-canary-` and 8 hexadecimal characters | Some seconds, during the test of the network plugin. |
+| Pod, NetworkPolicy | `warren-canary-` and 8 hexadecimal characters | Some seconds, during the test of the network plugin. Warren makes one test pod for each runtime class in use, one after the other (section 4.2). |
 
 Permissions of the service account of warren in the sandbox namespace, in addition to the permissions of [policies.md](policies.md), section 12.
 The Helm chart puts them in the Role `<release>` of the sandbox namespace ([install.md](install.md), section 9.2):
@@ -405,6 +795,8 @@ The Helm chart puts them in the Role `<release>` of the sandbox namespace ([inst
 | Resource | Verbs |
 |---|---|
 | `networkpolicies` (`networking.k8s.io`) | `get`, `list`, `create`, `update`, `patch`, `delete` |
+
+The runtime classes need no other permission. Warren does not read RuntimeClass objects and the events of Kubernetes.
 
 With `templates.enabled: true` in the policy file, warren also needs the permission for the ConfigMaps of the user templates in the sandbox namespace ([policies.md](policies.md), section 12, and [templates.md](templates.md), section 9.2):
 

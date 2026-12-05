@@ -1,42 +1,21 @@
-# Lifecycle checks for a warren deployment on the kind cluster of setup.sh.
-# Start this script with run.sh. The file README.md gives the procedure.
-import asyncio, json, re, subprocess, sys, time, urllib.request, urllib.error
+# Lifecycle checks for a warren deployment, in the kind mode or in the
+# cluster mode (docs/specs/07-kata-microvm.md, section 6.2). Start this
+# script with run.sh. The file README.md gives the procedure.
+import asyncio, json, re, sys, time
 import websockets
+import common
+from common import ADMIN, KEY, SBX, W, check, fails, kubectl, restart_warren
 
-NODE = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "warren-dev-control-plane"], capture_output=True, text=True).stdout.strip()
-W = f"http://{NODE}:30080"
-ADMIN = f"http://{NODE}:30090"
-KEY = "connection-key-0123456789abcdef0123456789"
 # The recorded result of open-terminal-api.md, section 8.6: a shell of
 # /api/terminals does not get the limit variables and the other variables
 # that start with OPEN_TERMINAL_, except OPEN_TERMINAL_BROWSER_NO_SANDBOX.
 SHELL_GETS_PREFIX_VARIABLES = False
-fails = []
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-def check(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name + (" " + str(extra)[:200] if (not cond or extra) else ""), flush=True)
-    if not cond: fails.append(name)
 
 def call(method, path, user="alice", body=None, template="personal", chat=None, timeout=70, key=KEY, base=W):
-    h = {}
-    if key: h["Authorization"] = "Bearer " + key
-    if user:
-        h["X-User-Id"] = user; h["X-Terminal-Template-Id"] = template; h["X-Session-Id"] = chat or "chat-1"
-        if chat: h["X-Terminal-Chat-Id"] = chat
-    if body is not None: h["Content-Type"] = "application/json"; body = json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=body, method=method, headers=h)
-    try:
-        r = opener.open(req, timeout=timeout)
-        return r.status, dict(r.headers), r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read()
-
-def kubectl(*args):
-    return subprocess.run(["docker", "exec", "warren-dev-control-plane", "kubectl", *args], capture_output=True, text=True).stdout
+    return common.call(method, path, user=user, body=body, template=template, chat=chat, timeout=timeout, key=key or "", base=base)
 
 def pods():
-    return json.loads(kubectl("-n", "warren-sandboxes", "get", "pods", "-o", "json"))["items"]
+    return common.items("pods", SBX)
 
 def run(cmd, user="alice", **kw):
     s, _, b = call("POST", "/execute?wait=20", user=user, body={"command": cmd}, **kw)
@@ -51,7 +30,11 @@ t0 = time.time()
 s, _, b = call("GET", "/openapi.json")
 dt = time.time() - t0
 check("cold start: tool list comes immediately and is complete", s == 200 and dt < 5 and len(json.loads(b)["paths"]) >= 15, (s, round(dt, 1)))
-s, _, b = call("GET", "/files/cwd", timeout=10)
+# Warren waits a maximum of 50 seconds for a start before it gives 503
+# (internal/proxy). The client waits longer, thus the reply comes from
+# warren. A cold start with Kata and a new volume can take more than 10
+# seconds.
+s, _, b = call("GET", "/files/cwd", timeout=common.seconds(60))
 check("cold start: short-deadline call gives 200 or 503 with Retry-After", s in (200, 503), s)
 t1 = time.time()
 s, out = run("echo cold-$((6*7))")
@@ -68,12 +51,14 @@ check("pod annotations", ann.get("warren.coderpunch.io/context-id") == "user:ali
 check("no service account token in the pod", pod["spec"].get("automountServiceAccountToken") is False)
 secname = [e for e in pod["spec"]["containers"][0]["env"] if e["name"] == "OPEN_TERMINAL_API_KEY"][0]["valueFrom"]["secretKeyRef"]["name"]
 check("the Secret of a start has its own name", secname != pod["metadata"]["name"] and secname.startswith(pod["metadata"]["name"] + "-"), secname)
-sec = json.loads(kubectl("-n", "warren-sandboxes", "get", "secret", secname, "-o", "json"))
+sec = json.loads(kubectl("-n", SBX, "get", "secret", secname, "-o", "json"))
 check("Secret is owned by the pod", sec["metadata"].get("ownerReferences", [{}])[0].get("uid") == pod["metadata"]["uid"])
 
-s, out = run("echo found=$(env | grep -c 0123456789abcdef); ls /var/run/secrets/kubernetes.io 2>&1 | head -1")
+s, out = run("ls /var/run/secrets/kubernetes.io 2>&1 | head -1; " + common.ENV_DIGESTS)
 text = "".join(o["data"] for o in json.loads(out)["output"]) if s == 200 else out
-check("sandbox has no connection key and no service account token", s == 200 and "found=0" in text and "No such file" in text, text)
+found = common.key_in_digests(text)
+check("sandbox has no connection key and no service account token", s == 200 and found is False and "No such file" in text,
+      "the key is in the environment" if found else text[:200])
 
 # ---- warm path ----
 t0 = time.time(); s, _, b = call("GET", "/files/cwd"); warm = time.time() - t0
@@ -91,7 +76,8 @@ check("two pods", len(pods()) == 2, len(pods()))
 s, out = run("cat /home/user/secret-of-alice.txt")
 check("alice reads her file", "alice-private-data" in out, out)
 ip_alice = [x for x in pods() if x["metadata"]["annotations"]["warren.coderpunch.io/context-id"] == "user:alice"][0]["status"]["podIP"]
-pykey = "import urllib.request,sys\ntry:\n  r=urllib.request.urlopen('http://%s:8000/files/cwd',timeout=5); print('status',r.status)\nexcept Exception as e: print('result',getattr(e,'code',e))" % ip_alice
+host_alice = f"[{ip_alice}]" if ":" in ip_alice else ip_alice
+pykey = "import urllib.request,sys\ntry:\n  r=urllib.request.urlopen('http://%s:8000/files/cwd',timeout=5); print('status',r.status)\nexcept Exception as e: print('result',getattr(e,'code',e))" % host_alice
 s, out = run("python3 -c \"%s\"" % pykey.replace('"', '\\"'), user="bob")
 check("bob cannot connect to the sandbox of alice", "timed out" in out, out)
 
@@ -100,7 +86,7 @@ async def ws():
     hdr = {"X-User-Id": "alice", "X-Terminal-Template-Id": "personal", "X-Session-Id": "chat-1"}
     s, _, b = call("POST", "/api/terminals")
     sid = json.loads(b)["id"]
-    async with websockets.connect(f"ws://{NODE}:30080/api/terminals/{sid}?user_id=alice", additional_headers=hdr, proxy=None) as c:
+    async with websockets.connect(common.ws_url(f"/api/terminals/{sid}?user_id=alice"), additional_headers=hdr, proxy=None) as c:
         await c.send(json.dumps({"type": "auth", "token": KEY, "chat_id": "chat-1"}))
         # The terminal shows the input with "$((40+2))", thus only the
         # output contains "ws-42 B=[".
@@ -144,9 +130,7 @@ check("after the restart, the sandbox stays on the account of alice", owner == [
 
 # ---- restart of warren: it finds its sandboxes ----
 uid_before = {x["metadata"]["name"]: x["metadata"]["uid"] for x in pods()}
-kubectl("-n", "warren-system", "rollout", "restart", "deploy/warren")
-kubectl("-n", "warren-system", "rollout", "status", "deploy/warren", "--timeout=90s")
-time.sleep(3)
+restart_warren()
 ok = False
 for _ in range(20):
     try:
@@ -174,13 +158,13 @@ check("metrics are not on the port for Open WebUI", s != 200 or b"warren_sandbox
 
 # ---- idle reaper (idle timeout 90 s) ----
 print("INFO wait for the idle reaper (about 2.5 minutes)", flush=True)
-deadline = time.time() + 240
+deadline = time.time() + common.seconds(240)
 while time.time() < deadline and len([x for x in pods() if "deletionTimestamp" not in x["metadata"]]) > 0:
     time.sleep(10)
 left = [x["metadata"]["annotations"]["warren.coderpunch.io/context-id"] for x in pods() if "deletionTimestamp" not in x["metadata"]]
 check("idle sandboxes stop", left == [], left)
 time.sleep(5)
-secs = json.loads(kubectl("-n", "warren-sandboxes", "get", "secrets", "-o", "json"))["items"]
+secs = common.items("secrets", SBX)
 check("Secrets are gone with their pods", len(secs) == 0, [x["metadata"]["name"] for x in secs])
 s, out = run("echo back-$((1+1))")
 check("a request after the stop starts a new sandbox", s == 200 and "back-2" in out, out)

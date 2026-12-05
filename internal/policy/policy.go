@@ -196,6 +196,24 @@ type Storage struct {
 // Persistent reports whether the home directory stays when the sandbox stops.
 func (p Policy) Persistent() bool { return p.Storage.Type == StoragePersistent }
 
+// ClassWarningText is the text of the warning for a policy with
+// userNamespace: true and a runtime class (docs/specs/07-kata-microvm.md,
+// section 5.4).
+const ClassWarningText = "The policy has userNamespace: true and a runtime class. The cluster checks of warren do not prove this combination. " +
+	"With a runtime that uses virtual machines, the user IDs in the sandbox show nothing about the user IDs on the node."
+
+// ClassWarning returns ClassWarningText when the policy has
+// userNamespace: true and a runtime class, and an empty text if not. The
+// Kubernetes documentation does not define the user namespace for a runtime
+// that uses virtual machines. Warren does not refuse the combination: a
+// different runtime class can support it.
+func (p Policy) ClassWarning() string {
+	if p.UserNamespace != nil && *p.UserNamespace && p.RuntimeClassName != "" {
+		return ClassWarningText
+	}
+	return ""
+}
+
 // Allows reports whether a user can use the policy.
 func (p Policy) Allows(userID string) bool {
 	return len(p.Users) == 0 || slices.Contains(p.Users, userID)
@@ -1120,6 +1138,25 @@ func (s *Store) Get(id string) (Policy, bool) { return s.set.Load().Get(id) }
 
 // List returns all policies of the current set, sorted by ID.
 func (s *Store) List() []Policy { return s.set.Load().List() }
+
+// RuntimeClasses returns the runtime classes of the policies of the
+// current set, sorted, with no duplicates. The empty value is the class
+// "no value": a policy with no runtime class gives it
+// (docs/specs/07-kata-microvm.md, section 5.2.1).
+func (s *Store) RuntimeClasses() []string { return s.set.Load().RuntimeClasses() }
+
+// RuntimeClasses returns the runtime classes of the policies of the set,
+// sorted, with no duplicates. The empty value is the class "no value".
+func (s *Set) RuntimeClasses() []string {
+	var out []string
+	for _, id := range s.order {
+		if c := s.byID[id].RuntimeClassName; !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // Lookup returns the policy with the given ID from the current set, and
 // its status. A file has only file policies: the status is StatusUsable

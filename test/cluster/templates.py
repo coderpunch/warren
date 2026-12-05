@@ -1,16 +1,14 @@
-# Check of the user templates for a warren deployment on the kind cluster of
-# setup.sh (specification 06, section 10.1). Start this script with run.sh.
-# run.sh installs warren with --set templates.rbac=true. The file README.md
-# gives the procedure.
-import asyncio, json, subprocess, sys, time, uuid, urllib.parse, urllib.request, urllib.error
+# Check of the user templates for a warren deployment, in the kind mode or
+# in the cluster mode (specification 06, section 10.1, and
+# docs/specs/07-kata-microvm.md, section 6.2). Start this script with
+# run.sh. run.sh installs warren with --set templates.rbac=true. The file
+# README.md gives the procedure.
+import asyncio, json, sys, time, uuid, urllib.parse
 import websockets
+import common
+from common import (ADMIN, KEY, P, RUNTIME_CLASS, SBX, SYS, W, check, fails, items, kube, kubectl, records,
+                    restart_warren, rollout_restart, wait, warren_ready)
 
-NODE = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "warren-dev-control-plane"], capture_output=True, text=True).stdout.strip()
-W = f"http://{NODE}:30080"
-ADMIN = f"http://{NODE}:30090"
-KEY = "connection-key-0123456789abcdef0123456789"
-P = "warren.coderpunch.io/"
-SYS, SBX = "warren-system", "warren-sandboxes"
 USER = "frank"
 IMAGE = "ghcr.io/open-webui/open-terminal:0.18.1-openshift"
 HOME = "/home/user"
@@ -18,13 +16,6 @@ START_DIR = HOME + "/work"
 MARK = HOME + "/setup-ran"
 DELETED_TEXT = "The terminal stops: a person deleted it"
 BLOCKED_TEXT = "This terminal cannot start. Its settings do not agree with the rules of the server."
-fails = []
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-def check(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name + (" " + str(extra)[:300] if (not cond or extra) else ""), flush=True)
-    if not cond: fails.append(name)
-    return cond
 
 def rules(memory):
     """The key templates of section 10.1, with the memory limit of the step."""
@@ -36,19 +27,8 @@ def rules(memory):
             f"    - \"{IMAGE}\"\n")
 
 def call(method, path, user=USER, body=None, template=None, timeout=70, key=KEY, base=W, headers=None):
-    h = dict(headers or {})
-    if key: h["Authorization"] = "Bearer " + key
-    if user:
-        h["X-User-Id"] = user; h["X-Terminal-Template-Id"] = template or TID; h["X-Session-Id"] = "chat-1"
-    if body is not None: h["Content-Type"] = "application/json"; body = json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=body, method=method, headers=h)
-    try:
-        r = opener.open(req, timeout=timeout)
-        return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except Exception as e:
-        return 0, str(e).encode()
+    s, _, b = common.call(method, path, user=user, body=body, template=template or TID, timeout=timeout, key=key or "", base=base, headers=headers)
+    return s, b
 
 def mgmt(method, path="", body=None, timeout=170, **kw):
     """A call of the management API, as Open WebUI sends it: no user headers."""
@@ -61,15 +41,6 @@ def loads(b):
 def detail(b):
     j = loads(b)
     return j.get("detail") if isinstance(j, dict) else None
-
-def kube(*args, stdin=None):
-    return subprocess.run(["docker", "exec", "-i", "warren-dev-control-plane", "kubectl", *args], capture_output=True, text=True, input=stdin)
-
-def kubectl(*args):
-    return kube(*args).stdout
-
-def items(kind, ns=SBX, *args):
-    return json.loads(kubectl("-n", ns, "get", kind, *args, "-o", "json"))["items"]
 
 def objects(kind, tid):
     """The pods or volumes with the template label of tid, also in deletion."""
@@ -86,41 +57,10 @@ def configmap_absent(tid):
     r = kube("-n", SBX, "get", "configmap", "warren-template-" + tid, "--ignore-not-found", "-o", "name")
     return r.returncode == 0 and r.stdout.strip() == ""
 
-def wait(cond, seconds, step=2):
-    end = time.time() + seconds
-    while time.time() < end:
-        if cond(): return True
-        time.sleep(step)
-    return False
-
 def templates():
     s, b = mgmt("GET")
     j = loads(b) if s == 200 else None
     return [t.get("id") for t in j] if isinstance(j, list) else []
-
-def warren_pod():
-    """The name of the newest warren pod that is not in deletion."""
-    p = [x for x in items("pods", SYS, "-l", "app.kubernetes.io/name=warren") if "deletionTimestamp" not in x["metadata"]]
-    p.sort(key=lambda x: x["metadata"]["creationTimestamp"])
-    return p[-1]["metadata"]["name"] if p else ""
-
-def warren_ready(seconds=240):
-    return kube("-n", SYS, "rollout", "status", "deploy/warren", f"--timeout={seconds}s").returncode == 0
-
-def restart_warren():
-    kubectl("-n", SYS, "rollout", "restart", "deploy/warren")
-    ok = warren_ready()
-    time.sleep(5)
-    return ok
-
-def records(msg=None):
-    """The JSON records of the log of the newest warren pod."""
-    out = []
-    for line in kubectl("-n", SYS, "logs", warren_pod()).splitlines():
-        try: r = json.loads(line)
-        except ValueError: continue
-        if isinstance(r, dict) and (msg is None or r.get("msg") == msg): out.append(r)
-    return out
 
 def audit(msg, tid):
     return [r for r in records(msg) if r.get("log") == "audit" and r.get("template") == tid]
@@ -150,7 +90,7 @@ async def open_terminal():
     sid = (loads(b) or {}).get("id") if 200 <= s < 300 else None
     if sid is None: return None, (s, b[:200])
     try:
-        c = await asyncio.wait_for(websockets.connect(f"ws://{NODE}:30080/api/terminals/{sid}?user_id={USER}", additional_headers=headers(), proxy=None), 10)
+        c = await asyncio.wait_for(websockets.connect(common.ws_url(f"/api/terminals/{sid}?user_id={USER}"), additional_headers=headers(), proxy=None), 10)
         await c.send(json.dumps({"type": "auth", "token": KEY, "chat_id": "chat-1"}))
     except Exception as e:
         return None, str(e)
@@ -243,12 +183,21 @@ limits = p[0]["spec"]["containers"][0]["resources"]["limits"]
 check("step 5: the memory limit of the pod is 512Mi", limits.get("memory") == "512Mi", limits)
 s, names = home_names()
 check("step 5: the setup script wrote the file setup-ran into the home directory (open item O23)", s == 200 and "setup-ran" in names, (s, names))
+# Row C18 of docs/specs/07-kata-microvm.md, section 6.2.5: the pod of a user
+# template has the runtime class of the run, and its kernel is not the
+# kernel of its node.
+if RUNTIME_CLASS:
+    cls = p[0]["spec"].get("runtimeClassName")
+    check("step 5: C18 the pod of the template has the runtime class of the run", cls == RUNTIME_CLASS, cls)
+    s, guest = common.execute("uname -r", USER, TID)
+    host = common.node_kernel(p[0]["spec"].get("nodeName", ""))
+    check("step 5: C18 the kernel of the sandbox is not the kernel of its node", s == 200 and guest.strip() != "" and host != "" and guest.strip() != host, (s, guest.strip()[:100], host))
 
 # ---- step 6: a new start of warren keeps the sandbox ----
 async def step6():
     c, info = await open_terminal()
     if not check("step 6: frank opens a terminal WebSocket", c is not None, info): return
-    await asyncio.to_thread(kubectl, "-n", SYS, "rollout", "restart", "deploy/warren")
+    await asyncio.to_thread(rollout_restart)
     code, reason = await until_close(c, 120)
     check("step 6: the WebSocket gets the close code 1012", code == 1012, (code, reason))
 asyncio.run(step6())
@@ -271,7 +220,7 @@ cm = json.loads(kubectl("-n", SYS, "get", "cm", "warren-test-policies", "-o", "j
 text = cm["data"]["policies.yaml"]
 assert text.count(rules("1Gi")) == 1, text[-400:]
 kubectl("-n", SYS, "patch", "cm", "warren-test-policies", "--type=merge", "-p", json.dumps({"data": {"policies.yaml": text.replace(rules("1Gi"), rules("512Mi"))}}))
-print("INFO step 8: wait until Kubernetes and warren read the new policy file (up to 200 s)", flush=True)
+print("INFO wait until Kubernetes and warren read the new policy file (step 8, up to 200 s)", flush=True)
 uses, start, blocked = [], 0, False
 end, next_use = time.time() + 200, 0.0
 while time.time() < end:
@@ -321,7 +270,7 @@ async def step11():
 asyncio.run(step11())
 
 # ---- step 12: the reaper deletes the ConfigMap ----
-print("INFO step 12: wait for the hold time and one more run of the reaper (up to 240 s)", flush=True)
+print("INFO wait for the hold time and one more run of the reaper (step 12, up to 240 s)", flush=True)
 gone = wait(lambda: not objects("pods", TID) and not objects("pvc", TID) and configmap_absent(TID), 240, 5)
 check("step 12: no pod, no volume, and no ConfigMap has the ID", gone, (len(objects("pods", TID)), len(objects("pvc", TID)), configmap_exists(TID)))
 s, b = call("GET", "/metrics", user=None, key=None, base=ADMIN)

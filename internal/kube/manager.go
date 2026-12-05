@@ -107,9 +107,11 @@ type Config struct {
 	// CanaryInterval is the time between two tests of the network policies.
 	// CanaryPoll and CanaryPause are the wait times in one test.
 	CanaryInterval, CanaryPoll, CanaryPause time.Duration
-	// CanaryRetry is the time before the next test while the recorded result
-	// is not "the cluster applies network policies". A test that was not
-	// possible keeps the recorded result of a previous test.
+	// CanaryRetry is the time before the next test of a runtime class while
+	// its recorded result is not "the cluster applies network policies". A
+	// test that was not possible keeps the recorded result of a previous
+	// test. After tests in sequence whose test pod did not start, the wait
+	// becomes longer, to a maximum of 15 times CanaryRetry.
 	CanaryRetry time.Duration
 	// Verify makes sure that a key operates on a target. Tests change it.
 	Verify func(ctx context.Context, target backend.Target) error
@@ -181,6 +183,14 @@ type state struct {
 	// deleting is the UID of the pod for which warren sent a delete
 	// request. It is empty when no delete is in progress.
 	deleting types.UID
+	// leased is the UID of the last pod that gave a lease in this process.
+	// A pod "gave no lease" when the field does not have its UID. failed is
+	// the UID of the last pod that counted as a start failure
+	// (docs/specs/07-kata-microvm.md, section 5.3). Thus each pod counts
+	// one time, also when its delete request fails and a second stop
+	// follows.
+	leased types.UID
+	failed types.UID
 
 	// unreachable is the UID of a ready pod that warren could not use.
 	// unreachableSince is the time of the first failure of a sequence of
@@ -205,6 +215,9 @@ type state struct {
 	// in deletion.
 	unschedulable types.UID
 	stuck         types.UID
+	// noSandbox is the UID of the pod for which warren wrote a log record,
+	// because its node does not make the pod sandbox.
+	noSandbox types.UID
 	// waiting is the UID of the pod whose container cannot start.
 	// waitingReasons has the causes for which warren wrote a log record for
 	// that pod. waitingSince is the time at which warren saw a cause that
@@ -240,6 +253,10 @@ type Manager struct {
 	// badKeys counts, for each sandbox name, the pods that refused their
 	// key. It is not in the state, because the state goes away with a pod.
 	badKeys map[string]badKey
+	// startFailures counts, for each sandbox name, the start failures of
+	// the sandbox (docs/specs/07-kata-microvm.md, section 5.3). It is not in
+	// the state, because the state goes away with a pod.
+	startFailures map[string]startFailure
 	// volumesReported is the policy time for which warren wrote the log
 	// record about the volumes.
 	volumesReported time.Time
@@ -251,15 +268,26 @@ type Manager struct {
 	// not accept. It is -1 until warren examined the namespace.
 	otherPolicies atomic.Int32
 	// policyProblem is the text of the last problem with the network policy
-	// of the namespace, and testProblem is the text of the last problem with
-	// the test of the network plugin. They are for the readiness report. The
-	// reaper writes the first one and the test writes the second one, at the
-	// same time, thus each condition has its own text.
+	// of the namespace, for the readiness report. The reaper writes it.
 	policyProblem atomic.Value
-	testProblem   atomic.Value
-	// enforcement is the result of the test that shows whether the cluster
-	// applies network policies.
-	enforcement atomic.Int32
+	// classes has the record of the test of the network plugin for each
+	// runtime class in use (docs/specs/07-kata-microvm.md, section 5.2.2).
+	// The empty key is the class "no value". classMu protects the map and
+	// the records. Warren does not hold classMu while it calls the
+	// Kubernetes API.
+	classMu sync.Mutex
+	classes map[string]*classState
+	// canaryNow gives the time for the sequence of the tests and for the
+	// rule of the warning. The sequence waits with the clock of the
+	// operating system, thus this is time.Now. Tests change it.
+	canaryNow func() time.Time
+	// canaryWait is the maximum time that the test waits until its pod is
+	// ready: canaryStartTimeout. Tests change it.
+	canaryWait time.Duration
+	// classesReported is the policy time for which warren wrote the log
+	// records about the pods with a different runtime class. m.mu protects
+	// it.
+	classesReported time.Time
 	// hosts has the node addresses that are in the network policies of the
 	// sandboxes. The reaper records a new address after a run that wrote all
 	// policies, and it removes an address before it writes the policies
@@ -310,17 +338,46 @@ const unreachableLimit = 60 * time.Second
 
 // maxBadKeys is the number of pods in sequence that can refuse their key
 // before warren reports an error to the caller and waits before the next
-// start. Warren replaces the first pod immediately.
+// start. Warren replaces the first pod immediately. The count of start
+// failures uses the same number (refer to backoff).
 const maxBadKeys = 2
 
-// backoff returns the time that warren waits before the next start.
-func (b badKey) backoff() time.Duration {
-	if b.count < maxBadKeys {
+// startFailure is the record of the start failures of one sandbox.
+type startFailure struct {
+	count int
+	last  time.Time
+}
+
+// backoff returns the time after the last failure that warren waits before
+// the next start, for a count of pods that refused their key or of start
+// failures. A count of less than maxBadKeys gives no wait. The count
+// maxBadKeys gives 5 seconds, and each more failure makes the wait 2 times
+// longer, to a maximum of 5 minutes.
+func backoff(count int) time.Duration {
+	if count < maxBadKeys {
 		return 0
 	}
-	d := 5 * time.Second << min(b.count-maxBadKeys, 6)
+	d := 5 * time.Second << min(count-maxBadKeys, 6)
 	return min(d, 5*time.Minute)
 }
+
+// errPodRefused marks a create request of a pod that Kubernetes refused
+// with the status 403 or 422 (docs/specs/07-kata-microvm.md, section 5.3,
+// event A). The status 403 includes each refusal of an admission step: a
+// RuntimeClass that does not exist, the Pod Security Standard, a
+// LimitRange, and a ResourceQuota that is full.
+var errPodRefused = errors.New("the cluster refused the create request of the pod")
+
+// podRefusedError is the error of a refused create request of a pod. Its
+// text is the message of the Kubernetes API. It matches errPodRefused.
+type podRefusedError struct{ error }
+
+func (e podRefusedError) Unwrap() error        { return e.error }
+func (e podRefusedError) Is(target error) bool { return target == errPodRefused }
+
+// failureReasons are the stop reasons of a pod that counts as a start
+// failure when it gave no lease in this process (event B).
+var failureReasons = map[string]bool{"failed": true, "start_error": true, "not_ready": true}
 
 // New makes a Manager. Call Run to start it.
 func New(cfg Config) (*Manager, error) {
@@ -375,6 +432,7 @@ func New(cfg Config) (*Manager, error) {
 		sandboxes:     map[string]*state{},
 		wake:          make(chan struct{}),
 		badKeys:       map[string]badKey{},
+		startFailures: map[string]startFailure{},
 		kick:          make(chan struct{}, 1),
 		resetQueued:   map[string]bool{},
 		resetWake:     make(chan struct{}, 1),
@@ -382,6 +440,9 @@ func New(cfg Config) (*Manager, error) {
 		resetFailures: map[string]resetFailure{},
 		dueReported:   map[string]int{},
 		holds:         map[string]*deleteRecord{},
+		classes:       map[string]*classState{},
+		canaryNow:     time.Now,
+		canaryWait:    canaryStartTimeout,
 	}
 	if m.cfg.Verify == nil {
 		m.cfg.Verify = verifyKey
@@ -412,6 +473,7 @@ func New(cfg Config) (*Manager, error) {
 	cfg.Metrics.SetSandboxCounts(m.counts)
 	cfg.Metrics.SetVolumeCount(func() int { return len(m.volumes.GetStore().List()) })
 	cfg.Metrics.SetScheduledResetsDue(func() int { return int(m.resetsDue.Load()) })
+	cfg.Metrics.SetNetworkTestProven(m.provenClasses)
 	return m, nil
 }
 
@@ -434,8 +496,9 @@ func (m *Manager) policiesSince() time.Time {
 //
 // No sandbox starts before the namespace refuses all connections that the
 // policy of a sandbox does not permit, before the reaper examined the
-// network policies of the namespace, and before the test showed that the
-// cluster applies the policies: refer to NotReadyReason. Run does not wait
+// network policies of the namespace, and before the test of its runtime
+// class showed that the cluster applies the policies: refer to readyFor and
+// NotReadyReason. Run does not wait
 // for these conditions. The reaper must operate in all conditions: the
 // sandboxes from before a restart of warren need their idle stop and their
 // network policies also while warren can start no sandbox, and only the
@@ -483,20 +546,24 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// runEnforcementTests does the test of the network plugin again and again,
-// until the context ends. A network plugin can stop or change while warren
-// operates, and an administrator can correct a network plugin.
+// runEnforcementTests does the test of the network plugin for each runtime
+// class in use again and again, until the context ends. A network plugin can
+// stop or change while warren operates, and an administrator can correct a
+// network plugin. The tests of the classes come one after the other: refer
+// to enforcementStep.
 func (m *Manager) runEnforcementTests(ctx context.Context) {
 	for {
 		wait := m.cfg.ReapInterval
 		// The test needs the policy of the namespace. With no such policy,
 		// the test is not possible. The reaper makes the policy.
 		if m.networkReady.Load() {
-			m.examineEnforcement(ctx)
-			wait = m.cfg.CanaryRetry
-			if m.enforcement.Load() == enforcementProven {
-				wait = m.cfg.CanaryInterval
+			wait = m.enforcementStep(ctx)
+		}
+		if wait <= 0 {
+			if ctx.Err() != nil {
+				return
 			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -537,13 +604,76 @@ func (m *Manager) Synced() bool {
 }
 
 // Ready reports whether a sandbox can start: the cache has the current state
-// of the cluster, and the sandbox namespace refuses the connections that no
-// policy permits. The operations that only stop or delete need Synced only.
-func (m *Manager) Ready() bool { return m.NotReadyReason() == "" }
+// of the cluster, the sandbox namespace refuses the connections that no
+// policy permits, and one runtime class or more has the proof that the
+// cluster applies network policies (docs/specs/07-kata-microvm.md, section
+// 5.2.6). A sandbox of a class with no proof does not start: refer to
+// readyFor. The operations that only stop or delete need Synced only.
+func (m *Manager) Ready() bool {
+	ready, _ := m.Readiness()
+	return ready
+}
+
+// readyFor reports whether a sandbox of a runtime class can start, or can
+// get a lease: the prerequisites of Ready are true, and the class has the
+// proof.
+func (m *Manager) readyFor(class string) bool {
+	return m.prerequisite() == "" && m.classProven(class)
+}
+
+// Readiness returns the readiness and the lines of the readiness report
+// (docs/specs/07-kata-microvm.md, section 5.2.6). A line has no line feed.
+//
+//   - A condition that comes before the proof of a class is not true: false,
+//     and the text of the first such condition.
+//   - No class of the list has the proof: false, and one line for each class
+//     of the list.
+//   - One class or more has the proof: true, the line "ok", and one line for
+//     each class with no proof.
+//
+// The lines of the classes are in the order of classList.
+func (m *Manager) Readiness() (ready bool, lines []string) {
+	if reason := m.prerequisite(); reason != "" {
+		return false, []string{strings.ReplaceAll(reason, "\n", " ")}
+	}
+	for _, class := range m.classList() {
+		if line := m.classLine(class); line != "" {
+			lines = append(lines, line)
+		} else {
+			ready = true
+		}
+	}
+	if ready {
+		return true, append([]string{"ok"}, lines...)
+	}
+	return false, lines
+}
 
 // NotReadyReason returns the cause for which no sandbox can start, or an
-// empty text.
+// empty text when warren is ready. The text has the lines of Readiness, with
+// one line feed between two lines and none at the end.
 func (m *Manager) NotReadyReason() string {
+	ready, lines := m.Readiness()
+	if ready {
+		return ""
+	}
+	return strings.Join(lines, "\n")
+}
+
+// provenClasses returns the result of the test for each runtime class of
+// the list: true for a class that has the proof. It is the function of the
+// metric warren_network_test_proven.
+func (m *Manager) provenClasses() map[string]bool {
+	out := map[string]bool{}
+	for _, class := range m.classList() {
+		out[class] = m.classProven(class)
+	}
+	return out
+}
+
+// prerequisite returns the first condition that comes before the proof of a
+// runtime class and is not true, or an empty text.
+func (m *Manager) prerequisite() string {
 	switch {
 	case !m.informer.HasSynced() || !m.volumes.HasSynced():
 		return "the cache of the pods and the volumes is not ready"
@@ -553,10 +683,6 @@ func (m *Manager) NotReadyReason() string {
 		return withCause("the sandbox namespace has no network policy that refuses all connections", &m.policyProblem)
 	case m.otherPolicies.Load() < 0:
 		return "warren did not examine the network policies of the sandbox namespace"
-	case m.enforcement.Load() == enforcementAbsent:
-		return "the cluster does not apply network policies"
-	case m.enforcement.Load() != enforcementProven:
-		return withCause("the test of the network policies is not complete", &m.testProblem)
 	}
 	return ""
 }
@@ -720,8 +846,9 @@ const pollInterval = time.Second
 // context ends first, the start continues, and a subsequent call can
 // succeed.
 //
-// Acquire returns ErrNotReady while warren is not ready, also to a caller
-// that waits at that time. A lease that a caller has stays.
+// Acquire returns ErrNotReady while warren is not ready for the runtime
+// class of the sandbox, also to a caller that waits at that time. A lease
+// that a caller has stays.
 func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lease, error) {
 	name := req.Ref.Name()
 	for {
@@ -729,7 +856,7 @@ func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lea
 		// Without the pod cache, warren cannot see or count the sandboxes.
 		// Warren can also become not ready while the caller waits. Thus each
 		// step examines the readiness, not only the first one.
-		if !m.Ready() {
+		if !m.requestReady(name, req.Ref.TemplateID) {
 			return nil, backend.ErrNotReady
 		}
 		l, err := m.tryAcquire(ctx, name, req)
@@ -754,6 +881,24 @@ func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lea
 	}
 }
 
+// requestReady reports whether a step of Acquire can continue
+// (docs/specs/07-kata-microvm.md, section 5.2.5). The runtime class is the
+// class of the pod of the sandbox, when the cache has a pod that is not in
+// deletion and did not stop. If not, it is the class of the policy. A
+// sandbox that operates with the class of a previous policy file thus
+// continues while the class of its pod has the proof. If the policy is not
+// in the source, the check is Ready, as before the runtime classes: if
+// warren is ready, start then returns its error.
+func (m *Manager) requestReady(name, templateID string) bool {
+	if pod := m.pod(name); pod != nil && pod.DeletionTimestamp == nil && !podTerminal(pod) {
+		return m.readyFor(podClass(pod))
+	}
+	if pol, ok := m.cfg.Policies.Get(templateID); ok {
+		return m.readyFor(pol.RuntimeClassName)
+	}
+	return m.Ready()
+}
+
 // tryAcquire does one step. It returns a lease, or nil if the caller must
 // wait.
 func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Request) (backend.Lease, error) {
@@ -765,6 +910,7 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 	deleting := pod != nil && st != nil && st.deleting == pod.UID
 	resetting := st != nil && st.resetting
 	bad := m.badKeys[name]
+	failure := m.startFailures[name]
 	m.mu.Unlock()
 
 	switch {
@@ -772,10 +918,15 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// A reset deletes the pod and the volume. Wait for its end.
 		return nil, nil
 	case pod == nil:
-		if bad.count > 0 && m.now().Sub(bad.last) < bad.backoff() {
+		if bad.count > 0 && m.now().Sub(bad.last) < backoff(bad.count) {
 			// A sandbox that refuses its key again and again must not
 			// make warren start and delete pods with no end.
 			return nil, fmt.Errorf("the sandbox refused its key %d times; warren waits before the next start", bad.count)
+		}
+		if m.startWait(failure) {
+			// The pods of the sandbox did not start. Warren makes no pod
+			// in the wait (docs/specs/07-kata-microvm.md, section 5.3).
+			return nil, backend.ErrStartFailed
 		}
 		if err := m.start(ctx, req, false); !errors.Is(err, errWait) {
 			return nil, err
@@ -874,8 +1025,8 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 
 	// The key check and the write of the node address took time. Warren can
 	// be not ready now. A caller that waited must get no lease then, as a new
-	// caller gets none.
-	if !m.Ready() {
+	// caller gets none. The lease needs the proof of the class of the pod.
+	if !m.readyFor(podClass(pod)) {
 		return nil, backend.ErrNotReady
 	}
 	m.mu.Lock()
@@ -897,6 +1048,10 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		st.leases = map[*lease]struct{}{}
 	}
 	st.leases[l] = struct{}{}
+	// The pod started: its stop is not a start failure, and the count of
+	// the sandbox starts again.
+	st.leased = pod.UID
+	delete(m.startFailures, name)
 	st.lastActivity = m.now()
 	if st.coldStart {
 		st.coldStart = false
@@ -1060,8 +1215,9 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		return err
 	}
 	// A caller can wait before this call, for example for the end of the
-	// previous pod. Warren can become not ready in that time.
-	if !m.Ready() {
+	// previous pod. Warren can become not ready in that time. A new pod
+	// needs the proof of the runtime class of the policy.
+	if !m.readyFor(pol.RuntimeClassName) {
 		return backend.ErrNotReady
 	}
 
@@ -1070,6 +1226,17 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	if st.starting || (st.creating && m.now().Sub(st.createStart) < createStale) {
 		m.mu.Unlock()
 		return nil
+	}
+	// The pods of the sandbox did not start. Warren makes no pod in the wait
+	// (docs/specs/07-kata-microvm.md, section 5.3). The start goroutine adds
+	// a refused create request to the count in the same hold of m.mu in
+	// which it ends the start. Thus this check sees each failure of a start
+	// that ended, and the limit of 2 attempts with no wait holds. The checks
+	// of the callers are only a short cut.
+	if m.startWait(m.startFailures[name]) {
+		m.dropLocked(name)
+		m.mu.Unlock()
+		return backend.ErrStartFailed
 	}
 	// A network policy of a different owner can permit what the policies of
 	// warren refuse.
@@ -1160,6 +1327,14 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 			st.volumePending = false
 			m.dropLocked(name)
 		}
+		// Event A of docs/specs/07-kata-microvm.md, section 5.3: the count
+		// changes in the same hold of m.mu that ends the start. A caller
+		// that sees the end of the start thus also sees the count. The log
+		// record comes after the unlock.
+		refused := 0
+		if errors.Is(err, errPodRefused) {
+			refused = m.countStartFailureLocked(name)
+		}
 		m.mu.Unlock()
 		switch {
 		case errors.Is(err, backend.ErrTemplateRules):
@@ -1171,6 +1346,10 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		case err != nil:
 			m.cfg.Metrics.Create("error")
 			m.cfg.Logger.Warn("cannot start a sandbox", "sandbox", name, "error", err.Error())
+			if refused > 0 {
+				// Event A. The pod has no node.
+				m.logStartFailure(name, req.Ref.TemplateID, pol.RuntimeClassName, "", "refused", refused, "error", clipText(err.Error()))
+			}
 			done <- fmt.Errorf("start sandbox: %w", err)
 			return
 		case created:
@@ -1240,12 +1419,27 @@ func (m *Manager) countRefusal(err error) {
 	}
 }
 
-// blockedRefusal returns the error of a start for a blocked template, or
-// nil for each other status. It counts the refusal. Start, Restart, and the
-// start operation call it before they examine or stop a pod: a pod that
-// operates continues, and no start is possible.
-func (m *Manager) blockedRefusal(id string) error {
-	if pol, status := m.cfg.Policies.Lookup(id); status == policy.StatusBlocked {
+// operationRefusal examines a start or a restart operation of the
+// management API before it examines or stops a pod. It reads the policy
+// with Lookup. It returns backend.ErrNotReady when warren is not ready for
+// the runtime class of that policy (docs/specs/07-kata-microvm.md, section
+// 5.2.5). For a template ID with no policy, the check is Ready, as before
+// the runtime classes. Then it returns the error of a start for a blocked
+// template, and counts the refusal: a pod that operates continues, and no
+// start is possible.
+func (m *Manager) operationRefusal(id string) error {
+	pol, status := m.cfg.Policies.Lookup(id)
+	switch status {
+	case policy.StatusUsable, policy.StatusBlocked, policy.StatusHeld:
+		if !m.readyFor(pol.RuntimeClassName) {
+			return backend.ErrNotReady
+		}
+	default:
+		if !m.Ready() {
+			return backend.ErrNotReady
+		}
+	}
+	if status == policy.StatusBlocked {
 		err := refusal(id, pol, status)
 		m.countRefusal(err)
 		return err
@@ -1577,6 +1771,11 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 			return false, nil
 		}
 		removeNewVolume()
+		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+			// An admission step or the validation refused the pod. This
+			// is a start failure of the sandbox.
+			return false, podRefusedError{err}
+		}
 		return false, err
 	}
 	if err := readAgain(); err != nil {
@@ -1772,8 +1971,24 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 	}
 	// From here, tryAcquire gives no new lease on the pod.
 	st.deleting = pod.UID
+	// Only the caller with the delete mark gets here. A pod that gave no
+	// lease in this process and that warren stops with a reason of
+	// failureReasons is a start failure (docs/specs/07-kata-microvm.md,
+	// section 5.3, event B). Each pod counts one time: the stop of a pod
+	// that is gone, in deletion, or that a process decided to stop before
+	// does not count again.
+	// The count changes in this hold of m.mu, as for event A.
+	failure := failureReasons[reason] && st.leased != pod.UID && st.failed != pod.UID && m.firstStop(pod)
+	count := 0
+	if failure {
+		st.failed = pod.UID
+		count = m.countStartFailureLocked(pod.Name)
+	}
 	leases := m.announceLocked(pod.Name, pod.UID, reason)
 	m.mu.Unlock()
+	if failure {
+		m.podStartFailed(pod, reason, count)
+	}
 
 	// The idle stop writes no annotation. In this process the pod has no
 	// lease, and a lease of a different process gets the notice from the
@@ -1807,6 +2022,78 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 		}
 	}
 	return &podStop{pod: pod, reason: reason, leases: leases}
+}
+
+// firstStop reports whether no stop of a pod occurred before: the cache has
+// the pod with the same UID and with no deletion time, and no warren
+// process wrote the annotation of the stop reason.
+func (m *Manager) firstStop(pod *corev1.Pod) bool {
+	cur := m.pod(pod.Name)
+	return cur != nil && cur.UID == pod.UID && cur.DeletionTimestamp == nil && !stopDecided(cur) && !stopDecided(pod)
+}
+
+// startWait reports whether the start failures of a sandbox give a wait at
+// this time.
+func (m *Manager) startWait(f startFailure) bool {
+	return f.count > 0 && m.now().Sub(f.last) < backoff(f.count)
+}
+
+// startFailed records one start failure of a sandbox
+// (docs/specs/07-kata-microvm.md, section 5.3). It adds 1 to the count of
+// the sandbox and writes one log record. The caller must not hold m.mu.
+func (m *Manager) startFailed(name, template, class, node, reason string, fields ...any) {
+	m.mu.Lock()
+	count := m.countStartFailureLocked(name)
+	m.mu.Unlock()
+	m.logStartFailure(name, template, class, node, reason, count, fields...)
+}
+
+// countStartFailureLocked adds 1 to the count of the start failures of a
+// sandbox, and returns the new count. The caller holds m.mu.
+func (m *Manager) countStartFailureLocked(name string) int {
+	f := m.startFailures[name]
+	f.count++
+	f.last = m.now()
+	m.startFailures[name] = f
+	return f.count
+}
+
+// logStartFailure writes the log record of one start failure. The record
+// has the policy ID, and not the policy name: a user can set the name of a
+// template. fields are the fields of the cause. The caller must not hold
+// m.mu: a slow log must not stop the other callers.
+func (m *Manager) logStartFailure(name, template, class, node, reason string, count int, fields ...any) {
+	args := append([]any{"sandbox", name, "template", template, "runtime_class", class, "node", node, "reason", reason, "count", count}, fields...)
+	m.cfg.Logger.Warn("a sandbox did not start", args...)
+}
+
+// podStartFailed writes the log record of the start failure of a pod that
+// warren stops with a reason of failureReasons. count is the new count of
+// the sandbox. The fields of the cause depend on the reason. For the reason
+// start_error, the record of startError gives the cause.
+func (m *Manager) podStartFailed(pod *corev1.Pod, reason string, count int) {
+	var fields []any
+	switch reason {
+	case "failed":
+		fields = []any{"pod_reason", clipText(pod.Status.Reason), "pod_message", clipText(pod.Status.Message)}
+	case "not_ready":
+		conditions := []string{}
+		for _, c := range pod.Status.Conditions {
+			if c.Status != corev1.ConditionTrue {
+				conditions = append(conditions, clipText(fmt.Sprintf("%s=%s: %s", c.Type, c.Reason, c.Message)))
+			}
+		}
+		waiting := []string{}
+		for _, list := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+			for _, c := range list {
+				if w := c.State.Waiting; w != nil {
+					waiting = append(waiting, clipText(w.Reason))
+				}
+			}
+		}
+		fields = []any{"conditions", conditions, "waiting", waiting}
+	}
+	m.logStartFailure(pod.Name, pod.Labels[LabelTemplate], podClass(pod), pod.Spec.NodeName, reason, count, fields...)
 }
 
 // annotated reports whether the pod, or the pod with the same UID in the
@@ -1970,13 +2257,12 @@ func (m *Manager) Start(ctx context.Context, req backend.Request) error {
 // startBy is Start for a caller that knows the user that started the
 // sandbox before. An empty value means that the caller does not know it.
 func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) error {
-	if !m.Ready() {
-		return backend.ErrNotReady
-	}
-	// A blocked template starts no sandbox. Without this check, the start
+	// The check of the runtime class comes before the delete of a failed
+	// pod: with no proof of the class, the next pod could not start. A
+	// blocked template starts no sandbox. Without this check, the start
 	// operation for a pod that operates would be successful
 	// (docs/specs/06-writable-templates.md, section 7.5).
-	if err := m.blockedRefusal(req.Ref.TemplateID); err != nil {
+	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
 		return err
 	}
 	name := req.Ref.Name()
@@ -2040,6 +2326,14 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 	// each user does not apply to this start.
 	for {
 		wake := m.waiter()
+		// The start operation obeys the wait after start failures
+		// (docs/specs/07-kata-microvm.md, section 5.3).
+		m.mu.Lock()
+		failure := m.startFailures[name]
+		m.mu.Unlock()
+		if m.startWait(failure) {
+			return backend.ErrStartFailed
+		}
 		err := m.start(ctx, req, true)
 		if !errors.Is(err, errWait) {
 			return err
@@ -2179,10 +2473,11 @@ func (m *Manager) waitGone(ctx context.Context, name string, uid types.UID) erro
 // backend.ErrTemplateRules, and the pod continues: the pod could not start
 // again.
 func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
-	if !m.Ready() {
-		return backend.ErrNotReady
-	}
-	if err := m.blockedRefusal(req.Ref.TemplateID); err != nil {
+	// The check of the runtime class comes before the delete of the pod: a
+	// restart must not stop a sandbox whose class has no proof. The wait
+	// after start failures comes after the stop, in startBy
+	// (docs/specs/07-kata-microvm.md, open item O23).
+	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
 		return err
 	}
 	name := req.Ref.Name()

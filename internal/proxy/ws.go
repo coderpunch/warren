@@ -282,6 +282,12 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 			// 7.5).
 			p.opts.Metrics.ProxyError("rules")
 			refuse(closeForbidden, template.TextBlocked, rulesDetail(err))
+		case errors.Is(err, backend.ErrStartFailed):
+			// The browser client tries again after code 1011. Each attempt
+			// in the wait gets the same reply, and warren makes no pod
+			// (docs/specs/07-kata-microvm.md, section 5.3).
+			p.opts.Metrics.ProxyError("backend")
+			refuse(websocket.CloseInternalServerErr, TextStartFailed, "sandbox start failed")
 		case errors.Is(err, backend.ErrNotReady), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 			// The browser client tries again after code 1013.
 			p.opts.Metrics.ProxyError("not_ready")
