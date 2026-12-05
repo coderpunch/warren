@@ -174,7 +174,7 @@ If you remove a profile from the file, each template with that profile becomes b
 - A pattern is the complete image reference. The character `*` agrees with each sequence of characters, also `/` and `:`. No other character is special.
 - A pattern has a maximum of 512 bytes. It has only the characters of an image reference and `*`.
 - A pattern must have a `/`, and the part before the first `/` must have no `*`. Thus the first part of each permitted image is exact.
-- Start each pattern with a registry host: a name with a `.` or a `:`, or the name `localhost`. Warren does not examine this. The container runtime reads a first part with no `.`, no `:`, and not `localhost` as a path on Docker Hub. For example, the pattern `registry/terminals/*` permits the images `docker.io/registry/terminals/*`, and each person can publish such an image.
+- Start each pattern with a registry host: a name with a `.` or a `:`, or the name `localhost`. Warren does not examine this. The container runtime reads a first part with no `.`, no `:`, and not `localhost` as a path on Docker Hub. For example, the pattern `registry/terminals/*` permits the images `docker.io/registry/terminals/*`, and the owner of the namespace `registry` on Docker Hub can publish such an image. Usually that owner is not your organization.
 - A `*` also agrees with `@sha256:` and a digest. Kubernetes then pulls the image of the digest, and the tag has no effect. Thus the pattern `registry.example/app:1.*` permits each image of the repository `registry.example/app`, also an image with a different tag or with no tag. To permit only one image, write the pattern with no `*`, or with its digest.
 - Warren compares the pattern and the image as texts. It adds no default registry and no default tag. An image reference with no `/` agrees with no pattern: the user must write the reference with its registry.
 
@@ -251,7 +251,7 @@ The dialog of Open WebUI has a field for `OPEN_TERMINAL_START_DIR` and a field f
 |---|---|---|
 | Usable | The stored data agrees with the template rules of this time. | A sandbox can start. The template is in the template list. |
 | Blocked | The stored data violates the template rules of this time, for example after an administrator made a limit smaller. | No sandbox starts. The pods that operate continue, until a time limit stops them. The template is in the template list, and its read call gets the status 200. A person can change it: a change with valid data makes it usable. |
-| Held | Warren cannot read the ConfigMap: the key `template.json` is absent, has a JSON error, has a `version` that is not 1, or has a field with the wrong JSON type, a wrong name, or a scope that is not one of the four values. | No person can use it. Its pods and its volumes stay. It is not in the template list. Warren writes one error record to its log, with the ID and the cause. |
+| Held | Warren cannot read the ConfigMap: the key `template.json` is absent, is not a JSON object, has a JSON error, or has a `version` that is not 1. Or its `data` is absent or is not a JSON object, or a field has the wrong JSON type, a wrong or empty name, or a scope that is not one of the four values. | No person can use it. Its pods and its volumes stay. It is not in the template list. Warren writes one error record to its log, with the ID and the cause. |
 | In deletion | A delete call came, and the ConfigMap is not gone yet (section 7.3). | It is not in the template list. No sandbox starts. Warren stops its pods and deletes its volumes. |
 
 What a person and a client see:
@@ -296,7 +296,7 @@ No record has the name of a template, the text of its image, or the value of a v
 - Warren does not know which user made a template. It cannot limit the number of templates for one user. `maxTemplates` limits the total. The count reads the cache: calls at the same time can make some more templates than the maximum.
 - The limit for the sandboxes of a user (`--max-sandboxes-per-user`) applies at each start, as for a file policy.
 - A volume of a user template counts for the volume limit of the user that started its sandbox first, in each scope ([policies.md](policies.md), section 7.4). A volume of a file policy counts only in the scopes `chat` and `model`.
-- The read calls answer from memory. The template list has a maximum size of approximately `maxTemplates` times 200 KiB. The JSON escapes can make the variables of a template 6 times longer than their 32 KiB: warren writes a control character, `<`, `>`, and `&` as 6 bytes. That is approximately 20 MiB with the default of 100 templates. Make `maxTemplates` smaller to limit it.
+- The read calls answer from memory. The template list has a maximum size of approximately `maxTemplates` times 200 KiB. The JSON escapes can make the variables of a template 6 times longer than their 32 KiB: warren writes most control characters, `<`, `>`, and `&` as 6 bytes. That is approximately 20 MiB with the default of 100 templates. Make `maxTemplates` smaller to limit it.
 
 ## 8. Procedures
 

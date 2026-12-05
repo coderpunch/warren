@@ -45,13 +45,16 @@ const (
 
 // Violation is the first rule that the data violates.
 type Violation struct {
-	// Field is one of the eight field names.
+	// Field is one of the eight field names, "id" for an ID that
+	// policy.Validate refuses, or "" for a body that is not a JSON object.
 	Field string
 	// Text is "<field>: <text>", with a text of section 5.6 of the
-	// specification.
+	// specification. For "id" and for "", Text is only the text of
+	// section 5.6.
 	Text string
-	// Held is true for the name, and for a scope that is not one of the
-	// four values. A ConfigMap with such data gives a held template.
+	// Held is true for the name, for a scope that is not one of the four
+	// values, for "id", and for "". A ConfigMap with such data gives a
+	// held template.
 	Held bool
 }
 

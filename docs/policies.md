@@ -697,7 +697,10 @@ Warren also writes these audit records for the user templates (section 4.4). A c
 | `template changed` | A change call is successful. | The fields of `template created`, and `changed`: the names of the fields that have a new value. |
 | `template delete started` | A delete call writes the annotation `warren.coderpunch.io/deleting`. | `template`, and the numbers of `pods` and `volumes` of the template at that time. |
 | `template deleted` | The reaper deletes the ConfigMap of the template. | `template`. |
-| `template write refused` | A write call gets a status of 400 or more. | `template` (only if the ID has the form of a UUID), `operation` (`create`, `change`, or `delete`), `status`, and `field` (for the status 422 of a field). |
+| `template write refused` | With the function on, a write call gets a status of 400 or more. | `template` (only if the ID has the form of a UUID), `operation` (`create`, `change`, or `delete`), `status`, and `field` (for the status 422 of a field). |
+
+- The record `template write refused` has the level warning. The other four records have the level info.
+- With the user templates off (section 4.4), warren writes no record of this table. The write calls then get the replies of read-only templates.
 
 No record has the name of a template, the text of its image, or the value of a variable. A user selects these texts.
 

@@ -79,17 +79,17 @@ Rules for the names:
 - The templates write each name, each namespace, and the label `app.kubernetes.io/instance` as a quoted text. Helm accepts a release name such as `1234`, and YAML reads `1234`, `true`, and `null` with no quotes as a number, a boolean, and null. Case RT15 of section 7.2 tests this rule.
 - The chart makes no Secret, no ClusterRole, and no ClusterRoleBinding. The Secret of the connection key is not an object of the chart (section 4.5).
 
-The permissions in the Role `<release>` must be the same as the list `requiredPermissions` in `internal/kube/network.go` for the configuration of the release.
-At this time the list has no condition. Specification 06 adds one part that has a condition (section 4.9).
+The permissions in the Role `<release>` must be the same as the list `requiredPermissions` in `internal/kube/network.go`, with one part that has a condition.
+The function `permissions(templates)` adds that part to the list: the rule for `configmaps` (`templatePermission`, specification 06, section 7.1). The Role has that rule in the rows of the table of section 4.9 that say "Present".
 Warren stops at its start if a permission is absent. Thus the cluster checks of section 7 prove that no permission is absent.
 The cluster checks do not prove that the Role has no other permission: warren asks only for the permissions of the list (`MissingPermissions`).
 A render test proves it (section 7.2, case RT10). The test compares the Role with the list itself:
 
-- Add the function `RequiredPermissions() []rbacv1.PolicyRule` to `internal/kube/network.go`. It makes one rule for each item of `requiredPermissions`: the API group, the resource, and the verbs.
-- Case RT10 makes the set of the items (API group, resource, verb) of the rendered Role and the same set of `kube.RequiredPermissions()`. The two sets must be equal.
+- Add the function `RequiredPermissions(templates bool) []rbacv1.PolicyRule` to `internal/kube/network.go`. It makes one rule for each item of `permissions(templates)`: the API group, the resource, and the verbs.
+- Case RT10 makes the set of the items (API group, resource, verb) of the rendered Role and the same set of `kube.RequiredPermissions(false)`. The two sets must be equal.
 - Thus the test fails for an absent permission, for one more permission, and for a `*`.
 - The test also fails when a rule of the Role has the field `resourceNames` or `nonResourceURLs`.
-- The work of specification 06 gives the function a parameter for its condition. Case RT12 then uses the function with the two values of the parameter.
+- Case RT12 uses the function with the two values of the parameter.
 
 ### 4.2 Values
 
@@ -194,16 +194,16 @@ The chart fails when the sandbox namespace is the release namespace. Warren does
 After `helm uninstall`, these objects stay:
 
 - The namespace. It keeps the ownership data of the release: the annotations `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace`, and the label `app.kubernetes.io/managed-by`.
-- The objects that warren made in the namespace: the sandbox pods, their Secrets, their network policies, and the volumes. Helm does not own them.
+- The objects that warren made in the namespace: the sandbox pods, their Secrets, their network policies, the volumes, and the ConfigMaps of the user templates (specification 06, section 7.1). Helm does not own them.
 - The sandbox pods continue to operate. No warren stops them: they have no idle stop and no maximum lifetime.
 - The network policy of each pod stays. Thus the isolation of the pods stays.
-- The work of specification 06 adds one kind to this list: the ConfigMaps of the user templates in the namespace.
 
 The chart deletes none of these objects. The removal procedure of the installation document has these steps (section 8.1):
 
 1. Run `helm uninstall`.
 2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away.
-3. Keep the namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
+3. Delete the ConfigMaps of the user templates, if the namespace does not stay for a later installation: `kubectl -n <sandbox namespace> delete configmap -l warren.coderpunch.io/kind=template`.
+4. Keep the namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
 
 - The file `NOTES.txt` gives the command of step 2 (section 4.8).
 - A later installation of warren deletes the Secrets and the network policies of pods that are gone (the reaper).
@@ -491,6 +491,7 @@ The design of specification 06 that this section uses:
 The chart cannot read a ConfigMap that it does not make. Thus the chart has the value `templates.rbac`.
 
 "The switch in the values" is the value `policies.templates.enabled`. It is false when the key is absent.
+The switch in the values is true only when `policies.templates` is a map and its key `enabled` has the boolean value `true`. Each other value gives false. Warren refuses a policy file whose `templates.enabled` is not a boolean.
 
 | Policy file | `templates.rbac` | Role rule for `configmaps` | Pod annotation |
 |---|---|---|---|
@@ -503,6 +504,7 @@ The chart cannot read a ConfigMap that it does not make. Thus the chart has the 
 
 - The rule is in the Role `<release>` of the sandbox namespace: the resource `configmaps` of the core API group, with the verbs `get`, `list`, `watch`, `create`, `update`, and `delete`.
 - The annotation is `warren.coderpunch.io/user-templates` in the pod template of the Deployment.
+- If `podAnnotations` has the key `warren.coderpunch.io/user-templates`, the value of the chart replaces it. The other keys of `podAnnotations` stay.
 - When the value of the annotation changes, Kubernetes makes a new warren pod. The new process reads the switch at its start, and the Role has the rule before the pod starts.
 - This restart closes the open terminals one time, with the close code 1012. The clients connect again. No other change of the policy file starts warren again (section 4.4).
 - With `existingPolicyConfigMap`, the administrator changes `templates.rbac` and the file in the same step. If only the file changes, warren writes that error record. The administrator then uses `kubectl rollout restart`.
@@ -644,7 +646,7 @@ The mechanism: `release.yml` calls the two check workflows as reusable workflows
 - A called workflow cannot get more permissions than the job that calls it. `ci.yml` and `e2e.yml` need only `contents: read`.
 - A `SKIP` line in the output does not fail `e2e.yml`. Specification 01 names the cases that can print `SKIP`. Thus a run with a `SKIP` line counts as a green run.
 - The nightly run and the manual start of `e2e.yml` stay. They find a problem before a person makes a tag. They are not a condition of `release.yml`.
-- The cluster checks and the end-to-end test take approximately one hour. A release thus takes that time. The job of `e2e.yml` has a time limit of 120 minutes (specification 01, section 7).
+- The cluster checks and the end-to-end test take approximately one hour. A release thus takes that time. The job of `e2e.yml` has a time limit. Specification 01, section 7, gives the value.
 - A subsequent specification that adds a cluster check or a case adds its time to the run. Specification 01, section 7, has the rule for the time limit.
 
 Why the nightly run is not the condition: a scheduled run tests only the last commit of the default branch at that time. A tag on a different commit has no nightly run.
@@ -769,9 +771,9 @@ The `extraVolumes` item of `full-a.yaml` is a ConfigMap volume for the flag `--o
 | RT7 | `limits.idleTimeout: 7d`. Then `limits.idleTimeout: 90`. Then `limits.startTimeout: 0`, `0s`, `0ms`, `0.0h`, and `0m0s`. Then the count and the DNS port 2147483648. Then a value name that the chart does not have. | Helm refuses each render with an error of the schema. |
 | RT8 | A list for `network.egressBlockedCIDRs` and `network.dnsPorts`, and a map with two keys for `network.dnsPodLabels`. Then empty lists. | The variables have the items with commas. The labels are in the sequence of the keys. With empty lists, the variables are absent. |
 | RT9 | `existingPolicyConfigMap` together with `policies`. Then the four rules of "Image reference" (section 4.2): `image.digest` together with `image.tag`; only `image.tag`; no image value; no image value and an empty annotation. For the first three renders, the test uses a copy of the chart with a digest in the annotation of `Chart.yaml`. | No ConfigMap. The volume of the pod names the given ConfigMap. The four image references are: the digest of the value and no tag; the tag of the value and no digest; the digest of the annotation; the tag `0.0.0-dev`. A render with `image.digest: abc` fails with an error of the schema. |
-| RT10 | `minimal.yaml`. Then `full-a.yaml`. | The Role `warren` has exactly the permissions of `kube.RequiredPermissions()` (section 4.1). The Role `warren-self` has only `get` on `pods`. The Deployment has the settings of the table of section 4.6: the strategy, the two times, the three probes with their numbers, the security context, the variables, and the mount paths. No mount has `subPath`. With `full-a.yaml`, the pod has the volume and the mount of `extraVolumes`, and the TLS variables. |
+| RT10 | `minimal.yaml`. Then `full-a.yaml`. | The Role `warren` has exactly the permissions of `kube.RequiredPermissions(false)` (section 4.1). The Role `warren-self` has only `get` on `pods`. The Deployment has the settings of the table of section 4.6: the strategy, the two times, the three probes with their numbers, the security context, the variables, and the mount paths. No mount has `subPath`. With `full-a.yaml`, the pod has the volume and the mount of `extraVolumes`, and the TLS variables. |
 | RT11 | Two renders with different `policies`. | The pod template is the same in the two renders. This shows that no checksum annotation exists (section 4.4). |
-| RT12 | The six rows of the table of section 4.9. The work of specification 06 adds this case. | The Role rule, the annotation, and the failure are as the table says. A change of the switch changes the pod template. A change of a different key of `policies` does not. |
+| RT12 | The six rows of the table of section 4.9. The work of specification 06 adds this case. | The Role rule, the annotation, and the failure are as the table says. A change of the switch changes the pod template. A change of a different key of `policies` does not. A key `warren.coderpunch.io/user-templates` in `podAnnotations` does not change the annotation, and the other keys of `podAnnotations` stay. |
 | RT13 | `policies` with the keys `defaults` and `policies`, two policies, the text value `"007"` in a variable of `env`, and the number `1000000` for `runAsUser`. | The test reads the key `policies.yaml` of the ConfigMap as YAML. The result is equal to the value. The text stays a text. The number has no exponent. `policy.Parse` accepts the content of the key. |
 | RT14 | `extraArgs` with `--log-level=debug` and the value `logLevel: info`. | The container has the argument, and the variable `WARREN_LOG_LEVEL` has the value `info`. The chart does not remove the variable (section 4.6). |
 | RT15 | The release name `1234` in the namespace `5678`, with the text values `sandboxNamespace.name: "null"`, `connectionKey.existingSecret.name: "0x10"`, `tls.existingSecret: "123"`, `existingPolicyConfigMap: "true"`, and `priorityClassName: "1e3"`, and the two `metrics` switches. This case does not use the release name `warren`. | The schema check passes. Each name, each namespace, and the label `app.kubernetes.io/instance` have the text of the values. The Role and the RoleBinding of the sandbox namespace are in the namespace `null`, not in the release namespace (section 4.1). |
@@ -821,7 +823,7 @@ The requirements change: `run.sh` needs Helm on the host. The `kubectl` commands
 
 For each check, `run.sh` does these steps. They replace the function `deploy` and the `sed` command:
 
-1. Delete all pods and all volumes in the namespace `warren-sandboxes`, as at this time.
+1. Delete all pods and all volumes, and the ConfigMaps with the label `warren.coderpunch.io/kind=template`, in the namespace `warren-sandboxes`. Specification 06, section 8, added the ConfigMaps.
 2. Make the namespace `warren-system` if it is absent.
 3. Make the ConfigMap `warren-test-policies` from the file `policies.yaml`, with `kubectl apply`. Apply `key.yaml`.
 4. Run `helm upgrade --install warren ../../deploy/helm/warren --namespace warren-system -f values.yaml`, with the values of the check from the table below.
@@ -834,8 +836,10 @@ For each check, `run.sh` does these steps. They replace the function `deploy` an
 | `storage` | None |
 | `isolation` | `--set limits.maxSandboxesPerUser=10` and `--set 'network.egressBlockedCIDRs={203.0.113.20/32}'`. The address is the constant `PUBLIC_BLOCKED` of `isolation.py`. |
 | `chart` | `-f values-chart.yaml` |
+| `lifetime` | None (specification 04) |
+| `templates` | `--set templates.rbac=true` (specification 06, section 10.1) |
 
-`run.sh` with no argument does the four checks in the sequence `isolation`, `storage`, `lifecycle`, `chart`.
+`run.sh` with no argument does the checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`. Specifications 04 and 06 added `lifetime` and `templates`.
 
 Changes of the check programs:
 
@@ -861,7 +865,7 @@ Rule for a check of a different specification that needs one more policy:
 
 ### 7.4 The check `chart`
 
-The program `test/cluster/chart.py` tests the parts of the chart that the three other checks do not use: the value `policies`, the network policy of warren, `helm upgrade`, and `helm uninstall`.
+The program `test/cluster/chart.py` tests the parts of the chart that the other checks of section 7.3 do not use: the value `policies`, the network policy of warren, `helm upgrade`, and `helm uninstall`.
 It prints `PASS` and `FAIL` lines as the other checks do. It runs Helm on the host with the kubeconfig file of `run.sh`.
 
 The file `values-chart.yaml` sets `existingPolicyConfigMap` to the empty text. It sets `policies` to one policy: `personal`, scope `user`, with persistent storage.
@@ -875,10 +879,11 @@ The test pods use the Open Terminal image that `run.sh` puts into the cluster. T
 | 2 | Control, with no network policy. Each pod sends the template list call with the connection key to the Service `warren`, port 8080. Each pod sends `GET /metrics` to the address of the warren pod, port 9090. The program gets the version of the build with `docker run --rm warren:dev --version`. | Each call gets the status 200. This shows that a later failure comes from the network policy. The reply of `/metrics` has the line `warren_build_info` with the version of the build and the value 1. The log of warren has the record `listen` with the same text in the field `version`. |
 | 3 | From the host, start a sandbox of `alice` and open a terminal WebSocket, as `lifecycle.py` does. Write a file. Record the UID of the sandbox pod. | The terminal is open. A volume of `alice` exists. |
 | 4 | Run `helm upgrade` with a second policy `added` in `policies`. | The name of the warren pod does not change. The terminal of step 3 stays open: a command gets its output. In a maximum of 4 minutes, the template list has the policy `added`. |
-| 5 | Run `helm upgrade --wait` with one new annotation in `podAnnotations`. Then open a new terminal WebSocket of `alice`, and keep it open until step 9. | A new warren pod replaces the old pod: the name of the warren pod changes, and the rollout completes. The WebSocket of step 3 gets the close code 1012. The new WebSocket opens, and the file of step 3 exists. The sandbox pod of `alice` has the UID of step 3. Thus the rollout stopped no sandbox. |
+| 5 | Run `helm upgrade --wait` with one new annotation in `podAnnotations`. Then open a new terminal WebSocket of `alice`, and keep it open until step 8a. | A new warren pod replaces the old pod: the name of the warren pod changes, and the rollout completes. The WebSocket of step 3 gets the close code 1012. The new WebSocket opens, and the file of step 3 exists. The sandbox pod of `alice` has the UID of step 3. Thus the rollout stopped no sandbox. |
 | 6 | Run `helm upgrade` with `networkPolicy.enabled=true`. The `openWebUI` selectors name the namespace `wclient` (label `kubernetes.io/metadata.name`) and the label `app: client`. `metrics.allowFrom` has one peer: the namespace `wclient` and the label `app: scraper`. | The name of the warren pod does not change. The NetworkPolicy `warren` exists. |
 | 7 | Each pod of step 1 connects to the ports 8080 and 9090 again. The program tries for a maximum of 60 seconds, because a network plugin can apply a policy with a delay. | `client` in `wclient`: 8080 gets the status 200, and 9090 gets no connection. `scraper`: 9090 gets the status 200, and 8080 gets no connection. `other`: no connection to the two ports. The pod in `wother`: no connection to port 8080. |
 | 8 | Wait 60 seconds. | The warren pod is ready, and its restart count is 0. The probes of the kubelet pass with the policy. |
+| 8a | Run `helm upgrade --wait` with `policies.templates.enabled: true`. Then open a new terminal WebSocket of `alice`, and keep it open until step 9. | A new warren pod replaces the old pod, and the rollout completes. The pod annotation `warren.coderpunch.io/user-templates` is `"true"`. The Role `warren` of the sandbox namespace has the rule for `configmaps` with the six verbs of section 4.9. The status call gives a JSON number in `max_cpu`, and `network_profiles` is `internet` and `none`. The template list has `personal` and `added`. The WebSocket of step 5 gets the close code 1012. The new WebSocket opens, and the file of step 3 exists. The sandbox pod of `alice` has the UID of step 3. No warren pod restarted. |
 | 9 | Run `helm uninstall warren`. Record the UID of the namespace `warren-sandboxes`. | The namespace `warren-sandboxes` exists. The volume of `alice` exists. The Role `warren` in that namespace is gone. The sandbox pod of `alice` exists and has the UID of step 3: the removal stops no sandbox (section 4.3). |
 | 10 | Run `helm upgrade --install` with the same release name and the values of step 1. | The installation is successful. Helm takes the kept namespace back: the namespace has the UID of step 9 and the annotation `meta.helm.sh/release-name: warren`. Warren becomes ready. The volume of `alice` exists. |
 | 11 | Run `helm uninstall warren` again. Then run the command of step 2 of the removal procedure (section 4.3). | The namespace `warren-sandboxes` has no pod with the label `app.kubernetes.io/managed-by=warren`. The volume of `alice` exists. |
@@ -887,16 +892,17 @@ The test pods use the Open Terminal image that `run.sh` puts into the cluster. T
 
 The values of each Helm command:
 
-- Each `helm upgrade` of steps 4 to 6 gives the files `values.yaml` and `values-chart.yaml`, and all values of the steps before it.
+- Each `helm upgrade` of steps 4 to 6 and of step 8a gives the files `values.yaml` and `values-chart.yaml`, and all values of the steps before it.
+- Thus the command of step 8a gives the values of steps 4 to 6 and the value `policies.templates.enabled: true`.
 - Thus step 5 keeps the policy `added`. Step 6 keeps that policy and the annotation of step 5.
 - The cause: Helm uses the default of the chart for each value that a command does not give (section 4.4).
 - Without the name of the key Secret, the command of step 4 fails with the message of section 4.5.
 - Without the annotation of step 5, step 6 changes the pod template, and the name of the warren pod changes.
 - The commands of steps 10 and 12 give only the two files.
 
-The network policy check is steps 2, 6, 7, and 8. The upgrade check is steps 3 and 4. The rollout check is step 5. The removal check is steps 9 to 12.
+The network policy check is steps 2, 6, 7, and 8. The upgrade check is steps 3 and 4. The rollout check is step 5. The switch check is step 8a. The removal check is steps 9 to 12.
 After the check `chart`, the cluster has no release of warren. The next check installs warren again (section 7.3).
-The work of specification 06 adds one step: `helm upgrade` with `policies.templates.enabled: true` gives a new warren pod, and the function is on (section 4.9).
+Step 8a is the step of specification 06 (section 4.9). Its number keeps the numbers of the other steps. The new WebSocket of step 8a keeps the sandbox in use until step 9, because the idle time of `values.yaml` is 90 seconds.
 
 ## 8. Documentation
 
@@ -912,7 +918,7 @@ New document `docs/install.md`. It refers to the checklist of `threat-model.md`,
 | Connection in Open WebUI | The URL, the key, the authentication type `bearer`, and the step that gives the connection the type `orchestrator` (section 4.8). |
 | Upgrade | `helm upgrade` with the complete values file and with `--wait` and `--timeout`. The option `--rollback-on-failure`. The effects of two processes in a rollout (section 4.6, T1 to T5). The log of warren after each change of the policy file (section 4.4). |
 | Return to a previous version | Refer to "Return to a previous version" below the table. |
-| Removal | The three steps of section 4.3, the objects that stay, and the results of a subsequent installation. |
+| Removal | The four steps of section 4.3, the objects that stay, and the results of a subsequent installation. |
 | Reference | The flag `--version`, and the metric `warren_build_info` (section 5). |
 
 The commands that examine the signatures. The document gives them in this form, and it names the cosign version that the release workflow uses:
@@ -993,8 +999,8 @@ Return to a previous version:
 | O6 | Not decided: the result when only one of the two `openWebUI` selectors has an entry. Option (a): accept it. Only a pod selector means pods in the release namespace. Only a namespace selector means all pods of those namespaces. Consequence: the configuration is short. But a namespace selector alone permits each pod in the namespace of Open WebUI. Option (b): the chart fails unless the two selectors have an entry. Consequence: the rule always names the namespace and the pods. An installation with Open WebUI in the release namespace must give the namespace label. Option (c): the chart fails only when the pod selector has no entry. Consequence: an administrator cannot permit all pods of a namespace. Recommendation: option (b), because it permits the smallest set of pods and has no meaning that an administrator must know. The text of section 4.7 uses option (b) until the owner decides. |
 | O7 | Not decided: the notice to open connections when two warren processes operate in a rollout (specification 04, section 3.7.5). This is the same decision as open item O4 of specification 04. Option (a): only the process that decides a stop gives the notice. Consequence: no more work. But in a rollout, a client can get the close code 1011 for a stop that warren decided. Options (b) and (c) together: the process that decides writes the reason in an annotation on the pod. Each process closes its own connections when it sees the annotation or the deletion time of the pod. Consequence: each stop that is not an idle stop has one more write. A client of a different process also gets the notice with the cause. A limit stays. The process that decides does not wait for the leases of a different process. If the sandbox closes or breaks a connection before the pod cache of the holder shows the stop, that client gets the code of the sandbox or the code 1011 (specification 04, section 3.7.5). Recommendation: options (b) and (c) together, because the decision of 2026-11-29 is a notice before every stop. The chart is the same in all options. The text of section 4.6 uses options (b) and (c) until the owner decides. |
 | O8 | Not decided: a scheduled reset in progress when warren stops (specification 05, section 4.3.5). This is the same decision as open item O5 of specification 05. Option 1: warren waits for the resets in progress, a maximum of 45 seconds. The grace period of the pod is 60 seconds. Consequence: a stop of warren can take 25 seconds more. A reset in progress completes. Option 2: no wait. Specification 05 states that such a reset has the result of a delete (`policies.md`, section 10). Consequence: the grace period stays 30 seconds. A rollout during a reset can remove a maximum of 4 sandboxes from the instance list. Option 3: the two together. Consequence: the loss is possible only for a process that stops with no warning. The requirement text is true. Recommendation: option 3, because it keeps the records of the users in the usual stop and states the true result for the other stop. The text of section 4.6 uses option 3 until the owner decides. |
-| O9 | Not decided: a change of the switch `templates.enabled` in a policy file that warren reads again (specification 06, section 4.1). This is the same decision as open item O8 of specification 06. Option (a): warren reads the switch only at its start. The chart starts warren again when the switch changes (section 4.9). Consequence: a change of the switch closes the open terminals one time. The permission check at the start stays the only check. Option (b): warren always makes the template store and examines the permission at each read of the file. Consequence: the chart needs no restart and no annotation. But warren needs rules for a permission that is absent while it operates. Recommendation: option (a), because the function and the Role change together and a wrong Role cannot replace a warren that operates. The text of sections 4.4 and 4.9 uses option (a) until the owner decides. |
-| O10 | Not decided: when warren is ready with more than one runtime class (specification 07, section 5.2.6). This is the same decision as open item O14 of specification 07 and open item O14 of specification 06. Option 1: ready when one class or more has the proof. Consequence: policies of the other classes continue when the Kata nodes do not operate. After a rollout, requests for a class with no proof get the status 503 or the code 1013. This condition stops when the test of that class ends. Option 2: ready only after each class had its first test. Consequence: no such time occurs after a rollout. But one class whose test is not possible delays each rollout, also for the other classes. Recommendation: option 1, because a fault of one runtime must not stop the sandboxes of a different runtime. The text of section 4.6 uses option 1 until the owner decides. |
+| O9 | Decided on 2026-12-04 (the recommended option): a change of the switch `templates.enabled` in a policy file that warren reads again (specification 06, section 4.1). This is the same decision as open item O8 of specification 06. Option (a): warren reads the switch only at its start. The chart starts warren again when the switch changes (section 4.9). Consequence: a change of the switch closes the open terminals one time. The permission check at the start stays the only check. Option (b): warren always makes the template store and examines the permission at each read of the file. Consequence: the chart needs no restart and no annotation. But warren needs rules for a permission that is absent while it operates. Recommendation: option (a), because the function and the Role change together and a wrong Role cannot replace a warren that operates. The text of sections 4.4 and 4.9 uses option (a). |
+| O10 | Decided on 2026-12-04 (the recommended option): when warren is ready with more than one runtime class (specification 07, section 5.2.6). This is the same decision as open item O14 of specification 07 and open item O14 of specification 06. Option 1: ready when one class or more has the proof. Consequence: policies of the other classes continue when the Kata nodes do not operate. After a rollout, requests for a class with no proof get the status 503 or the code 1013. This condition stops when the test of that class ends. Option 2: ready only after each class had its first test. Consequence: no such time occurs after a rollout. But one class whose test is not possible delays each rollout, also for the other classes. Recommendation: option 1, because a fault of one runtime must not stop the sandboxes of a different runtime. The text of section 4.6 uses option 1. |
 | O11 | Not decided: a value of the chart for the text of the connection key (`connectionKey.value`). Option (a): the chart has no such value, and the administrator always makes the key Secret. Consequence: the key is never in a values file or in the release data of Helm. The installation has one more command. The cluster checks make the Secret with `key.yaml`. Option (b): the chart keeps the value and makes the Secret `<release>-key` from it. Consequence: an installation needs one command. But the key is also in the values file and in each revision of the release data. The chart then needs three rules. It fails when the value and `connectionKey.existingSecret.name` are set together. The schema accepts only one line of 32 or more visible ASCII characters with no `#` at the start. The document `install.md` says where Helm keeps the value. Recommendation: option (a), because the trust model permits the key only for Open WebUI and for warren. A value that is only for a test is also against the rule of 2026-11-29. The text of sections 4.1, 4.2, 4.5, 7.2, and 7.3 uses option (a) until the owner decides. |
 | O12 | Not decided: the sandboxes that operate when a person removes the release. Option (a): the chart deletes nothing. The installation document and `NOTES.txt` give the command that stops the sandboxes. Consequence: no object with user data goes away without a command of the administrator. If the administrator does not run the command, the sandboxes operate with no idle stop until a person deletes them. Option (b): a hook of the chart deletes the sandbox pods before the removal. Consequence: no sandbox operates with no warren. But the hook needs a Job with an image and a permission to delete pods. A hook that fails stops the removal. A tool that uses `helm template` runs no hook. Recommendation: option (a), because the chart then needs no new part with a permission in the sandbox namespace. A removal before a new installation also loses no file that is not on a volume. The text of sections 4.3, 4.8, 7.4, and 8.1 uses option (a) until the owner decides. |
 | O13 | Not decided: the strategy of the Deployment. Option (a): `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`. Consequence: the old pod serves until the new pod is ready. A new pod that cannot start stops nothing. Two processes operate for a short time, with the effects T1 to T5 of section 4.6. Option (b): `Recreate`. Consequence: two processes never operate together. The notice of open item O7 needs no second process. But each upgrade has a time with no warren. A new pod that cannot start leaves the cluster with no warren and no reaper until a person corrects it. Recommendation: option (a), because a new version with a fault must not stop a warren that operates. The sandboxes also need the reaper for their idle stop and their network policies. The text of section 4.6 uses option (a) until the owner decides. |
@@ -1002,6 +1008,8 @@ Return to a previous version:
 | O15 | Not decided: a signature for the chart. The decision of 2026-11-28 names the signature of the image. Option (a): only the image has a signature. Consequence: an administrator cannot examine the chart. The chart gives the image digest and the Role of warren. Option (b): the release also signs the digest of the chart with cosign and the identity of the workflow. The installation document gives the command. Consequence: the job `chart` gets the permission `id-token: write`. An administrator can examine the two packages. Recommendation: option (b), because the administrator installs the chart, and a changed chart can name a different image and more permissions. The text of sections 6.1, 6.3, and 8.1 uses option (b) until the owner decides. |
 | O16 | Not decided: which commits and which persons can make a release. Option (a): the job `conditions` fails when the commit of the tag is not in the history of the default branch. A tag ruleset of the repository limits the tags `v*` (condition P5). Consequence: a person makes the ruleset one time. A tag on a different branch makes no release. Option (b): no check and no ruleset. Consequence: each person with write permission can release each commit, also a commit with a changed `release.yml`. Option (c): option (a) with one more rule. The jobs with a write permission also need the approval of a second person (a deployment environment of GitHub). Consequence: each release waits for a second person. A project with one maintainer cannot use it. Recommendation: option (a), because it stops a release of a commit that is not on the default branch and needs no second person. The text of sections 6.1 and 6.3 uses option (a) until the owner decides. |
 | O17 | Not decided: a part of the installation document about the return to a previous version. Option (a): the document has the part, with the rules of section 8.1. Each subsequent specification adds its results. Consequence: the project must keep more text correct. An administrator knows the results before a rollback. Option (b): the document has no such part. It says that the project supports only an upgrade to a newer version. Consequence: the document has less text. An administrator who goes back gets results that no document gives, for example a warren that does not start with the policy file. Recommendation: option (a), because a rollback is the usual answer to an upgrade with a fault. Its results for the policy file are also not clear from the commands. The text of section 8.1 uses option (a) until the owner decides. |
+
+The status of this document records the approval of 2026-12-04: the work uses the recommended option of each open item of this table. Rows O9 and O10 have the form "Decided on 2026-12-04", because open items O8 and O14 of specification 06 and open item O14 of specification 07 are the same decisions. The other rows keep their text of 2026-12-04.
 
 ## 10. Acceptance
 
@@ -1017,7 +1025,7 @@ Return to a previous version:
 10. A computer with no GitHub account and no credential can get the image and the chart of a release.
 11. A `helm upgrade` that changes the pod template makes a new warren pod and stops no sandbox. The open terminals get the close code 1012.
 12. With only `image.tag` set, the image reference of the pod has that tag and no digest.
-13. The Role of the chart in the sandbox namespace has exactly the permissions of `kube.RequiredPermissions()`. The chart makes no Secret and no ClusterRole.
+13. The Role of the chart in the sandbox namespace has exactly the permissions of `kube.RequiredPermissions(templates)`. The value of `templates` is `true` only in the rows of the table of section 4.9 that have the Role rule for `configmaps`. The chart makes no Secret and no ClusterRole.
 14. The row about the subchart in `feature-parity.md`, section 5, does not have the words "Not in the code at this time". The first row of `feature-parity.md`, section 14, and protection 4 of `protocol.md`, section 9.5, also do not have these words for the network policy of warren.
 15. A tag that is not `v` and three numbers, for example `v1.2.3-rc.1`, publishes nothing.
 

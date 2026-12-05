@@ -1,6 +1,6 @@
 # Specification 06: templates that a user makes in Open WebUI
 
-Status: approved. The owner decided on 2026-11-28 that warren gets this function. Open items O1, O4, O5, and O6 of section 13 record the decisions of that date. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 13, except open item O25, which is not decided. The code follows the text of sections 5.4 and 5.5 as it is, with no change of the API for O25.
+Status: approved. The owner decided on 2026-11-28 that warren gets this function. Open items O1, O4, O5, and O6 of section 13 record the decisions of that date. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 13 of that date (O7 to O24). Open items O25 to O28 were found later and are not decided. The code follows the text of sections 5.4 and 5.5 as it is, with no change of the API for O25. For O26 to O28, the code uses the option that each item names.
 Phases 1 to 3 of section 11 are implemented. Phase 4 is implemented in part: the cluster check `templates` (section 10.1), cases E80 to E86 (section 10.2), the facts of open item O3, and the documents of section 12, with `docs/templates.md`. No person and no workflow ran the cluster check `templates` and cases E80 to E86 yet.
 The answers to questions Q1 and Q2 of specification 01 are source predictions only (`protocol.md`, sections 3.3 and 9.5). The work used them, because open item O3 says that they do not change the design. The first green run of `e2e.yml` must confirm them.
 The work uses what exists before specification 07: one test of the network plugin, and no count of start failures (`docs/specs/README.md`, section 1).
@@ -15,7 +15,7 @@ It uses the chart design of specification 02, section 4.9, and the notice of spe
 ## 1. Purpose
 
 In the enterprise orchestrator, a user makes and changes a terminal in the Open WebUI user interface (`feature-parity.md`, section 9).
-In warren, only an administrator defines policies, in a file. The make call of Open WebUI gets the status 403 (`internal/api/api.go`, `readOnly`). A change call or a delete call gets the status 403 for the ID of a policy, and the status 404 for each other ID (`serveTemplate`).
+Before this work, only an administrator defined policies, in a file. The make call of Open WebUI got the status 403. A change call or a delete call got the status 403 for the ID of a policy, and the status 404 for each other ID. With the function off, these replies stay (R1). The functions are `createTemplate`, `changeTemplate`, and `deleteTemplate` in `internal/api/api.go`, with the text `textReadOnly`.
 
 The public documentation gives these facts (`docs.openwebui.com/features/open-terminal/terminals/orchestration/` and its page `creating-terminals`, read on 2026-11-28). The current documentation uses the word "machine" for a terminal.
 
@@ -28,6 +28,8 @@ The public documentation gives these facts (`docs.openwebui.com/features/open-te
 - The server settings are the maximum CPU, memory, and storage, a list of image patterns, and named network profiles. An empty image list permits each image.
 - A terminal can have its own idle time, maximum lifetime, and reset schedule. An administrator sets them in the interface of the orchestrator, not in the dialog of Open WebUI.
 
+The public documentation does not describe Open WebUI 0.13.4 in each point. Open WebUI 0.13.4 refuses a share for all users (`principal_id` `*`) with the status 400 and the text "Public terminal sharing is not allowed" (`routers/templates.py:132-138`, `protocol.md`, sections 9.5 and 10.4). Thus in that version a terminal cannot be public.
+
 This work adds templates that Open WebUI makes with the management API. An administrator sets the limits for them in the policy file.
 The file policies stay. They stay read-only.
 
@@ -36,7 +38,7 @@ The file policies stay. They stay read-only.
 | Word | Meaning |
 |---|---|
 | Terminal | The word of Open WebUI for a template. This document uses it only for a fact about Open WebUI, and in a text that a person reads in Open WebUI. |
-| File policy | A policy of the policy file. It is the only type that exists at this time. |
+| File policy | A policy of the policy file. Before this work, it was the only type. |
 | User template | A template that Open WebUI made with the management API. Warren keeps it in a ConfigMap. |
 | Template rules | The key `templates` of the policy file. It says what a user template can have. |
 | Template cache | The copy of the ConfigMaps of the user templates that warren has in memory (section 7.2). |
@@ -103,9 +105,9 @@ templates:
 | Key | Default | Function |
 |---|---|---|
 | `enabled` | `false` | Turns the function on. Warren reads this key only at its start (section 4.1). |
-| `maxTemplates` | `100` | The maximum number of user templates. |
+| `maxTemplates` | `100` | The maximum number of user templates. A whole number from 1 to 2147483647. |
 | `scopes` | `[user, chat, shared]` | The scopes that a user template can have. `model` is possible, and it is not in the default: Open WebUI does not examine each model ID (`protocol.md`, section 6.1). |
-| `limits.cpu`, `limits.memory`, `limits.storage` | The default limits of a policy (`policies.md`, section 6), and `1Gi` for storage | The maximum of the CPU limit, the memory limit, and the storage size of a user template. The maximum applies also to a field that the user does not set (section 6). The parser examines `limits.cpu` as it examines a CPU value of a policy. Thus the maximum of specification 03, section 3.1, applies to it: `1000000`. |
+| `limits.cpu`, `limits.memory`, `limits.storage` | The default limits of a policy (`policies.md`, section 6), and `1Gi` for storage | The maximum of the CPU limit, the memory limit, and the storage size of a user template. The maximum applies also to a field that the user does not set (section 6). The parser examines `limits.cpu` as it examines a CPU value of a policy. Thus the maximum of specification 03, section 3.1, applies to it: `1000000`. The parser examines `limits.memory` as a memory limit of a policy, and `limits.storage` as a storage size of a policy. Thus the minimums of section 6 apply also to `limits`: `1m` (0.001) for CPU, `16Mi` for memory, and `1Mi` for storage. A size is a whole number of bytes, with a maximum of `1Ei`. Each maximum then permits a minimum value of section 6. |
 | `allowedImages` | Empty | Patterns for the images that a user template can set. Empty means that a user template cannot set an image. This is different from the orchestrator, where an empty list permits each image. |
 | `networkProfiles` | `internet` and `none` | Names with network settings. A value has the keys of `network` (`policies.md`, section 14). A file that sets this key gives all names: the two default names are then not there unless the file has them. A maximum of 32 names. |
 | `defaultNetworkProfile` | `internet` | The profile of a user template that sets none. It must be a name of `networkProfiles`. The key is necessary when `defaults.network` has `egress: none` (open item O18). |
@@ -123,7 +125,7 @@ Rules for `base`:
 - The limit for `ephemeral-storage` comes from `defaults.resources.limits`, or it is the default of a policy. `limits` has no value for it.
 - The parser examines `base` as it examines `defaults` (`Spec.validate`). Then it examines the merge of `defaults` and `base` in the same way.
 - Thus a reserved name in `base.env` is an error of the file. `defaults.env` and `base.env` together have a maximum of 64 names.
-- An error of `base`, or of the merge, has the line of the key `base`.
+- An error of one key in `base` has the line of that key, as in `defaults`. The errors for `resources.limits` and `storage.type`, an error of `Spec.validate` for `base`, and an error of the merge have the line of the key `base`.
 
 Rules for the variables of `defaults` and `base`:
 
@@ -161,9 +163,12 @@ Other rules:
 
 - A pattern of `allowedImages` is the complete image reference. The character `*` agrees with each sequence of characters, also `/` and `:`. No other character is special.
 - A pattern has a maximum of 512 bytes. It has only the characters of an image reference (`imagePattern` in `internal/policy/policy.go`) and `*`.
-- A pattern must have a `/`, and the part before the first `/` must have no `*`. Thus the registry host of each permitted image is exact. Open item O22 applies.
+- A pattern must have a `/`, and the part before the first `/` must have no `*`. Thus the first part of each permitted image is exact. Open item O22 applies.
+- Warren does not examine if the first part is a registry host. The container runtime reads a first part with no `.`, no `:`, and not `localhost` as a namespace on Docker Hub. Example: the pattern `registry/terminals/*` permits the image `registry/terminals/app:1`, and the runtime pulls that image from the namespace `registry` on Docker Hub. Open item O26 applies.
 - Warren compares the pattern and the image as texts. It adds no default registry and no default tag.
 - The parser applies the strict rules of `policies.md`, section 3, to the new key.
+- An empty list for `scopes`, `allowedImages`, or `base.lockedEnv`, and an empty mapping for `networkProfiles`, are errors of the file. Remove the key to use the default. Thus a file cannot write the default of `allowedImages` as `[]`.
+- A scope that occurs two times in `scopes`, and a name that occurs two times in `lockedEnv`, are errors of the file. A pattern that occurs two times in `allowedImages` is permitted.
 - The parser examines `templates` also when `enabled` is `false`. A file with an error in this key is not valid.
 - The key `policies` stays necessary, with a minimum of one policy, also with `enabled: true`. This is the rule of this time (`newSet`). Open item O17 applies.
 - A file that has the key `templates` and `egress: none` in `defaults.network` must set `defaultNetworkProfile`. If not, the file is not valid.
@@ -184,8 +189,9 @@ Warren reads `templates.enabled` one time, at its start. Open item O8 applies.
 
 A file that warren reads again can have a different value of `enabled`:
 
-- The function does not change. Warren keeps all template rules that it had before that read.
-- The file policies and the `defaults` of the new file apply.
+- The function does not change. Warren keeps all template rules that it had before that read. These rules include the `defaults` of the file of that time (`policy.TemplateRules`, section 7.2).
+- Thus the policies of the user templates do not change at that read.
+- The file policies of the new file apply, with the `defaults` of the new file.
 - Warren writes one log record with the level error for each such read. The text is: "templates.enabled changed in the policy file. Start warren again to apply the change."
 - The chart starts warren again when the switch changes in its values (specification 02, section 4.9).
 
@@ -220,6 +226,8 @@ The body of a make call and of a change call has a maximum of 256 KiB (the new c
 The limit of 64 KiB of the instance operations is too small: a JSON escape can make a variable of 32 KiB longer than 64 KiB.
 The words "the template cache is not complete" refer to the condition of section 7.6.
 
+With the function on, a method that a template path does not have gets the status 405 with the text "Method not allowed". The header `Allow` is `GET, POST` for `/api/v1/terminals/templates`. It is `GET, PATCH, DELETE` for `/api/v1/terminals/templates/{id}`, for each ID. With the function off, these replies are the replies of warren before this work (R1).
+
 ### 5.1 Status call
 
 `GET /api/v1/terminals/status`, with the function on. The handler reads the template rules through `Templates.Rules()` (section 7.3).
@@ -227,7 +235,7 @@ The words "the template cache is not complete" refer to the condition of section
 | Field | Value | Form |
 |---|---|---|
 | `allowed_images` | The patterns of `allowedImages`, with commas | String. The Open WebUI user interface ignores an item that contains `*`. |
-| `max_cpu` | `limits.cpu` | JSON number. The field has the Go type `*string` at this time: change it. The dialog of Open WebUI 0.13.4 accepts a number or a string (`Number(max)`, `protocol.md`, section 4.6). |
+| `max_cpu` | `limits.cpu` | JSON number. Before this work, the field had the Go type `*string`. Now it has the type `*json.Number`. The dialog of Open WebUI 0.13.4 accepts a number or a string (`Number(max)`, `protocol.md`, section 4.6). |
 | `max_memory`, `max_storage` | `limits.memory`, `limits.storage` | String, for example `4Gi` |
 | `network_profiles` | The names of `networkProfiles`, in the order of the names | List of strings |
 
@@ -295,6 +303,7 @@ Warren examines the conditions in the sequence of the table.
 | A value of the result is not valid (section 6) | 422 |
 | The scope of the result is different, and the template has an object | 409 |
 | The ConfigMap changed after warren read it (a conflict of the resource version) | 409. The person sends the change again. |
+| Kubernetes reports that the ConfigMap does not exist. It went away after warren read the cache. | 404, with the text "Template not found" |
 | Kubernetes refuses the write for a different cause | 502, with a fixed text |
 | Success | 200 with the complete template: `{"id": ..., "data": {...}}` with the stored data |
 
@@ -335,7 +344,8 @@ Warren examines the conditions in the sequence of the table.
 | The function is off, and no file policy has the ID | 404 |
 | The template cache, the pod cache, or the volume cache is not complete | 503 with `Retry-After: 5` |
 | No template has the ID | 404 |
-| Kubernetes refuses the write of step 1 | 502, with a fixed text. For a conflict of the resource version, warren reads the ConfigMap again and tries one more time. |
+| Kubernetes reports in step 1 that the ConfigMap does not exist: at the write, or at the second read after a conflict of the resource version. It went away after warren read the cache. | 404, with the text "Template not found" |
+| Kubernetes refuses the write of step 1 for a different cause | 502, with a fixed text. For a conflict of the resource version, warren reads the ConfigMap again from the API server, and not from the cache: the cache can have the old version. Then it tries one more time. If that read finds the annotation, warren writes nothing, and the call continues as a second delete call. A second conflict gets the status 502. |
 | Step 2 is complete in 60 seconds: no pod and no volume has the label, and no start is in progress | 200 with `{"id": ..., "deleted": true}` |
 | Step 2 is not complete after 60 seconds | 200 with `{"id": ..., "deleted": false, "pending": true}` |
 
@@ -370,7 +380,8 @@ Why the status is 200 when step 2 is not complete:
 - The two fields are in the list, in the read of one template, and in the success reply of a make call and of a change call.
 - The two fields are not a part of the stored data. A write call ignores them (section 6).
 - A file policy does not show `env`, as at this time.
-- The maximum size of the list is approximately `maxTemplates` times 33 KiB. That is 3.3 MiB with the default of 100 templates. Open item O21 applies.
+- The limit of 32 KiB for the variables counts the bytes before the JSON encoding (section 6). The JSON encoding of a reply writes each control character except `\b`, `\t`, `\n`, `\f`, and `\r`, and also `<`, `>`, `&`, U+2028, and U+2029, as 6 bytes. Thus the variables of one template can have approximately 192 KiB in a reply.
+- The maximum size of the list is approximately `maxTemplates` times 200 KiB. That is approximately 20 MiB with the default of 100 templates. Open items O21 and O28 apply.
 
 The read of one template, `GET /api/v1/terminals/templates/{id}`:
 
@@ -384,6 +395,7 @@ The read of one template, `GET /api/v1/terminals/templates/{id}`:
 Before the template cache is complete:
 
 - The template list gets the status 503 with `Retry-After: 5`. A list with no user templates is wrong in that time.
+- Open WebUI 0.13.4 writes a warning for that reply. Its terminal list then has no terminal of the warren connection, also no file policy, and it has the status 200 (`utils/terminals.py:167-171`, `protocol.md`, section 4.6). Thus in that time a user sees no terminal of warren. The status 503 stays correct: a list from warren with no user templates is wrong in that time.
 - The read of a file policy answers as at this time. The source looks in the file first.
 - Each call for an ID that is not a file policy gets the status 503. Open WebUI reads a template for each user request, and a "not found" reply is wrong in that time.
 - Each instance call gets the status 503, also for a file policy. `Manager.Synced` includes the template cache (section 7.6).
@@ -465,8 +477,10 @@ Each record has `"log":"audit"`, as the records of the sandboxes and the volumes
 | `template changed` | A change call is successful. | The fields of `template created`, and `changed`: the names of the fields that have a new value. |
 | `template delete started` | A delete call writes the annotation of step 1 (section 5.4). | `template`. `pods` and `volumes`: the first two numbers of `TemplateObjects` (section 7.7). The handler reads them after `MarkDeleting` and before `DeleteTemplate`. |
 | `template deleted` | The reaper deletes the ConfigMap (section 7.7). | `template`. |
-| `template write refused` | A write call gets a status of 400 or more, after the checks of the first paragraph of section 5. | `template`: the ID, only if it has the form of section 5.2. `operation`: `create`, `change`, or `delete`. `status`. `field`: the field name, for the status 422 of a field. The value is `id` for the ID error of the make call. |
+| `template write refused` | With the function on, a write call gets a status of 400 or more, after the checks of the first paragraph of section 5. | `template`: the ID, only if it has the form of section 5.2. `operation`: `create`, `change`, or `delete`. `status`. `field`: the field name, for the status 422 of a field. The value is `id` for the ID error of the make call. |
 
+- The record `template write refused` has the level warning. The other four records have the level info.
+- With the function off, warren writes no record of this table. The replies are the replies of warren before this work (R1).
 - No record has the name of the template, the text of the image, or the value of a variable. A user selects these texts.
 - A name of a variable is in a record only after the checks of its form and its length (section 6).
 - The access record of each request stays as it is (`internal/server/server.go`). It has the request ID.
@@ -489,8 +503,12 @@ Each record has `"log":"audit"`, as the records of the sandboxes and the volumes
 These rules are the rules of `Policy.Validate` for a file policy, and the limits of the template rules. Thus each policy that `Rules.Policy` returns with no violation passes `Policy.Validate`.
 
 - The name rule is the rule of a file policy (`Policy.Validate`). Warren refuses a name with white space at an end. It does not remove the white space.
+- In a make call, a name that is absent or `null` is the empty name. In a change call, the value `null` gives the empty name. The empty name violates the name rule, with the text of the name rule of section 5.6, and not the text of a wrong type. Stored data with the empty name is held (section 7.2).
 - Warren does not compare the name with the names of other templates and policies. Open item O24 applies.
 - A size is a quantity of Kubernetes with the rules of `policies.md`, section 6. It is a whole number of bytes, with a maximum of `1Ei`, and not in the exponent form.
+- A size has no sign: its first character is a digit.
+- Warren examines a size in this sequence: the form (a digit first, and not the exponent form), the maximum, a whole number of bytes, and the minimum. The first check that fails gives the violation. The check of the form and the check of a whole number of bytes give the text of the form of section 5.6. The maximum and the minimum give the text of the range.
+- A size that is not a whole number of bytes, for example `1500m`, gets the text of the form. A size above the maximum gets the text of the range.
 - A size with no unit is a number of bytes. Thus `512` is less than each minimum, and it is an error.
 - Warren reads a JSON number of `cpu_limit` as its text (`json.Number`). It does not change the number to a floating-point value.
 - Warren keeps the text of the request for `cpu_limit`, `memory_limit`, and `storage`. A read call gives that text as a JSON string (section 5.5).
@@ -549,8 +567,8 @@ Other rules:
 - In a request, `idle_timeout_minutes` and `max_lifetime_minutes` are such fields. Warren ignores them in a make call and in a change call, with no error.
 - The two names are not fields of `Data` (section 7.2). Thus a client that sends the value `0` does not turn a time limit off.
 - In the orchestrator, an administrator sets the two values for one terminal in the interface of the orchestrator (section 1). In warren, they come only from `defaults` and `base` (section 4).
-- The requests of the pod come from `defaults` and `base`. If a request for CPU or memory is more than the limit of the template, `Rules.Policy` makes the request equal to the limit.
-- `policy.complete` does this only for a default request of warren. It keeps a request of the file, and `policy.Validate` then refuses the policy. Thus the new function does it for each request.
+- The requests of the pod come from `defaults` and `base`. After the default limits of a policy apply, `Rules.Policy` makes each request for CPU, memory, or `ephemeral-storage` that is more than its limit equal to the limit.
+- `Policy.Complete` does this only for a default request of warren. It keeps a request of the file, and `Policy.Validate` then refuses the policy. Thus the new function does it for each request.
 - A user template has no user list. Open WebUI selects the users with its access grants.
 - The storage type is the default of the scope (section 4, open item O10).
 - The reserved names protect the variables that warren sets and the start of the server. They are not a protection against the person who makes the template (section 9).
@@ -569,7 +587,7 @@ One ConfigMap for each user template, in the sandbox namespace.
 | Annotation `warren.coderpunch.io/deleting` | Only on a template in deletion. The value is the time of the delete call, in the form of RFC 3339. |
 
 - The ID of a template is the part of the name after `warren-template-`. The JSON object has no ID.
-- The store ignores a ConfigMap with the label whose name does not give an ID of the form of section 5.2. It writes one log record for it.
+- The store ignores a ConfigMap with the label whose name does not give an ID of the form of section 5.2. It writes one log record with the level warning for each such name, one time in each process. The record has the name of the ConfigMap and the label selector.
 - A template is in deletion when the annotation is present, with each value. The 10-minute warning of section 7.7 needs the time. If the value is not a time, the store uses the time when this process saw the annotation first. `Store.Deleting` gives the time for each ID (section 7.2).
 - A ConfigMap can have the ID of a file policy, after an error of an administrator. The file policy is in use (section 7.3). The store keeps the entry, and it counts for `maxTemplates`.
 - The new method `Source.Conflicts() []string` gives the IDs that a file policy and a ConfigMap have.
@@ -595,6 +613,7 @@ New permission of the service account in the sandbox namespace, only with the fu
 - The check is at the start only. A change of the switch needs a new start (section 4.1), thus no check is necessary when warren reads the file again.
 - The chart cannot read a policy file that it does not make (`existingPolicyConfigMap`). Thus the chart has the value `templates.rbac` for the rule in the Role. Specification 02, section 4.9, is the design of the chart part.
 - If an administrator removes the permission while warren operates, the template cache keeps its last content. A write call gets the status 502. The next start of warren stops with the message.
+- The permission applies to each ConfigMap of the sandbox namespace, and not only to the ConfigMaps of the user templates. Thus the documentation tells the administrator to put no other ConfigMap in that namespace.
 
 A ConfigMap is not a place for secrets. The documentation gives the warning of `feature-parity.md`, section 11: each user of a terminal can read its variables.
 `docs/templates.md` names each reader of the variables of a user template:
@@ -624,9 +643,9 @@ type Data struct {
 
 // Violation is the first rule of section 6 that the data violates.
 type Violation struct {
-	Field string // one of the eight field names
-	Text  string // "<field>: <text>", a text of section 5.6
-	Held  bool   // true for the name, and for a scope that is not one of the four values
+	Field string // one of the eight field names. Refer to the rules below for "id" and for "".
+	Text  string // "<field>: <text>", a text of section 5.6. For "id" and for "", only the text of section 5.6.
+	Held  bool   // true for the name, for a scope that is not one of the four values, for "id", and for ""
 }
 
 // Entry is one user template in the template cache.
@@ -643,10 +662,10 @@ type Entry struct {
 |---|---|
 | `policy.TemplateRules` | The values of the key `templates` after the parser examined them, and the `defaults` of the file. `policy.Set` gets the method `TemplateRules()`. |
 | `Rules` | The template rules of section 4. `NewRules(policy.TemplateRules)` makes the value. |
-| `ParseData(body []byte) (Data, *Violation)` | Reads the `data` of a make call. It accepts a JSON string and a JSON number for `cpu_limit`, and it keeps the text of the number. It ignores an unknown field, and the two output fields of section 5.5. A wrong JSON type gives a violation of that field. |
+| `ParseData(body []byte) (Data, *Violation)` | Reads the `data` of a make call. It accepts a JSON string and a JSON number for `cpu_limit`, and it keeps the text of the number. It ignores an unknown field, and the two output fields of section 5.5. A wrong JSON type gives a violation of that field. The caller examines first that the body is a JSON object. For a body that is not a JSON object, `ParseData` and `MergeData` return a violation with no field, the text of the status 400 of section 5.6, and `Held` at `true`. |
 | `MergeData(old Data, body []byte) (Data, *Violation)` | Reads the body of a change call. A field that is in the body replaces the value, also with the value `null`. A field that is not in the body keeps its value. |
 | `Rules.Policy(id string, d Data) (policy.Policy, *Violation)` | Examines the data and makes the policy. This is the only place for the rules of section 6. |
-| `Rules.Base(id string) policy.Policy` | The policy of `defaults` and `base` with no data of a user. It is the policy of a held template (section 7.3). |
+| `Rules.Base(id string) policy.Policy` | The policy of `defaults` and `base` with no data of a user. It is the policy of a held template (section 7.3). It has the values of a field that is `null` (section 6): the CPU limit, the memory limit, and the storage size, not more than `limits`, and the network profile `defaultNetworkProfile`. Steps 7 and 8 of `Rules.Policy` apply to it, with no `Policy.Validate`. It has no name and no scope. Thus the policy of a held template also has no limit that is more than the values of the status call. |
 | `Store` | A cache of the ConfigMaps with an informer, as the manager has for pods. The table below gives its methods. |
 
 `Rules.Policy` always returns a complete policy. The steps:
@@ -657,8 +676,8 @@ type Entry struct {
 4. Apply a field that agrees with its rule of section 6.
 5. Do not apply a field that violates its rule. It gets the value of a `null` field (section 6). If one variable of `env` violates a rule, apply no variable of the user.
 6. Two fields are exceptions. A scope that is not in `scopes` stays in the policy: the names and the labels of the sandboxes depend on it. A network profile whose name is not in `networkProfiles` gives the network setting `egress: none` with no DNS and no destination (open item O7).
-7. Apply the maximums of section 6 to the limits and the storage size. Make each request not more than its limit.
-8. Call `Policy.Complete` and `Policy.Validate`. This work exports the function `complete` of `internal/policy` with that name.
+7. Apply the maximums of section 6 to the limits and the storage size.
+8. Call `Policy.Complete`. Then make each request not more than its limit. `Policy.Complete` can add a default limit, for example for `ephemeral-storage`, and it does not lower a request of the file. Then call `Policy.Validate`. This work exports the function `complete` of `internal/policy` with that name.
 9. Return the first violation in the sequence of step 3, or `nil`.
 
 Two violations end the steps at step 3:
@@ -667,32 +686,40 @@ Two violations end the steps at step 3:
 - `Rules.Policy` then returns the policy of `Rules.Base` and the violation of that field, with `Held` at `true`. It does not do steps 4 to 8.
 - The store gives stored data with such a violation the status held (the table "The status of an entry"). A write call gets the status 422.
 - A scope of the four values that is not in `scopes` is not such a violation. Step 6 applies to it.
-- For each other input, the policy passes `policy.Validate`, also when the data violates a rule.
+- For each other input with an ID of section 5.2, the policy passes `Policy.Validate`, also when the data violates a rule.
 
 Thus the idle time, the maximum lifetime, the reset schedule, the retention time, and the runtime class come only from `defaults` and `base`. They are valid for each template, also for a blocked template.
+
+The ID must have the form of section 5.2. The handler and the store call `Rules.Policy` only with such an ID (sections 5.2 and 7.1). `Rules.Policy` does not examine that form:
+
+- If the policy of step 8 does not pass `Policy.Validate`, `Rules.Policy` returns the policy of `Rules.Base` and a violation with the field `id`, the text of the ID of section 5.6, and `Held` at `true`.
+- Only an ID that `Policy.Validate` refuses can cause this: an ID that is not a DNS label (`idPattern` in `internal/policy/policy.go`).
+- An ID that is a DNS label, but that does not have the form of section 5.2, gets no such violation.
 
 The caller uses the violation in two ways:
 
 - A write call (sections 5.2 and 5.3) refuses the data with the status 422 and `Violation.Text`. It writes nothing.
 - For stored data, the store sets the status `blocked` and puts `Violation.Text` into `Policy.Blocked`. The store writes one warning to the log when a template becomes blocked. The record has the ID and the field name.
 
+`NewStore(StoreConfig, Rules)` makes the store with the template rules of the start. `StoreConfig` has the client, the sandbox namespace, the logger, and the clock.
+
 Methods of `Store`:
 
 | Method | Function |
 |---|---|
 | `Run(ctx)` | Starts the informer. It selects the ConfigMaps of the sandbox namespace with the label `warren.coderpunch.io/kind=template`. |
-| `Synced() bool` | Reports whether the informer has its first complete list. |
+| `Synced() bool` | Reports whether the store has each object of the first complete list of the informer. The event handler of the store must have taken each object of that list. Before that time, `Lookup` can find no entry for a template that exists. |
 | `Get(id) (Entry, bool)`, `List() []Entry` | Read the cache. `List` gives each entry, in each status, in the order of the IDs. |
 | `Create(ctx, id, d Data) (Entry, error)` | Makes the ConfigMap. The error `ErrExists` means that Kubernetes has a ConfigMap with the name. |
-| `Update(ctx, id, version string, d Data) (Entry, error)` | Writes new data with the resource version that the caller read. The error `ErrConflict` means that the object changed. |
-| `MarkDeleting(ctx, id) error` | Writes the annotation of step 1 of section 5.4. It does nothing for a template that has the annotation. |
+| `Update(ctx, id, version string, d Data) (Entry, error)` | Writes new data with the resource version that the caller read. The error `ErrConflict` means that the object changed. The error `ErrNotFound` means that the cache or Kubernetes has no ConfigMap for the ID. |
+| `MarkDeleting(ctx, id) error` | Writes the annotation of step 1 of section 5.4. For a template that has the annotation, it writes nothing and returns the error `ErrDeleting`. The handler then writes no record `template delete started` (section 7.7). For a conflict of the resource version, it reads the ConfigMap from the API server again, and tries one more time. The cache can have the old version for the time of one watch event. The ConfigMap of the second read can have the annotation: then the store writes nothing and returns `ErrDeleting`. The error `ErrNotFound` means that the cache or Kubernetes has no ConfigMap for the ID. |
 | `Deleting() map[string]time.Time` | The IDs of the templates in deletion. The value is the time of section 7.1 for the ID. |
-| `Remove(ctx, id) error` | Deletes the ConfigMap, with the UID of the object in the cache. The status "not found" is a success. |
+| `Remove(ctx, id) error` | Deletes the ConfigMap, with the UID of the object in the cache. The status "not found" is a success. For a different UID, it returns `ErrConflict`. The reaper then writes a warning and tries again at the next run. |
 | `SetRules(r Rules)` | Gives the store new template rules. The store makes each entry again. |
 
 Rules for the store:
 
-- `Get`, `List`, and `Deleting` read only the cache (R8).
+- `Get`, `List`, and `Deleting` read only the cache (R8). The second read of `MarkDeleting` after a conflict is a read from the API server, and not from the cache. It is a part of a write call, and not a read call (R8).
 - The store keeps the result of `Rules.Policy` in the entry. It makes the result again when the informer gives a changed object, and when `SetRules` gets new rules. Thus a lookup for a request or for the reaper is a read of memory.
 - `watchPolicies` in `cmd/warren/main.go` calls `Source.SetRules` after each read of a changed file, unless the switch is different (section 4.1). `Source.SetRules` calls `Store.SetRules` (section 7.3).
 - This is how a template becomes blocked after an administrator made a limit smaller (R5).
@@ -710,6 +737,9 @@ The read after a write:
 - The list is in the sequence of the writes. The informer shows a version of the list: the store removes that version and each version before it. An empty list removes the item.
 - The informer shows a version that is not in the list: a different writer changed the object. The store removes the item, and the object of the informer applies.
 - The informer shows the delete of the object: the store removes the item.
+- The informer can show a write before the write call returns. Thus the store keeps the last 16 resource versions that the informer showed for each ID (`shown`). The store adds no item when the informer showed the version of the write, or a later version of the object with the same UID. Without this rule, an item stays with no end.
+- A new list after a broken watch can give an object again with the same version. Only a new version changes the item.
+- An object that loses the label `warren.coderpunch.io/kind=template` is removed from the cache, as for a delete.
 - `Remove` adds no item. The entry goes away when the informer shows the delete. Until then, a make call with the ID gets the status 409.
 - Thus an older event of an own write never puts old data back, and a write of a second warren process becomes visible.
 
@@ -725,20 +755,20 @@ The status of an entry:
 | Condition of the ConfigMap | Status |
 |---|---|
 | It has the annotation `warren.coderpunch.io/deleting` | In deletion. This condition comes first. |
-| The key `template.json` is absent, has a JSON error, or has a `version` that is not 1 | Held |
+| The key `template.json` is absent, is not a JSON object, has a JSON error, or has a `version` that is not 1. Or its `data` is absent or is not a JSON object. | Held |
 | A field has the wrong JSON type (`ParseData` returns a violation) | Held |
 | The name violates its rule, or the scope is not one of the four values (`Rules.Policy` returns a violation with `Held` at `true`) | Held |
 | `Rules.Policy` returns a different violation | Blocked |
 | `Rules.Policy` returns no violation | Usable |
 
-- A held template is "present, not usable". Warren writes one log record with the level error for it, with the ID and the cause.
+- A held template is "present, not usable". Warren writes one log record with the level error when a template becomes held, with the ID and the cause.
 - A ConfigMap with a `version` that is not 1 can come from a different version of warren in a rollout or a rollback. Thus warren must not use it, and must not stop its sandboxes.
 - A person who deletes a ConfigMap with `kubectl` removes the template. Warren then applies the rule of a removed policy: it stops the pods and keeps the volumes (`policies.md`, section 11.1).
 
 ### 7.3 One source of policies
 
-At this time, `policy.Store` is the source of policies for the API, the proxy, and the manager.
-Add a type that puts the two sources together:
+Before this work, `policy.Store` was the source of policies for the API, the proxy, and the manager.
+This work adds a type that puts the two sources together:
 
 ```go
 // In internal/policy:
@@ -824,7 +854,7 @@ type Templates interface {
 - `Get` returns `true` for a usable policy and for a blocked template. It returns `false` for each other status.
 - `List` gives the file policies, the usable templates, and the blocked templates. The test of the network plugin uses it (`internal/kube/canary.go`).
 - `ChangedAt` returns the time of the file only. A write of a user template must not start the delete delay of the volumes again (`policies.md`, section 7.1).
-- The interfaces `kube.Policies`, `proxy.Policies`, and `api.Policies` get the methods `Lookup` and `Synced`. `*policy.Store` gets the two methods also, for the tests and for the development mode.
+- The interfaces `kube.Policies`, `proxy.Policies`, and `api.Policies` get the methods `Lookup` and `Synced`. `*policy.Store` gets the two methods also, for the tests. `cmd/warren/main.go` gives `template.Source` to the API and the proxy in each mode, and also to the manager in the Kubernetes mode. Development mode has no manager. In development mode the field `Templates` of the source is `nil`.
 
 The policy that `Lookup` returns:
 
@@ -892,7 +922,7 @@ A management call has no user identity (`protocol.md`, section 4.6). Warren does
 - Open WebUI decides who can make a template. Warren cannot limit the number of templates for one user. `maxTemplates` limits the total.
 - The limit for the sandboxes of a user (`--max-sandboxes-per-user`) applies at each start, for each scope, as at this time.
 
-The limit for the volumes of a user (`--max-volumes-per-user`) counts at this time only the scopes `chat` and `model` (`policies.md`, section 7.4).
+Before this work, the limit for the volumes of a user (`--max-volumes-per-user`) counted only the scopes `chat` and `model` (`policies.md`, section 7.4). For a file policy, it still counts only these scopes.
 The cause is that an administrator makes each policy, thus the other scopes give one volume for each user or policy.
 With this work, one person can make many templates of the scope `user` or shared, and each one gives a volume. Thus the rule changes for user templates. Open item O11 applies.
 
@@ -902,7 +932,7 @@ With this work, one person can make many templates of the scope `user` or shared
 - A person who manages the template is exempt, as at this time (`exempt` in `Manager.start`). The limit for all volumes has no exemption.
 - In the code, the function `unbounded(kind)` gets a second parameter: the mark `UserTemplate` of the policy. `Manager.start` and `volumeCountLocked` use it.
 - `volumeCountLocked` reads the policy of a volume with `Lookup` and the label `warren.coderpunch.io/template`. A volume of a held template or of a template in deletion counts only for the total.
-- The state of a sandbox gets a mark for a start in progress whose new volume counts for the user. It replaces the use of `volumeScope` for this count.
+- The state of a sandbox has the mark `volumeCounts` for a start in progress whose new volume counts for the user. It replaced the field `volumeScope` for this count.
 
 The limit for all volumes (`--max-volumes`) has the default 0, which means no limit.
 With the function on and `--max-volumes` at 0, warren writes one warning at its start. The text tells the administrator to set the flag, or a ResourceQuota for the sandbox namespace.
@@ -916,6 +946,8 @@ Add one error to `internal/backend/backend.go`:
 // template rules. A second attempt of the user does not help.
 ErrTemplateRules = errors.New("the template violates the template rules")
 ```
+
+The error of a refused start has the type `backend.RulesError`. It wraps `ErrTemplateRules`. Its field `Violation` has the text of `Policy.Blocked` (`<field>: <text>`). Its method `Field` gives the field name. The API uses `Violation` for the management text. The proxy and the API use `Field` for the audit detail.
 
 In the manager:
 
@@ -943,17 +975,19 @@ The result for each caller:
 
 The second read of the policy:
 
-- At this time `start` reads the policy one time, and `createObjects` then makes the volume and the pod for a maximum of 30 seconds.
+- Before this work, `start` read the policy one time, and `createObjects` then made the volume and the pod for a maximum of 30 seconds.
 - `createObjects` calls `Lookup` again after it made the volume, and again after it made the pod.
 - The start continues only when the status is `usable` and the scope of the policy is the scope of the request.
 - If not, `createObjects` removes what this start made. It deletes the pod with its UID, and it calls `removeStartObjects` and `removeNewVolume`.
+- The delete of the pod has the grace period 0, as the delete after the check of the user namespace has (`createObjects`, `isolation.md`, section 2.2). The pod is new, and no user has a connection to it.
 - It then returns the error that `start` gives for the status (section 7.3). For a different scope, it returns the error of an ID with no policy.
+- A refusal of the second read for a blocked template counts in `warren_sandbox_creates_total` with the result `rules`. A refusal for each other cause (a held template, a template in deletion, no policy, or a different scope) counts with the result `error`. Warren then writes the warning "cannot start a sandbox", as for each other start that fails.
 - Thus a delete call, a scope change, or a change of the rules in that time leaves no new object.
 - A different warren process sees such a change when its template cache gets the event. The second read uses that cache.
 
 ### 7.6 The template cache and the readiness
 
-The template cache is complete when `Store.Synced` returns `true`: the informer has its first complete list.
+The template cache is complete when `Store.Synced` returns `true`: the informer has its first complete list, and the store has an entry for each object of that list.
 Before that time, each user template looks absent. Without a rule, the first run of the reaper stops their pods with `no_policy` at each start of warren.
 
 - `cmd/warren/main.go` starts `Store.Run` before `Manager.Run`. It uses the context of the manager, because the cache must operate until the last request is complete.
@@ -1004,9 +1038,9 @@ One pass:
 
 1. Find each pod in the pod cache that has the template label and no deletion time. Stop it with the reason `template_deleted`.
 2. Use the functions of specification 04, section 3.7.3, as a reaper run does: `beginStop` for each pod, one `awaitNotice`, then `sendDelete` for each pod. An open WebSocket gets the code 1012 with the text of that reason.
-3. Find each volume in the volume cache that has the template label and no deletion time. Send the delete request with the UID of the volume.
+3. Find each volume in the volume cache that has the template label and no deletion time. Send the delete request with the UID and the resource version of the volume in the cache. Kubernetes accepts a second delete request for a volume in deletion, because each volume has a finalizer. The resource version makes sure that only one request deletes the volume. For a conflict, read the volume from the API server, and try one more time. If the volume is gone, is in deletion, has a different UID, or has a different template label, do nothing.
 4. Do not wait for the pod of a volume. Kubernetes removes a volume when no pod uses it.
-5. Count each deleted volume in `warren_volume_deletes_total` with the reason `template_deleted`. Write the audit record of a deleted volume with that reason.
+5. Count each deleted volume in `warren_volume_deletes_total` with the reason `template_deleted`. Write the audit record of a deleted volume with that reason. Only a request that deleted the volume counts.
 6. Return the three numbers: the pods and the volumes in the caches that have the label, also in deletion, and the starts in progress for the template.
 
 - A start is in progress when the state of a sandbox has the template ID and the mark `starting`, or the mark `creating` for less than `createStale`.
@@ -1020,6 +1054,7 @@ The API call:
 - The handler calls `Templates.MarkDeleting` (section 7.3). Then it reads `TemplateObjects` and writes the audit record `template delete started` (section 5.7).
 - It writes that record only when the entry was not in deletion before the call. A second delete call writes no such record.
 - Then it calls `DeleteTemplate` with a context of 60 seconds.
+- That context comes from the context of the request. When the client closes the connection, the passes stop before the 60 seconds. The handler then writes the warning of section 5.4 if objects stay. The reaper continues the delete.
 - `DeleteTemplate` does one pass, then waits for an event of a pod or a volume (`waiter`), or for 1 second (`pollInterval`). It repeats until the sum of the pass is 0.
 - The reply has `"deleted": true` when the sum of the result is 0. If not, the handler writes the warning of section 5.4 with `pods` and `volumes`.
 - It needs complete caches. If not, it returns `backend.ErrNotReady`, and the call gets the status 503.
@@ -1029,7 +1064,7 @@ The reaper:
 - Add one case to the `switch` in `Reap`, before the case of `orphan`: the template of the pod is in deletion. The action is a stop with the reason `template_deleted`.
 - With specification 04, that stop goes into the list of the stops of the run (section 3.7.4 of that specification). The reaper does not wait for each pod.
 - After `reapVolumes`, `Reap` calls the new function `continueTemplateDeletes`. For each ID of `Templates.Deleting()` it sends the volume deletes of steps 3 to 5, and it counts the objects of step 6.
-- `continueTemplateDeletes` does nothing for an ID that a file policy has (`Lookup` gives a file policy). It writes one log record with the level error for that ID in each process. The case in `Reap` does not apply to a pod of such an ID: `Lookup` gives the status `usable`.
+- `continueTemplateDeletes` does nothing for an ID whose status from `Lookup` is not "in deletion". An example is an ID that a file policy has. The hold time of such an ID starts again when its status is "in deletion" again. For an ID of a file policy, it writes one log record with the level error in each process. The case in `Reap` does not apply to a pod of such an ID: `Lookup` gives the status `usable`.
 - Then it does step 3 of section 5.4 for an ID when all conditions of the next list are true.
 
 Conditions for the delete of the ConfigMap:
@@ -1039,7 +1074,7 @@ Conditions for the delete of the ConfigMap:
 3. A list from the API server finds no pod and no PersistentVolumeClaim with the template label. The function does this list only when conditions 1 and 2 are true. It does not use the cache for it.
 
 - The manager keeps the hold times in memory, in a map with the template ID as the key. A new process starts each hold time again.
-- After `Templates.Remove`, warren writes the audit record `template deleted` with the ID.
+- After `Templates.Remove`, warren writes the audit record `template deleted` with the ID. Each process writes it one time for each ID: the cache can show the ConfigMap after the delete.
 - Why a hold time: a start makes its objects for a maximum of 30 seconds after it read the policy, and a reset makes its volume for a maximum of 30 seconds (`resetWait`). A second warren process learns of the annotation through its cache. The hold time is longer than these times.
 - A new process continues the work: its template cache has the annotation. Thus a stop of warren in the middle loses no step.
 - In a rollout, two processes do the passes. Each delete request has the UID of its object, and "not found" is a success.
@@ -1059,7 +1094,7 @@ Results that stay possible:
 | `internal/template/` | The new package and its tests: `Data`, `Violation`, `Entry`, `Rules`, `ParseData`, `MergeData`, `Store` with the map of own writes, and `Source` with `Conflicts` (sections 7.1 to 7.3). `Source` holds the template rules: `Rules` and `SetRules`. It has the methods `Entry`, `Entries`, `Create`, `Update`, and `MarkDeleting` for the API (section 7.3). The fixed texts of section 5.6. |
 | `internal/policy/decode.go` | The key `templates` with the rules of section 4. The key `base` uses the fields of `defaults` and refuses the keys of section 4. The checks of `base` and of the merge of `defaults` and `base`. The rules for the names of the profiles, for the patterns, for `lockedEnv`, and for `defaultNetworkProfile`. |
 | `internal/policy/policy.go` | `TemplateRules` and `Set.TemplateRules()`. The type `Status`. The fields `UserTemplate` and `Blocked` of `Policy`. Export `complete` as `Policy.Complete`. Export `Spec.clone` and `Spec.overlay` as `Spec.Clone` and `Spec.Overlay`: `Rules.Policy` uses them for the sequence `defaults`, `base`, template. Export the list of the reserved names and the limits of `OPEN_TERMINAL_EXECUTE_TIMEOUT` as functions that return no text. `validateEnv` gets the maximum number of variables as a parameter: 128 for a policy with `UserTemplate`, and 64 for each other policy (section 6). `Store.Lookup` and `Store.Synced`. The package comment says that a policy is a file policy or a user template. |
-| `internal/backend/backend.go` | The error `ErrTemplateRules` (section 7.5). |
+| `internal/backend/backend.go` | The error `ErrTemplateRules` and the type `RulesError` (section 7.5). |
 | `internal/api/api.go` | The three write calls with the tables of sections 5.2 to 5.4, and the constant `maxTemplateBody`. The status call (section 5.1). The reply for a user template from `Entry.Data`, with the two output fields (section 5.5). The interface `Policies` gets `Lookup` and `Synced`. The new interface `Templates` and the field `Templates` of `Handler` (section 7.3): `Rules`, `Entry`, `Entries`, `Create`, `Update`, and `MarkDeleting`. The interface `Instances` gets `DeleteTemplate` and `TemplateObjects`, with the results of section 7.7. The status 409 for `ErrTemplateRules`. The 503 replies of section 7.3. The field `Logger` of `Handler` and the audit records of section 5.7. The package comment does not say "Templates are read-only". |
 | `internal/api/api_test.go` | The test double `fakeInstances` gets the two new methods. |
 | `internal/server/server_test.go` | The test of the status 403 for `POST`, `PATCH`, and `DELETE` stays. It operates with the function off, and it uses a file policy. |
@@ -1076,18 +1111,18 @@ Results that stay possible:
 | `test/cluster/templates.py` | New. The cluster check `templates` (section 10.1). |
 | `test/cluster/run.sh` | The name `templates` in the `case` list and in the default list, after `lifetime` of specification 04 (specification 02, section 7.3). The values of the check: `--set templates.rbac=true`. Step 1 for each check also deletes the ConfigMaps with the label `warren.coderpunch.io/kind=template` in the namespace `warren-sandboxes`. |
 | `test/cluster/README.md` | Section 1: one row for `templates.py`. |
-| `.github/workflows/e2e.yml` (specification 01) | The key `timeout-minutes`: the check `templates` and cases E80 to E86 add time to the run. Examine the value with the rule of specification 01, section 7. |
+| `.github/workflows/e2e.yml` (specification 01) | The key `timeout-minutes`: the check `templates` and cases E80 to E86 add time to the run. Examine the value with the rule of specification 01, section 7. This work changed the value from 120 to 150 (specification 01, section 7). |
 | `docs/`, `README.md`, `CONTRIBUTING.md` | Section 12. |
 
 ## 9. Trust boundary
 
-This work moves a trust boundary (`CONTRIBUTING.md`, section 7). At this time, only the administrator selects the scope, the image, the variables, the limits, and the network settings of a sandbox.
+This work moves a trust boundary (`CONTRIBUTING.md`, section 7). Before this work, only the administrator selected the scope, the image, the variables, the limits, and the network settings of a sandbox.
 With this work, each person that Open WebUI permits selects them, inside the template rules. Such a person can also delete a user template with the files of all its users.
 Request data of Open WebUI becomes the content of a Kubernetes object for the first time: the ConfigMap of section 7.1.
 
 | Threat | Protection | What stays open |
 |---|---|---|
-| A user selects an image that gives more privileges, or that is hostile to the other users of the template. | `allowedImages`. The default permits no image. The security settings of the pod are fixed. | The administrator must trust each image that a pattern permits. A pattern with `*` permits each new tag of a repository. A `*` also agrees with `/`: the pattern `registry.example/team*` permits `registry.example/team-b/x`. The registry host is always exact (section 4, open item O22). |
+| A user selects an image that gives more privileges, or that is hostile to the other users of the template. | `allowedImages`. The default permits no image. The security settings of the pod are fixed. | The administrator must trust each image that a pattern permits. A pattern with `*` permits each new tag of a repository. A `*` after the tag also agrees with `@sha256:` and a digest. Kubernetes then pulls the image of the digest. Thus a pattern with `*` after the repository name permits each image of the repository. To permit one image, write the pattern with no `*`, or with its digest (open item O27). A `*` also agrees with `/`: the pattern `registry.example/team*` permits `registry.example/team-b/x`. The first part of each permitted image is always exact (section 4, open item O22). A first part with no `.`, no `:`, and not `localhost` is a namespace on Docker Hub (open item O26). |
 | A user sets a variable that changes the programs that the server loads. | The reserved names of a file policy apply. | The list protects the variables that warren sets and the start of the server. It is not a protection against the person who makes the template: the setup script operates code of that person. |
 | A user puts text into a variable or a name to change a log record, a pod specification, or an error text. | Limits for the length and the characters. The `$` escape of `buildPod`. Warren does not write values of variables to its log. The fixed texts of section 5.6. | None. |
 | A user requests all resources of the cluster with many templates. | `limits` apply to each template, also to a field with no value (section 6). `maxTemplates`. The limit for the sandboxes of each user. The limit for the volumes of each user counts the volumes of user templates in each scope (section 7.4). | A ResourceQuota for the sandbox namespace is the limit for the total (`threat-model.md`, section 6). With `--max-volumes` at 0, warren has no limit for all volumes. |
@@ -1119,7 +1154,7 @@ Update `threat-model.md` with these rows:
 |---|---|---|
 | A table for each field of section 6: a valid value, each limit, and each error | `internal/template` | R4, R5 |
 | The image patterns: no pattern, an exact text, `*` at each position | `internal/template` | Section 4 |
-| A fuzz test of `Rules.Policy`: no panic. Each policy that it returns with no violation, or with a violation that has `Held` at `false`, passes `policy.Validate`. | `internal/template` | Hostile input |
+| A fuzz test of `Rules.Policy`: no panic. Each policy that it returns with no violation, or with a violation that has `Held` at `false`, passes `Policy.Validate`. | `internal/template` | Hostile input |
 | `Rules.Policy` with a wrong name, and with a scope that is not one of the four values: the violation has the field `name` or `scope`, and `Held` is `true`. The policy is the policy of `Rules.Base`. A wrong name and a wrong image together give the violation of the name. | `internal/template` | Section 7.2 |
 | The pod of a user template has the fixed security settings and the values of `base` | `internal/kube` | R6 |
 | Each row of the tables of sections 5.2 to 5.4 | `internal/api` | R2 |
@@ -1131,18 +1166,18 @@ Update `threat-model.md` with these rows:
 | Warren refuses a user template with the ID of a file policy. A file policy that gets the ID of a user template has priority. | `internal/api`, `cmd/warren` | R9 |
 | After the administrator makes `limits.memory` smaller, the store gives the status `blocked` for a template above the limit. `Manager.start` returns `backend.ErrTemplateRules` and makes no object. | `internal/template`, `internal/kube` | R5, section 7.5 |
 | The start and the restart of a blocked template get the status 409 with the management text. The restart does not stop the pod. The start operation gets the status 409 also when the pod operates, and the pod continues. | `internal/api`, `internal/kube` | Section 7.5 |
-| A request for a blocked template with no pod gets the status 409. A WebSocket gets the close code 4003. The text does not name the field. | `internal/proxy` | Section 7.5 |
+| A request for a blocked template with no pod gets the status 409. A WebSocket gets the close code 4003. The text does not name the field. | `internal/server` | Section 7.5 |
 | The pod of a blocked template continues through 3 runs of the reaper, and a request to it gets a lease. It stops at the idle time or at the maximum lifetime of `base`. | `internal/kube` | R12 |
 | A blocked template is in the template list, and its read call gets the status 200. A change call with valid data makes it usable. | `internal/api` | Sections 5.3 and 7.3 |
 | A ConfigMap with `version: 2`, with a JSON error, with a wrong type, with a wrong name, or with a scope that is not one of the four values gives a held template. The log has one error record. | `internal/template` | Section 7.2 |
 | The pod and the volume of a held template continue through 3 runs of the reaper. A start returns `backend.ErrNotReady`. | `internal/kube` | R12 |
 | A held template in the `internet` mode, and a sandbox on a new node: after one run of `reconcileNetworkPolicies`, the network policy of the pod of the held template refuses the address of the new node. Its other rules and its annotation do not change, and the pod has the same UID. A pod of a held template with no network policy gets none. | `internal/kube` | Section 7.3, R12 |
 | `maxLifetime(pod)` with specification 04: the policy for a usable template and for a blocked template, the policy of `Rules.Base` for a held template, and `0` for an absent policy. `idleTimeout(pod)` for an absent policy gives the annotation of the pod, then the flag. | `internal/kube` | Section 7.3 |
-| A request for a held template gets the status 503, and a WebSocket gets the close code 1013. The read call gets the status 503. | `internal/proxy`, `internal/api` | Section 7.3 |
+| A request for a held template gets the status 503, and a WebSocket gets the close code 1013. The read call gets the status 503. | `internal/server`, `internal/api` | Section 7.3 |
 | A manager whose template cache is not complete: `Run` does no `Reap`, `Synced` is `false`, and `NotReadyReason` has the text of section 7.6. No pod stops and no volume gets a mark. | `internal/kube` | R11 |
 | After the cache is complete, the first `Reap` keeps the pods of each user template. | `internal/kube` | R11 |
 | Before the cache is complete: the template list, a read of an unknown ID, and each write call get the status 503. The read of a file policy gets the status 200. | `internal/api` | Section 5.5 |
-| Before the cache is complete: a request for an ID that is not a file policy gets the status 503, and a WebSocket gets the close code 1013. | `internal/proxy` | Section 7.3 |
+| Before the cache is complete: a request for an ID that is not a file policy gets the status 503, and a WebSocket gets the close code 1013. | `internal/server` | Section 7.3 |
 | `Source.Lookup` gives each status of section 7.3. A file policy has priority. With the function off, only `usable` and `absent` occur. `ChangedAt` gives the time of the file only. | `internal/template` | Section 7.3 |
 | `Source.Rules` returns `false` before the first `SetRules`. After `SetRules`, it returns the new rules, and the store makes each entry again. With no store, `SetRules` gives no error, `Entries` is empty, and `Create` returns an error. | `internal/template` | Section 7.3 |
 | The status call and a make call after `SetRules` with a smaller `limits.memory`: the two use the new rules. With a `nil` field `Templates`, the status call gives the reply of this time, and the make call gets the status 403. | `internal/api` | Section 7.3 |
@@ -1173,7 +1208,7 @@ Update `threat-model.md` with these rows:
 | `Store.Deleting` gives the time of the annotation for each ID. For a value that is not a time, it gives the time when the store saw the annotation first. | `internal/template` | Section 7.1 |
 | A template in deletion for more than 10 minutes, by the time of `Deleting`: `continueTemplateDeletes` writes one warning with the ID, `pods`, and `volumes`. The next run writes no second warning. | `internal/kube` | Section 7.7 |
 | `MissingPermissions` with `templates` at `true` names each absent verb of `configmaps`. With `false`, the list is the list of this time. | `internal/kube` | Section 7.1 |
-| The metric labels of section 8 have their new values after a refused start and after a delete of a template. | `internal/kube`, `internal/proxy` | Section 8 |
+| The metric labels of section 8 have their new values after a refused start and after a delete of a template. | `internal/kube`, `internal/server` | Section 8 |
 | The field table has these limit cases. Name: 128 bytes, 129 bytes, 100 characters with more than 128 bytes, and a space at the end. `cpu_limit`: `0.001`, `0.0004`, `0.0005`, `1e-3`, `01`, and the JSON number `0.5`. Size: `512`, `1e9`, and `1500m`. | `internal/template` | Section 6 |
 | The limit cases of `env`: 64 and 65 variables, and 32 KiB and 32 KiB plus 1 byte. Also a value of 16 KiB, a value of 16 KiB plus 1 byte, and a value with a NUL character. | `internal/template` | Section 6 |
 | A template with 64 variables, and 64 names in `defaults.env` and `base.env`: the policy has 128 variables and passes `Policy.Validate`. A file policy with 65 variables is not valid. | `internal/template`, `internal/policy` | Section 6 |
@@ -1205,6 +1240,9 @@ Update `threat-model.md` with these rows:
 | Render case RT12 of specification 02 | `deploy/helm/warren` | Section 7.1 |
 | The cluster check `templates` | `test/cluster`, section 10.1 | The function on a cluster |
 | Cases E80 to E86 of the end-to-end test | `test/e2e`, section 10.2 | R2 and R10 with the real client |
+| The constants `RESTART_TEXT`, `MAX_LIFETIME_TEXT`, and `TEMPLATE_DELETED_TEXT` of `test/e2e/openwebui.py` are the texts that warren sends: the restart text of `internal/proxy/ws.go`, and `causeText` for `max_lifetime` and `template_deleted`. The tests read the file `test/e2e/openwebui.py`. | `internal/proxy`, `internal/kube` | Section 10.2 |
+
+The tests of the proxy in this table are in `internal/server`. They send each request through the complete handler, with the proxy of `internal/proxy`.
 
 ### 10.1 The cluster check `templates`
 
@@ -1232,15 +1270,15 @@ The image of `allowedImages` is the image with the tag `openshift` that `run.sh`
 
 | Step | Action | Result |
 |---|---|---|
-| 1 | Add the key `templates` to the ConfigMap. Start warren again. Read the status call. | Warren is ready. The reply has `max_cpu` 1, `max_memory` `1Gi`, and `network_profiles` with `internet` and `none`. |
+| 1 | Add the key `templates` to the ConfigMap. Start warren again. Read the status call. | Warren is ready. The reply has `max_cpu` 1, `max_memory` `1Gi`, and `network_profiles` with `internet` and `none`. The template list has the five policies of `policies.yaml`. If not, the check stops. |
 | 2 | Send the make call with a new UUID. The data has the name `check`, the scope `user`, `memory_limit` `512Mi`, the image of the text above, and the variables `OPEN_TERMINAL_SETUP_SCRIPT` and `OPEN_TERMINAL_START_DIR`. The script writes the file `setup-ran` into the home directory. The start directory is `/home/user/work`. | Status 200. The ConfigMap `warren-template-<id>` exists. The template list has 6 items. The read of the template has the two output fields. The log has the record `template created`. |
 | 3 | Send the make call again with the same ID. Send it with the ID `Not-A-UUID`. Send it with a new UUID and `memory_limit` `2Gi`. Send it with a new UUID and the variable `OPEN_TERMINAL_API_KEY`. | The statuses are 409, 422, 422, and 422. The `detail` of the last two starts with `memory_limit: ` and `env: `. The template list has 6 items. |
 | 4 | Send the make call of step 2 with a new UUID and the header `X-User-Id`. Send it with no key. | The statuses are 403 and 401. The template list has 6 items. |
 | 5 | `frank` sends `GET /files/cwd` to the template. Then he lists the home directory. | Status 200. One pod has the label with the template ID. Its memory limit is `512Mi`. The file `setup-ran` exists. Record the working directory of the reply. |
 | 6 | `frank` opens a terminal WebSocket. Start warren again with `kubectl rollout restart`. | The WebSocket gets the close code 1012. The pod of the template has the same UID after warren is ready (R11). |
-| 7 | Send the change call with `memory_limit` `1Gi`. Send the change call with the scope `chat`. | The statuses are 200 and 409. The read of the template has `1Gi`. The pod has the same UID. |
+| 7 | Send the change call with `memory_limit` `1Gi`. Send the change call with the scope `chat`. | The statuses are 200 and 409. The read of the template has `1Gi` and the scope `user`. The pod has the same UID. |
 | 8 | Make `limits.memory` `512Mi` in the ConfigMap of the policy file. Wait until the start operation for `frank` gets the status 409, for a maximum of 200 seconds. In the wait, `frank` sends `GET /files/cwd` each 20 seconds. | Each request of `frank` gets the status 200. The template list has the template. The pod has the same UID (R12). |
-| 9 | Send the stop operation for `frank`. Then `frank` sends `GET /files/cwd`. | The request gets the status 409 with the user text of section 5.6. No pod starts. |
+| 9 | Send the stop operation for `frank`. Then `frank` sends `GET /files/cwd`. | The stop operation gets the status 200. The pod stops in a maximum of 120 seconds. The request gets the status 409 with the user text of section 5.6. No pod starts in the next 10 seconds. |
 | 10 | Send the change call with `memory_limit` `512Mi`. Then `frank` sends `GET /files/cwd`. | The statuses are 200 and 200. A new pod exists, and the file `setup-ran` exists. |
 | 11 | `frank` opens a terminal WebSocket. Send the delete call. | The reply has the status 200 and `"deleted": true`. The WebSocket gets the close code 1012 and the text "The terminal stops: a person deleted it". |
 | 12 | Wait for a maximum of 240 seconds. | No pod, no volume, and no ConfigMap has the ID. The metric `warren_volume_deletes_total{reason="template_deleted"}` has the value 1. The log of the warren pod of this time has the records `template changed`, `template delete started`, and `template deleted`. |
@@ -1251,12 +1289,13 @@ The image of `allowedImages` is the image with the tag `openshift` that `run.sh`
 - Step 8 changes the template rules with no new start of warren (section 4.1). Warren reads the file again in a maximum of 200 seconds, as in the other checks.
 - The requests of step 8 keep the sandbox in use. The idle time of the base values is 90 seconds, and it must not stop the pod in the wait.
 - Step 2 reads the record `template created` before step 6 starts a new warren pod. The log of the new pod does not have it.
+- The check takes approximately 15 minutes. The longest waits are the two new starts of warren, step 8 (a maximum of 200 seconds), and step 12 (a maximum of 240 seconds). This time is an estimate. The first run of `e2e.yml` gives the real time.
 
 ### 10.2 The end-to-end cases
 
 The cases are cases of specification 01, and the rules of its section 5 apply.
 
-- The account is `admin`. No test user has the Write permission on the connection (specification 01, section 4.2). Case E9 of specification 01 sends its make call with the same account.
+- The account is `admin`. No test user has the Write permission on the connection (specification 01, section 4.2). Cases E80 to E86 use that account for each write call.
 - The test program sends requests only to Open WebUI. Thus it can cause only the rows of sections 5.2 to 5.4 that the table below has.
 - Open WebUI makes the ID and the JSON body of a call. The test program cannot cause the rows for a wrong body, a wrong ID, an ID that exists, the maximum number, and a refusal of Kubernetes. These rows have their tests in `internal/api` and in the cluster check.
 - The file `test/e2e/policies.yaml` gets the key `templates` with `enabled: true`, `limits: {cpu: 1, memory: 1Gi, storage: 1Gi}`, and the sandbox image of the test in `allowedImages`.
@@ -1264,16 +1303,18 @@ The cases are cases of specification 01, and the rules of its section 5 apply.
 
 | Case | Action | Result |
 |---|---|---|
-| E80 | `admin` makes a terminal through Open WebUI: the name `e2e-user`, the scope `user`, the memory limit `512Mi`, and the image of `allowedImages`. | The log has `POST /api/v1/terminals/templates` with the status 200. The ConfigMap `warren-template-<id>` exists. The ID has the form of section 5.2. The terminal list of `admin` has the terminal. |
+| E80 | `admin` makes a terminal through Open WebUI: the name `e2e-user`, the scope `user`, the memory limit `512Mi`, and the image of `allowedImages`. | The log has `POST /api/v1/terminals/templates` with the status 200. The ConfigMap `warren-template-<id>` exists. The ID has the form of section 5.2. The terminal list of `admin` has the terminal. Open WebUI replies with a status from 200 to 299. Record that status. The source predicts 201 (`protocol.md`, section 4.6.1). |
 | E81 | `admin` shares the terminal with `alice`, as in E4. `alice` sends `GET files/cwd` to it. | Status 200. One pod has the label with the template ID, and its memory limit is `512Mi`. The log has the context `user:<id of alice>`. |
 | E82 | `admin` changes the memory limit to `1Gi`. Then `admin` restarts the instance of `alice`. | The log has the `PATCH` call with the status 200. The pod of `alice` has the same UID before the restart. The new pod has the memory limit `1Gi`. |
 | E83 | `admin` changes the memory limit to `64Gi`. | The log has the `PATCH` call with the status 422. The terminal keeps `1Gi`. Record the status and the body that Open WebUI replies, and if the body has the `detail` text of warren. |
-| E84 | `admin` changes the scope to `chat` while the pod of `alice` exists. | If the call comes to warren, the log has it with the status 409, and the terminal keeps the scope `user`. If no call comes to warren, record that fact. |
+| E84 | `admin` changes the scope to `chat` while the pod of `alice` exists. | If the call comes to warren, the log has it with the status 409, and the terminal keeps the scope `user`. If no call comes to warren, record that fact. Record the status and the body that Open WebUI replies. |
 | E85 | `admin` makes a second terminal with the image `e2e.invalid/not-permitted:1`. | If the call comes to warren, the log has the `POST` call with the status 422, and no second ConfigMap exists. Record the status and the body that Open WebUI replies. |
-| E86 | `alice` opens a terminal WebSocket in the terminal of E80, as in E20. `admin` deletes the terminal. | The log has the `DELETE` call with the status 200. The WebSocket closes with the code and the text of the answer to Q8 for the reason `template_deleted`. In 240 seconds, no pod, no volume, and no ConfigMap has the ID. The terminal lists of `admin` and of `alice` do not have the terminal. |
+| E86 | `alice` opens a terminal WebSocket in the terminal of E80, as in E20. `admin` deletes the terminal. | The log has the `DELETE` call with the status 200. The client gets the close code 1012. The text that the client gets agrees with the answer to Q8 (specification 01, case E24). If the client of E24 got the text of warren, the text is "The terminal stops: a person deleted it" (specification 04, section 3.7.7). If not, the text is the text of E24: an empty text, or a text of Open WebUI. The source of Open WebUI 0.13.4 predicts no text at the client (specification 01, open item O16). Record the code and the text. In 240 seconds, no pod, no volume, and no ConfigMap has the ID. The terminal lists of `admin` and of `alice` do not have the terminal. |
 
 - A result with the word "Record" has the rule of specification 01, section 5.
+- The test program applies the answer to Q8 with the function `q8_close` of `test/e2e/openwebui.py` (case E86).
 - With the user template, `alice` has one more sandbox at one time. The value `limits.maxSandboxesPerUser` of `test/e2e/values.yaml` is 10, and it stays sufficient.
+- Cases E80 to E86 take approximately 10 minutes. Case E86 waits a maximum of 120 seconds for the close of the WebSocket, and a maximum of 240 seconds for the delete. This time is an estimate.
 
 ## 11. Phases
 
@@ -1294,6 +1335,7 @@ Each pull request changes the documents of section 12 that describe its part.
 - New document `docs/templates.md`: the template rules, the fields, and the states of a template (section 7.3).
 - `docs/templates.md` also has the warnings of section 9. The first one is the warning about the Write permission.
 - `docs/templates.md` also has these procedures: the switch needs a new start of warren (section 4.1), the cleanup after the function is off (section 4.1), and the repair of a held template.
+- The repair of a held template has two methods: correct the key `template.json` with `kubectl edit`, or write the annotation `warren.coderpunch.io/deleting` with `kubectl annotate`. The reaper then does steps 2 and 3 of section 5.4 (section 7.7). With the text of sections 5.4 and 5.5, Open WebUI 0.13.4 cannot send the delete call for a held template (open item O25).
 - `docs/templates.md` also has the procedure for the 409 reply of R16: an administrator deletes the pods and the volumes that have the label with the ID.
 - `docs/templates.md` tells the administrator these rules: the times and the schedule of `defaults` and `base` (section 4, open item O15), and the readers of the variables (section 7.1).
 - `docs/templates.md` has the list of the names that a user template cannot set, with the cause for each name (section 6). It names the variables that the public documentation recommends and that warren refuses.
@@ -1320,7 +1362,7 @@ Each pull request changes the documents of section 12 that describe its part.
 - `policies.md`, section 12: the ConfigMap, its labels, its annotation, and the permission.
 - `policies.md`, section 13: the new label values of the metrics (section 8), also the reason `template_deleted` in the lists of the reasons. The audit records of section 5.7.
 - `policies.md`, section 14.2: a user template shows the name of its network profile. A file policy shows `internet`, `none`, or `custom` (section 5.1).
-- `isolation.md`, section 7: the stop reason `template_deleted`. Section 9: the permission for `configmaps`.
+- `isolation.md`, section 7: the stop reason `template_deleted`. Section 9: the permission for `configmaps`, and the rule that the sandbox namespace has no other ConfigMap (section 7.1).
 - `threat-model.md`: the list at the end of section 9 of this document.
 - `test/cluster/README.md`: the row for the check `templates` (section 8).
 - `docs/install.md` (specification 02): the value `templates.rbac`, and the new start of warren after a change of the switch.
@@ -1337,25 +1379,28 @@ Each pull request changes the documents of section 12 that describe its part.
 | O4 | Decided on 2026-11-28: warren supports the four scopes for a user template. The default of `scopes` does not have `model`. An administrator adds it to permit it (section 4). |
 | O5 | Decided on 2026-11-28: a template that does not agree with the rules of this time stays in the list and cannot start. The pods that operate continue (sections 7.2, 7.3, and 7.5). Open item O7 is about one exception. |
 | O6 | Decided on 2026-11-28: a user template can set only an image that agrees with a pattern of `allowedImages`. An empty list permits no image (section 4). |
-| O7 | Not decided: the pods of a template whose network profile name is no longer in `networkProfiles`. Option (a): the template gets the setting `egress: none`, and the network rule of `policies.md`, section 11, stops its pods with `network_changed`. Consequence: a removed profile stops open terminals, as a removed permission of a file policy does. Option (b): the pods keep their last network policy until they stop for a different cause. Consequence: a pod keeps network access that the administrator removed, for a maximum of its lifetime. Recommendation: option (a), because the removal of a profile is a removal of network permissions, and warren must not keep a permission that the file removed. The text of sections 7.2 and 7.3 uses option (a) until the owner decides. |
-| O8 | Not decided: a change of the switch `templates.enabled` in a file that warren reads again. This is the same decision as open item O9 of specification 02. Option (a): warren reads the switch only at its start, and a different value at a read gives an error record and no effect. Consequence: a change of the switch needs a new start of warren, which closes the open terminals one time. Option (b): warren always makes the store, and it examines the permission at each read. Consequence: no new start, but warren needs rules for a permission that is absent while it operates, and for sandboxes that lose their policy at a read. Recommendation: option (a), because the function and the permission change together, and an error in the file cannot stop the sandboxes of all user templates. The text of sections 4.1 and 7.1 uses option (a) until the owner decides. |
-| O9 | Not decided: a field with no value when the default of `defaults` is more than the maximum of `limits`. Option (a): warren lowers the value to the maximum. Consequence: a template with no value can get less than the default of a file policy, and the file needs no change. Option (b): the parser refuses a file whose defaults are more than `limits`. Consequence: an administrator who makes a limit smaller must change `defaults` in the same step, or warren keeps the old file. Recommendation: option (a), because the status call then always tells the truth, and a file that is valid at this time stays valid. The text of section 6 uses option (a) until the owner decides. |
-| O10 | Not decided: the storage type of a user template. Option (a): `base.storage.type` is permitted and applies to all scopes. Consequence: `persistent` gives a volume for each chat of each template, and `ephemeral` loses the files of the scope `user`. Option (b): the key is not permitted, and the storage type is the default of the scope. Consequence: a user template of the scope `chat` or `model` never keeps its files. Recommendation: option (b), because it is the rule of `defaults`, and each scope gets the type that it has in a file policy with no storage key. The text of sections 4 and 6 uses option (b) until the owner decides. |
-| O11 | Not decided: the volume limit of a user for user templates. Option (a): the volumes of user templates count for the limit of a user in each scope. Consequence: a user at the limit cannot start a new template of the scope `user` before an administrator deletes a volume. Option (b): the count stays as it is, and the document only gives a warning. Consequence: persons with the Write permission can make volumes until `--max-volumes` or the quota of the namespace stops them. Recommendation: option (a), because the reason for the exemption of this time does not apply to templates that a user makes. The text of section 7.4 uses option (a) until the owner decides. |
-| O12 | Not decided: a protection in warren against a person with the Write permission. Option (a): no new mechanism. The documents record the risks, and they recommend a second warren installation for a separate group of template makers. Consequence: each person with the Write permission is trusted with all terminals of the connection. Option (b): a limit for the rate of the write calls, and an allow list for the variables of a user template. Consequence: more keys in the template rules, and no protection against the access to files that the Write permission gives. Option (c): a second connection key that sees only the user templates. Consequence: file policies are safe from template makers, but an administrator must configure two connections in Open WebUI. Recommendation: option (a), because Open WebUI gives the access with the Write permission, and warren cannot remove it. The text of section 9 uses option (a) until the owner decides. |
-| O13 | Not decided: which events the count of start failures of specification 07, section 5.3, includes. Specification 07 owns the definition and the one function that counts, `startFailed`. This is the same decision as open item O13 of specification 07, and this document follows it. Option (a): only pods with the phase `Failed`. Consequence: a template whose server never becomes ready gets no wait, and the time limits of the reaper are the only protection. Option (b): also a create request that Kubernetes refuses, and each pod that warren stops with `failed`, `start_error`, or `not_ready` before its first lease. Consequence: such a template gets the wait, and a slow image with a cold node can get a wait that it does not need. A refused create request includes a ResourceQuota that is full. After 2 such refusals, the sandbox has the wait, for a maximum of 5 minutes. Option (c): as option (b), and a second count for each policy. Consequence: a template that cannot start gets one wait for all its users, but a fault of one sandbox can stop the starts of all users of the template. Option (d): as option (b), but a refusal whose message has the text `exceeded quota` does not count. Consequence: a full quota gives no wait, and warren then depends on a message text of Kubernetes. Recommendation: option (b), because it is the recommendation of specification 07, and a template that never becomes ready then gets the wait. The text of section 9 uses option (b) until the owner decides. The count and the wait apply after the work of specification 07. Before it, this work has no count of start failures. |
-| O14 | Not decided: when warren is ready with more than one runtime class. Specification 07, section 5.2.6, owns the definition. Open item O14 of specification 07 and open item O10 of specification 02 are the same decision. Option 1: ready when one class or more has the proof. Consequence: after a rollout, requests for user templates can get the status 503 or the code 1013 until the test of the class of the user templates ends. Option 2: ready only after each class had its first test. Consequence: no such time, but one class whose test is not possible delays each rollout. Recommendation: option 1, because a fault of one runtime must not stop the sandboxes of a different runtime. The text of section 7.6 uses option 1 until the owner decides. The condition for the template cache applies with each option. |
-| O15 | Not decided: how a user learns that a schedule of `defaults` or of `templates.base` clears the files of a user template. This is the same decision as open item O11 of specification 05, and this document follows it. Option (a): the documents only. `docs/templates.md` tells the administrator to give the schedule to the users, and the notice at the reset gives the cause. Consequence: no new field, and a user who gets no information learns of the schedule at the first reset. Option (b): the template `data` gets two output fields of warren, with the schedule and with the time zone. Consequence: a client can show the schedule, but no recorded fact shows that Open WebUI 0.13.4 shows such a field. Recommendation: option (a), because a field that no client shows gives no information to a user. The text of sections 4 and 5.5 uses option (a) until the owner decides. |
-| O16 | Not decided: the scheduled reset of specification 05 for a blocked user template. This is the same decision as open item O14 of specification 05, and this document follows it. Option (a): the schedule applies. Warren stops the pod, deletes the files, and makes the empty volume. Consequence: the use of that sandbox ends at the reset, until a person corrects the template. Option (b): warren does no scheduled reset for a blocked template. Consequence: a template that violates the rules keeps its files longer than a correct template. Recommendation: option (a), because the schedule comes from the administrator, and R12 stays true: the cause of the stop is the schedule. The text of section 7.3 uses option (a) until the owner decides. |
-| O17 | Not decided: if a file with the key `templates` and with no file policy is valid. Option (a): the key `policies` stays necessary, with a minimum of one policy. Consequence: an installation that wants only user templates keeps one file policy that it does not use. Option (b): with `enabled: true`, a file with no policy is valid. Consequence: `newSet` changes, and the rule of the file then depends on the switch. Recommendation: option (a), because the rule of the file stays one rule, and one file policy has no cost. The text of section 4 uses option (a) until the owner decides. |
-| O18 | Not decided: the network of a user template with no profile, when `defaults.network` has `egress: none`. Option (a): the default profile stays `internet`, and warren writes a warning at its start. Consequence: a user template gets more network access than the defaults of the file, and only a log record tells the administrator. Option (b): the parser refuses a file with the key `templates`, `egress: none` in `defaults.network`, and no `defaultNetworkProfile`. Consequence: an administrator with strict defaults must select the network of the user templates before warren accepts the file. Recommendation: option (b), because a user template must not get more network access than the defaults with no explicit key of the administrator. The text of section 4 uses option (b) until the owner decides. |
-| O19 | Not decided: if the variables of `defaults.env` are in the sandboxes of the user templates. Option (a): `defaults.env` applies to each user template, as each other value of `defaults` does. The documents say that such a variable is not a place for a secret. Consequence: a person who makes a template can read each variable of `defaults.env` in its sandbox. Option (b): only `base.env` applies to a user template. Consequence: a default for all sandboxes, for example a system prompt, needs a second copy in `base.env`. Recommendation: option (a), because `defaults` then has one rule, and a person with the Write permission can already open each instance of the connection. The text of sections 4 and 9 uses option (a) until the owner decides. |
-| O20 | Not decided: if a user template can replace a variable of `base.env`. Option (a): a user template can replace each variable of `base.env` whose name is not in `lockedEnv`. Consequence: an administrator who does not put a name into `lockedEnv` gives the control of that variable to the users. Option (b): each name of `base.env` is locked, and `lockedEnv` has more names that a user template cannot set. Consequence: a default that a user can replace must be in `defaults.env`, and not in `base.env`. Recommendation: option (b), because the safe result then needs no second list, and specification 07 uses `base` for settings that a user must not change. The text of sections 4 and 6 uses option (b) until the owner decides. |
-| O21 | Not decided: a limit for the size of the reply of the template list. Option (a): no new limit. The maximum is `maxTemplates` times 33 KiB, which is 3.3 MiB with the default values. Consequence: Open WebUI can get a reply of that size, and the administrator makes `maxTemplates` smaller to limit it. Option (b): the list reply has no `env` for a user template. Consequence: a small reply, but no recorded fact shows if Open WebUI reads `env` from the list or from the read of one template. Option (c): a smaller limit for the variables of one template. Consequence: a small reply, and a long setup script or a long system prompt is not possible. Recommendation: option (a), because it removes no data that a client can need, and one key of the administrator limits the size. The text of section 5.5 uses option (a) until the owner decides. |
-| O22 | Not decided: the positions of `*` in a pattern of `allowedImages`. Option (a): `*` is permitted at each position. Consequence: a pattern such as `ghcr.io*` or `*/open-terminal:*` also permits an image of a different registry. Option (b): a pattern must have a `/`, and no `*` comes before the first `/`. Consequence: the registry host of each permitted image is exact. An image reference with no `/` agrees with no pattern, and the user must write the reference with its registry. Recommendation: option (b), because the registry is a trust decision of the administrator, and a pattern must not make it larger by accident. The text of sections 4 and 9 uses option (b) until the owner decides. |
+| O7 | Decided on 2026-12-04 (the recommended option): the pods of a template whose network profile name is no longer in `networkProfiles`. Option (a): the template gets the setting `egress: none`, and the network rule of `policies.md`, section 11, stops its pods with `network_changed`. Consequence: a removed profile stops open terminals, as a removed permission of a file policy does. Option (b): the pods keep their last network policy until they stop for a different cause. Consequence: a pod keeps network access that the administrator removed, for a maximum of its lifetime. Recommendation: option (a), because the removal of a profile is a removal of network permissions, and warren must not keep a permission that the file removed. The text of sections 7.2 and 7.3 uses option (a). |
+| O8 | Decided on 2026-12-04 (the recommended option): a change of the switch `templates.enabled` in a file that warren reads again. This is the same decision as open item O9 of specification 02. Option (a): warren reads the switch only at its start, and a different value at a read gives an error record and no effect. Consequence: a change of the switch needs a new start of warren, which closes the open terminals one time. Option (b): warren always makes the store, and it examines the permission at each read. Consequence: no new start, but warren needs rules for a permission that is absent while it operates, and for sandboxes that lose their policy at a read. Recommendation: option (a), because the function and the permission change together, and an error in the file cannot stop the sandboxes of all user templates. The text of sections 4.1 and 7.1 uses option (a). |
+| O9 | Decided on 2026-12-04 (the recommended option): a field with no value when the default of `defaults` is more than the maximum of `limits`. Option (a): warren lowers the value to the maximum. Consequence: a template with no value can get less than the default of a file policy, and the file needs no change. Option (b): the parser refuses a file whose defaults are more than `limits`. Consequence: an administrator who makes a limit smaller must change `defaults` in the same step, or warren keeps the old file. Recommendation: option (a), because the status call then always tells the truth, and a file that is valid at this time stays valid. The text of section 6 uses option (a). |
+| O10 | Decided on 2026-12-04 (the recommended option): the storage type of a user template. Option (a): `base.storage.type` is permitted and applies to all scopes. Consequence: `persistent` gives a volume for each chat of each template, and `ephemeral` loses the files of the scope `user`. Option (b): the key is not permitted, and the storage type is the default of the scope. Consequence: a user template of the scope `chat` or `model` never keeps its files. Recommendation: option (b), because it is the rule of `defaults`, and each scope gets the type that it has in a file policy with no storage key. The text of sections 4 and 6 uses option (b). |
+| O11 | Decided on 2026-12-04 (the recommended option): the volume limit of a user for user templates. Option (a): the volumes of user templates count for the limit of a user in each scope. Consequence: a user at the limit cannot start a new template of the scope `user` before an administrator deletes a volume. Option (b): the count stays as it is, and the document only gives a warning. Consequence: persons with the Write permission can make volumes until `--max-volumes` or the quota of the namespace stops them. Recommendation: option (a), because the reason for the exemption of this time does not apply to templates that a user makes. The text of section 7.4 uses option (a). |
+| O12 | Decided on 2026-12-04 (the recommended option): a protection in warren against a person with the Write permission. Option (a): no new mechanism. The documents record the risks, and they recommend a second warren installation for a separate group of template makers. Consequence: each person with the Write permission is trusted with all terminals of the connection. Option (b): a limit for the rate of the write calls, and an allow list for the variables of a user template. Consequence: more keys in the template rules, and no protection against the access to files that the Write permission gives. Option (c): a second connection key that sees only the user templates. Consequence: file policies are safe from template makers, but an administrator must configure two connections in Open WebUI. Recommendation: option (a), because Open WebUI gives the access with the Write permission, and warren cannot remove it. The text of section 9 uses option (a). |
+| O13 | Decided on 2026-12-04 (the recommended option): which events the count of start failures of specification 07, section 5.3, includes. Specification 07 owns the definition and the one function that counts, `startFailed`. This is the same decision as open item O13 of specification 07, and this document follows it. Option (a): only pods with the phase `Failed`. Consequence: a template whose server never becomes ready gets no wait, and the time limits of the reaper are the only protection. Option (b): also a create request that Kubernetes refuses, and each pod that warren stops with `failed`, `start_error`, or `not_ready` before its first lease. Consequence: such a template gets the wait, and a slow image with a cold node can get a wait that it does not need. A refused create request includes a ResourceQuota that is full. After 2 such refusals, the sandbox has the wait, for a maximum of 5 minutes. Option (c): as option (b), and a second count for each policy. Consequence: a template that cannot start gets one wait for all its users, but a fault of one sandbox can stop the starts of all users of the template. Option (d): as option (b), but a refusal whose message has the text `exceeded quota` does not count. Consequence: a full quota gives no wait, and warren then depends on a message text of Kubernetes. Recommendation: option (b), because it is the recommendation of specification 07, and a template that never becomes ready then gets the wait. The text of section 9 uses option (b). The count and the wait apply after the work of specification 07. Before it, this work has no count of start failures. |
+| O14 | Decided on 2026-12-04 (the recommended option): when warren is ready with more than one runtime class. Specification 07, section 5.2.6, owns the definition. Open item O14 of specification 07 and open item O10 of specification 02 are the same decision. Option 1: ready when one class or more has the proof. Consequence: after a rollout, requests for user templates can get the status 503 or the code 1013 until the test of the class of the user templates ends. Option 2: ready only after each class had its first test. Consequence: no such time, but one class whose test is not possible delays each rollout. Recommendation: option 1, because a fault of one runtime must not stop the sandboxes of a different runtime. The text of section 7.6 uses option 1. The condition for the template cache applies with each option. |
+| O15 | Decided on 2026-12-04 (the recommended option): how a user learns that a schedule of `defaults` or of `templates.base` clears the files of a user template. This is the same decision as open item O11 of specification 05, and this document follows it. Option (a): the documents only. `docs/templates.md` tells the administrator to give the schedule to the users, and the notice at the reset gives the cause. Consequence: no new field, and a user who gets no information learns of the schedule at the first reset. Option (b): the template `data` gets two output fields of warren, with the schedule and with the time zone. Consequence: a client can show the schedule, but no recorded fact shows that Open WebUI 0.13.4 shows such a field. Recommendation: option (a), because a field that no client shows gives no information to a user. The text of sections 4 and 5.5 uses option (a). |
+| O16 | Decided on 2026-12-04 (the recommended option): the scheduled reset of specification 05 for a blocked user template. This is the same decision as open item O14 of specification 05, and this document follows it. Option (a): the schedule applies. Warren stops the pod, deletes the files, and makes the empty volume. Consequence: the use of that sandbox ends at the reset, until a person corrects the template. Option (b): warren does no scheduled reset for a blocked template. Consequence: a template that violates the rules keeps its files longer than a correct template. Recommendation: option (a), because the schedule comes from the administrator, and R12 stays true: the cause of the stop is the schedule. The text of section 7.3 uses option (a). |
+| O17 | Decided on 2026-12-04 (the recommended option): if a file with the key `templates` and with no file policy is valid. Option (a): the key `policies` stays necessary, with a minimum of one policy. Consequence: an installation that wants only user templates keeps one file policy that it does not use. Option (b): with `enabled: true`, a file with no policy is valid. Consequence: `newSet` changes, and the rule of the file then depends on the switch. Recommendation: option (a), because the rule of the file stays one rule, and one file policy has no cost. The text of section 4 uses option (a). |
+| O18 | Decided on 2026-12-04 (the recommended option): the network of a user template with no profile, when `defaults.network` has `egress: none`. Option (a): the default profile stays `internet`, and warren writes a warning at its start. Consequence: a user template gets more network access than the defaults of the file, and only a log record tells the administrator. Option (b): the parser refuses a file with the key `templates`, `egress: none` in `defaults.network`, and no `defaultNetworkProfile`. Consequence: an administrator with strict defaults must select the network of the user templates before warren accepts the file. Recommendation: option (b), because a user template must not get more network access than the defaults with no explicit key of the administrator. The text of section 4 uses option (b). |
+| O19 | Decided on 2026-12-04 (the recommended option): if the variables of `defaults.env` are in the sandboxes of the user templates. Option (a): `defaults.env` applies to each user template, as each other value of `defaults` does. The documents say that such a variable is not a place for a secret. Consequence: a person who makes a template can read each variable of `defaults.env` in its sandbox. Option (b): only `base.env` applies to a user template. Consequence: a default for all sandboxes, for example a system prompt, needs a second copy in `base.env`. Recommendation: option (a), because `defaults` then has one rule, and a person with the Write permission can already open each instance of the connection. The text of sections 4 and 9 uses option (a). |
+| O20 | Decided on 2026-12-04 (the recommended option): if a user template can replace a variable of `base.env`. Option (a): a user template can replace each variable of `base.env` whose name is not in `lockedEnv`. Consequence: an administrator who does not put a name into `lockedEnv` gives the control of that variable to the users. Option (b): each name of `base.env` is locked, and `lockedEnv` has more names that a user template cannot set. Consequence: a default that a user can replace must be in `defaults.env`, and not in `base.env`. Recommendation: option (b), because the safe result then needs no second list, and specification 07 uses `base` for settings that a user must not change. The text of sections 4 and 6 uses option (b). |
+| O21 | Decided on 2026-12-04 (the recommended option): a limit for the size of the reply of the template list. Option (a): no new limit. The maximum is `maxTemplates` times 33 KiB, which is 3.3 MiB with the default values. Consequence: Open WebUI can get a reply of that size, and the administrator makes `maxTemplates` smaller to limit it. Option (b): the list reply has no `env` for a user template. Consequence: a small reply, but no recorded fact shows if Open WebUI reads `env` from the list or from the read of one template. Option (c): a smaller limit for the variables of one template. Consequence: a small reply, and a long setup script or a long system prompt is not possible. Recommendation: option (a), because it removes no data that a client can need, and one key of the administrator limits the size. The text of section 5.5 uses option (a). The size in option (a) is not correct: the JSON escapes make the reply larger. Open item O28 applies. |
+| O22 | Decided on 2026-12-04 (the recommended option): the positions of `*` in a pattern of `allowedImages`. Option (a): `*` is permitted at each position. Consequence: a pattern such as `ghcr.io*` or `*/open-terminal:*` also permits an image of a different registry. Option (b): a pattern must have a `/`, and no `*` comes before the first `/`. Consequence: the registry host of each permitted image is exact. An image reference with no `/` agrees with no pattern, and the user must write the reference with its registry. Recommendation: option (b), because the registry is a trust decision of the administrator, and a pattern must not make it larger by accident. The text of sections 4 and 9 uses option (b). The consequence of option (b) is not correct in each case: the first part of each permitted image is exact, but it is not always a registry host. Open item O26 applies. |
 | O23 | Fact to get from the Open Terminal source code, which is a permitted source (`CONTRIBUTING.md`, section 1). Which component of Open Terminal 0.18.1 reads `OPEN_TERMINAL_START_DIR` and `OPEN_TERMINAL_SETUP_SCRIPT`, and with which time limit. The public documentation describes the current version, and not version 0.18.1. The second question: if the two variables have an effect with the start command of warren, which does not use the entry point of the image. The work records the answers in `open-terminal-api.md`, with the source file and the line. Step 5 of the cluster check `templates` proves the effect for the default image (section 10.1). If the variables have no effect, section 6 and `docs/templates.md` say so. Answered on 2026-12-04 from the source code of Open Terminal 0.18.1 (`env.py:232-243`, `cli.py:192-208`, `open_terminal/utils/setup.py:25-119`, `open_terminal/utils/fs.py:160-162`, `open_terminal/__main__.py:1-3`). See `open-terminal-api.md`, section 8.4.1. The command `run` of `cli.py` reads the two variables. It runs the script before the server listens, with no time limit. The two variables have an effect with the start command of warren, because the working directory of the pod is `/home/user`. The script does not get the variables with the prefix `OPEN_TERMINAL_`. A value of `OPEN_TERMINAL_START_DIR` outside the home directory has no effect. Step 5 of the cluster check `templates` still gives the proof for the default image. |
-| O24 | Not decided: the rule for the name of a user template. Option (a): the rule of a file policy only (section 6). Consequence: a user template can have the name of a file policy, or a name with format characters that looks the same, and Open WebUI shows the two names. Option (b): warren also refuses the Unicode format characters (the class Cf, U+2028, and U+2029), and a name that a file policy has. Consequence: a name that Open WebUI accepts can get the status 422, and a later file policy with the same name makes a template blocked. Recommendation: option (a), because Open WebUI shows the names, and warren puts the name in no object name, label, annotation, or log record. The text of sections 6 and 9 uses option (a) until the owner decides. |
+| O24 | Decided on 2026-12-04 (the recommended option): the rule for the name of a user template. Option (a): the rule of a file policy only (section 6). Consequence: a user template can have the name of a file policy, or a name with format characters that looks the same, and Open WebUI shows the two names. Option (b): warren also refuses the Unicode format characters (the class Cf, U+2028, and U+2029), and a name that a file policy has. Consequence: a name that Open WebUI accepts can get the status 422, and a later file policy with the same name makes a template blocked. Recommendation: option (a), because Open WebUI shows the names, and warren puts the name in no object name, label, annotation, or log record. The text of sections 6 and 9 uses option (a). |
 | O25 | Not decided. Conflict found on 2026-12-04 in the source code of Open WebUI 0.13.4 (`utils/terminals.py:140-148`, `routers/templates.py:103-118`). Before each `PATCH` and `DELETE`, Open WebUI sends `GET api/v1/terminals/templates/{id}`. It sends the write call only after a success of that read. Section 5.5 gives the status 503 for the read of a held template, and the status 404 for a template in deletion. Thus through Open WebUI a person cannot delete a held template, and cannot send a second delete call for a template in deletion. Section 5.4 says that the delete call is possible for these two states. The reaper continues a delete that started, thus no delete is lost. Option (a): keep the design. Section 5.4 and `docs/templates.md` say that only a client that is not Open WebUI, or an administrator with `kubectl`, can delete a held template. Consequence: no change of the API. The repair procedure of a held template in `docs/templates.md` also gives the delete with `kubectl`. Option (b): the read of one template gives the status 200 for a held template, with the ID and empty data. Consequence: a person can delete it in Open WebUI. But Open WebUI uses the same read for each request of paths A, B, and C. Each such request then gets a later refusal, and the edit dialog shows empty fields. Recommendation: option (a), because a held template needs an administrator in each case, and the read calls must give the true state. The text of sections 5.4 and 5.5 does not change until the owner decides. |
+| O26 | Not decided. Found on 2026-12-05 during the implementation. The rule of open item O22, option (b), makes the first part of each pattern of `allowedImages` exact. It does not make that part a registry host. The container runtime reads a first part with no `.`, no `:`, and not `localhost` as a namespace on Docker Hub. Thus the pattern `registry/terminals/*`, for a registry with the name `registry` (for example a name of the cluster DNS), permits the images of the namespace `registry` on Docker Hub. The owner of that namespace can publish images there. Option (a): the parser also requires that the first part of each pattern has a `.` or a `:`, or is `localhost`. Consequence: the registry of each permitted image is the text that the administrator wrote. A Docker Hub image needs the full form `docker.io/<namespace>/<name>`, in the pattern and in the field `image` of the template, because warren adds no default registry. A file with a pattern such as `myorg/app:*` is not valid after the upgrade, thus the release notes must name the change. Option (b): no change of the parser. Sections 4 and 9 say that the first part of each permitted image is exact, and that a first part with no `.`, no `:`, and not `localhost` is a namespace on Docker Hub. Consequence: the protection depends on a warning that the administrator must read (`docs/templates.md`, section 3.5). Recommendation: option (a), because the aim of open item O22 is that a pattern does not make the trust in registries larger by accident, and option (a) costs only a longer reference. The code uses option (b) until the owner decides (`validImagePattern` in `internal/policy/decode.go`). |
+| O27 | Not decided. Found on 2026-12-05 during the implementation. A `*` after the tag of a pattern also agrees with `@sha256:` and a digest. Kubernetes then pulls the image of the digest, and ignores the tag. Thus the pattern `registry.example/app:1.*` permits each image of the repository `registry.example/app`. Option (a): no change of the code. Section 9 says that a pattern with `*` after the repository name permits each image of the repository. To permit one image, the administrator writes the pattern with no `*`, or with its digest. Consequence: a tag pattern is a convenience, and not a limit. Option (b): option (a), and warren also refuses an image with `@` when the pattern that it agrees with has no `@`. Consequence: the pattern `app:1.*` then permits only tags, and a user cannot give a digest with a tag pattern. The protection is small: a person who can push a digest to the repository can also push the tag `1.x` with each content. Recommendation: option (a), because the trust unit is the repository and the persons who can push to it, and a tag gives no protection against them. The code uses option (a) until the owner decides. `docs/templates.md`, section 3.5, and `threat-model.md` have the sentence of option (a). |
+| O28 | Not decided. Found on 2026-12-05 during the implementation. The size of the list reply in open item O21 is not correct. The limit of 32 KiB for the variables of a template counts the bytes before the JSON encoding (section 6, `variables` in `internal/template/rules.go`). The JSON encoding of a reply (`httpx.WriteJSON`) writes each control character except `\b`, `\t`, `\n`, `\f`, and `\r`, and also `<`, `>`, `&`, U+2028, and U+2029, as 6 bytes. A value can have each such character except NUL. Thus one template can have approximately 200 KiB in the list, and the list can have approximately 20 MiB with 100 templates, and not 3.3 MiB (section 5.5). A ConfigMap that a person writes with `kubectl`, with more than 32 KiB of variables, is a blocked template, and the list has its stored data. That case needs write access to the sandbox namespace. The owner approved open item O21, option (a), with a size that is 6 times too small. Option (a): keep option (a) of open item O21 with the correct size, and no new limit. Consequence: Open WebUI can get a list of approximately 20 MiB at each terminal list. The administrator makes `maxTemplates` smaller to limit it. Option (b): the limit of 32 KiB counts the size of the variables after the JSON encoding. Consequence: the list has a maximum of approximately 3.3 MiB again. A value with many `<`, `>`, or `&` characters gets the status 422 before it has 32 KiB. The text of section 5.6 for `env` must say that the size is after the JSON encoding. Option (c): option (b) of open item O21: the list reply has no `env` for a user template. Consequence: a small reply, but no recorded fact shows if Open WebUI reads `env` from the list or from the read of one template. Recommendation: option (a), because only persons with the Write permission can make such values, section 9 already trusts them with all user templates, and `maxTemplates` limits the total. The code uses option (a) until the owner decides. |
 
 ## 14. Acceptance
 

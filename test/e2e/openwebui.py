@@ -141,6 +141,13 @@ UUID_FORM = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 # The detail of warren for a memory limit above templates.limits.memory of
 # policies.yaml (specification 06, section 5.6).
 MEMORY_TEXT = "memory_limit: the value must be from 16Mi to 1Gi"
+# The close texts of warren (internal/proxy/ws.go and the texts for the
+# reason of a stop in internal/kube/manager.go). E24 gives the answer to Q8
+# with the restart text. E62 and E86 apply that answer to the text of their
+# reason (function q8_close).
+RESTART_TEXT = "The server restarts"
+MAX_LIFETIME_TEXT = "The terminal restarts: maximum lifetime"
+TEMPLATE_DELETED_TEXT = "The terminal stops: a person deleted it"
 # A temporary chat ID for the terminal sessions and the events WebSockets.
 # Open WebUI does no chat check for it (protocol.md, section 6.1).
 CHAT_WS = "local:e2e-websockets"
@@ -1543,6 +1550,18 @@ def e60(c):
     c.check(len(after) == 1 and after != before, "the read starts a new pod")
 
 
+def q8_close(q8, text):
+    """Return the close [code, text] that the client gets when warren closes
+    with the code of q8 and the text `text`, by the answer to Q8 (E24).
+
+    If the client got the restart text of warren in E24, Open WebUI passes
+    the text of warren, and the client gets `text`. Otherwise Open WebUI does
+    not pass the text of warren: the client gets the same text as in E24
+    (an empty text, or a text of Open WebUI)."""
+    code, got = q8[0], q8[1]
+    return [code, text if got == RESTART_TEXT else got]
+
+
 async def e62_async(c):
     sid = new_session("alice", "short-life")
     ws = await ws_first("alice", "short-life", f"api/terminals/{sid}")
@@ -1559,7 +1578,9 @@ async def e62_async(c):
     # With no answer to Q8 the case cannot do this comparison: that is a
     # FAIL (an earlier case failed), not a pass with nothing to compare.
     if c.check(q8 is not None, "an answer to Q8 from E24 exists (close of the terminal WebSocket)"):
-        c.check(value[1] == q8[1], "the text agrees with the answer to Q8 (E24)", [value, q8])
+        expected = q8_close(q8, MAX_LIFETIME_TEXT)
+        c.check(value[1] == expected[1], "the text agrees with the answer to Q8 (E24) for the reason max_lifetime",
+                [value, q8, expected])
     r = read_file("alice", "short-life", f"{HOME}/e2e-62.txt")
     c.check(r.status == 200 and r.body == b"e2e-62\n", "the file has the same content", r)
     after = uids(sandboxes("short-life", ctx("alice")))
@@ -1718,11 +1739,14 @@ async def e86_async(c):
     c.check(access(audit(m), "DELETE", f"/api/v1/terminals/templates/{tid}", status=200), "the log has the DELETE call with the status 200")
     if c.check(closed is not None, "the WebSocket closes"):
         value = c.record("E86 close at the client", list(closed[:2]))
+        c.check(value[0] == 1012, "the close code is 1012", value)
         q8 = STATE.get("E24 terminal close") or EXPECTED.get("E24 close of the terminal WebSocket")
-        # With no answer to Q8 the case cannot compare the close: that is a
+        # With no answer to Q8 the case cannot compare the text: that is a
         # FAIL (an earlier case failed), as in E62.
         if c.check(q8 is not None, "an answer to Q8 from E24 exists (close of the terminal WebSocket)"):
-            c.check(value == list(q8), "the close has the code and the text of the answer to Q8", [value, q8])
+            expected = q8_close(q8, TEMPLATE_DELETED_TEXT)
+            c.check(value[1] == expected[1], "the text agrees with the answer to Q8 (E24) for the reason template_deleted",
+                    [value, q8, expected])
     else:
         await ws.close()
 

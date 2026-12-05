@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http/httptest"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1034,5 +1037,22 @@ func TestStartWaitsForADecidedStop(t *testing.T) {
 	waitFor(t, "new pod", func() bool { p := e.m.pod(name); return p != nil && p.UID != old })
 	if n := e.podDeletes(name); n != 1 {
 		t.Errorf("delete requests = %d, want only the delete of the test", n)
+	}
+}
+
+// Cases E62 and E86 of the end-to-end test apply the answer to Q8 to the
+// text of their reason. Thus the constants of the test program must be the
+// texts that warren sends for these reasons.
+func TestEndToEndCauseTexts(t *testing.T) {
+	src, err := os.ReadFile("../../test/e2e/openwebui.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(src), "\n")
+	for name, reason := range map[string]string{"MAX_LIFETIME_TEXT": "max_lifetime", "TEMPLATE_DELETED_TEXT": "template_deleted"} {
+		line := name + " = " + strconv.Quote(causeText(reason))
+		if !slices.Contains(lines, line) {
+			t.Errorf("test/e2e/openwebui.py does not have the line %s", line)
+		}
 	}
 }

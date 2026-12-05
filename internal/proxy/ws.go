@@ -61,6 +61,12 @@ const (
 	closeNotFound  = 4004
 )
 
+// restartText is the text of the close with the code 1012 when warren
+// stops (docs/specs/01-end-to-end-test.md, case E24, and open item O16).
+// Cases E24, E62 and E86 of the end-to-end test use the same text
+// (test/e2e/openwebui.py, RESTART_TEXT).
+const restartText = "The server restarts"
+
 const (
 	maxAuthMessageBytes = 64 << 10
 	maxHandshakeBytes   = 64 << 10
@@ -178,7 +184,7 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 		p.mu.Unlock()
 		info.Detail = "warren stops"
 		w.Header().Set("Retry-After", "5")
-		httpx.Error(w, http.StatusServiceUnavailable, "The server restarts")
+		httpx.Error(w, http.StatusServiceUnavailable, restartText)
 		return
 	}
 	p.sockets.Add(1)
@@ -753,7 +759,7 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	case first.side == sideSandbox:
 		closeConn(s.client, sandboxCloseCode(first.code), first.text)
 	default:
-		closeConn(s.client, websocket.CloseServiceRestart, "The server restarts")
+		closeConn(s.client, websocket.CloseServiceRestart, restartText)
 		closeConn(s.sandbox, websocket.CloseGoingAway, "")
 	}
 
