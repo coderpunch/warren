@@ -46,9 +46,6 @@ EXPECTED = {
     "E5 reply of Open WebUI to DELETE": None,
     "E5 calls to warren": None,
     "E5 body has the detail text of warren": None,
-    "E9 reply of Open WebUI to POST": None,
-    "E9 reply of Open WebUI to PATCH": None,
-    "E9 calls to warren": None,
     "E10 instance call in the time of the case (Q6, path A)": None,
     "E14 reply for the model e2e-private": None,
     "E18 Location of /c at the client": None,
@@ -68,6 +65,14 @@ EXPECTED = {
     "E62 close at the client": None,
     "E70 reply for bob": None,
     "E70 request of bob comes to warren": None,
+    "E80 reply of Open WebUI to POST": None,
+    "E83 reply of Open WebUI to PATCH": None,
+    "E83 body has the detail text of warren": None,
+    "E84 PATCH comes to warren": None,
+    "E84 reply of Open WebUI to PATCH": None,
+    "E85 POST comes to warren": None,
+    "E85 reply of Open WebUI to POST": None,
+    "E86 close at the client": None,
 }
 
 # The predictions of the documents for the values above (section 5 and
@@ -79,9 +84,6 @@ PREDICTED = {
     "E5 reply of Open WebUI to DELETE": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
     "E5 calls to warren": ["GET 200", "PATCH 403", "GET 200", "DELETE 403"],
     "E5 body has the detail text of warren": [True, True],
-    "E9 reply of Open WebUI to POST": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
-    "E9 reply of Open WebUI to PATCH": [404, "Template not found"],
-    "E9 calls to warren": ["POST 403", "GET 404"],
     "E10 instance call in the time of the case (Q6, path A)": False,
     "E14 reply for the model e2e-private": [403, "Model access denied"],
     "E18 Location of /c at the client": "/x",
@@ -101,6 +103,14 @@ PREDICTED = {
     "E62 close at the client": [1012, ""],
     "E70 reply for bob": [403, "Instance access denied"],
     "E70 request of bob comes to warren": False,
+    "E80 reply of Open WebUI to POST": 201,
+    "E83 reply of Open WebUI to PATCH": [422, "memory_limit: the value must be from 16Mi to 1Gi"],
+    "E83 body has the detail text of warren": True,
+    "E84 PATCH comes to warren": True,
+    "E84 reply of Open WebUI to PATCH": [409, "The scope cannot change while the terminal has instances. Delete the instances first."],
+    "E85 POST comes to warren": True,
+    "E85 reply of Open WebUI to POST": [422, "image: the server does not permit this image"],
+    "E86 close at the client": [1012, ""],
 }
 
 # Open item O8 (open-terminal-api.md, section 7.2): a client of Open WebUI
@@ -122,6 +132,15 @@ USERS = ["admin", "alice", "bob"]
 EMAIL = {u: u + "@e2e.example" for u in USERS}
 POLICY_TEXT = "The policy of this terminal does not permit this user"
 READ_ONLY_TEXT = "Templates are read-only. An administrator defines them in the warren configuration."
+# The sandbox image of the test. It is the pattern of templates.allowedImages
+# in policies.yaml (specification 06, section 10.2).
+TERMINAL_IMAGE = "ghcr.io/open-webui/open-terminal:0.18.1-openshift"
+# The text form of a template ID that Open WebUI sends (specification 06,
+# section 5.2).
+UUID_FORM = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# The detail of warren for a memory limit above templates.limits.memory of
+# policies.yaml (specification 06, section 5.6).
+MEMORY_TEXT = "memory_limit: the value must be from 16Mi to 1Gi"
 # A temporary chat ID for the terminal sessions and the events WebSockets.
 # Open WebUI does no chat check for it (protocol.md, section 6.1).
 CHAT_WS = "local:e2e-websockets"
@@ -746,10 +765,12 @@ def e7(c):
 
 
 def e6(c):
+    # The user templates are on (specification 06, section 5.1): the list
+    # has the names of templates.networkProfiles, and never custom.
     r = templates(f"/connections/{CONNECTION}/status")
     profiles = (r.json() or {}).get("network_profiles") or []
     c.check(r.status == 200, "status 200", r)
-    c.check({"internet", "none", "custom"} <= set(profiles), "network_profiles has internet, none, and custom", profiles)
+    c.check({"internet", "none"} <= set(profiles) and "custom" not in profiles, "network_profiles has internet and none, and not custom", profiles)
 
 
 def model_public():
@@ -1565,24 +1586,152 @@ def e5(c):
     c.check(sel("spare") in ids, "the terminal list of admin has spare")
 
 
-def e9(c):
-    new_id = str(uuid.uuid4())
-    data = {"name": "E2E new terminal", "scope": "user", "image": None, "cpu_limit": None, "memory_limit": None,
+# Specification 06, section 10.2: user templates through Open WebUI. The
+# cases come after E5 in step 8 of the sequence.
+
+def template_data(**changes):
+    """The eight fields that the dialog of Open WebUI sends (protocol.md, section 4.6.1)."""
+    data = {"name": "e2e-user", "scope": "user", "image": TERMINAL_IMAGE, "cpu_limit": None, "memory_limit": "512Mi",
             "storage": None, "network_profile": None, "env": None}
+    data.update(changes)
+    return data
+
+
+def template_objects(tid, kind):
+    """The pods or volumes with the template label of tid, also in deletion."""
+    return items(SANDBOXES, kind, "-l", P + "template=" + tid)
+
+
+def template_configmaps():
+    return [x["metadata"]["name"] for x in items(SANDBOXES, "configmaps", "-l", P + "kind=template")]
+
+
+def memory_limit(pod):
+    return ((pod["spec"]["containers"][0].get("resources") or {}).get("limits") or {}).get("memory")
+
+
+def template_read(tid):
+    r = templates(f"/{q(sel(tid))}")
+    data = (r.json() or {}).get("data") if r.status == 200 else None
+    return r, data if isinstance(data, dict) else {}
+
+
+def e80(c):
+    tid = str(uuid.uuid4())
     m = mark()
-    _, before = terminal_list("admin")
-    p = templates("", method="POST", body={"id": new_id, "connection_id": CONNECTION, "data": data})
-    c.record("E9 reply of Open WebUI to POST", [p.status, p.detail()])
-    ch = templates(f"/{q(sel(new_id))}", method="PATCH", body=data)
-    c.record("E9 reply of Open WebUI to PATCH", [ch.status, ch.detail()])
+    r = templates("", method="POST", body={"id": tid, "connection_id": CONNECTION, "data": template_data()})
+    c.check(200 <= r.status < 300, "Open WebUI accepts the make call", r)
+    # protocol.md, section 4.6.1 predicts the status 201 from the source.
+    c.record("E80 reply of Open WebUI to POST", r.status)
+    reply = (r.json() or {}).get("id")
+    c.check(isinstance(reply, str) and re.fullmatch(UUID_FORM, reply) is not None and reply == tid, "the ID has the form of a UUID in lower-case letters", reply)
     recs = audit(m)
-    calls = [f"{x.get('method')} {x.get('status')}" for x in access(recs, "POST", "/api/v1/terminals/templates")]
-    calls += [f"{x.get('method')} {x.get('status')}" for x in access(recs, prefix=f"/api/v1/terminals/templates/{new_id}")]
-    c.record("E9 calls to warren", calls)
-    c.check(all(x == "POST 403" for x in calls if x.startswith("POST")), "a POST that comes to warren has the status 403", calls)
-    c.check(not [x for x in calls if x.startswith("PATCH")], "the PATCH does not come to warren", calls)
-    _, after = terminal_list("admin")
-    c.check(set(after) <= set(before) and sel(new_id) not in after, "the terminal list of admin has no new terminal", sorted(set(after) - set(before)))
+    c.check(access(recs, "POST", "/api/v1/terminals/templates", status=200), "the log has POST /api/v1/terminals/templates with the status 200",
+            access(recs, "POST", "/api/v1/terminals/templates"))
+    c.check(f"warren-template-{tid}" in template_configmaps(), "the ConfigMap warren-template-<id> exists", template_configmaps())
+    _, ids = terminal_list("admin")
+    if c.check(sel(tid) in ids, "the terminal list of admin has the terminal", ids):
+        STATE["E80 template"] = tid
+
+
+def e81(c):
+    tid = need("E80 template")
+    grants = [{"principal_type": "user", "principal_id": ID["alice"], "permission": "read"}]
+    s = templates(f"/{q(sel(tid))}/access", body={"access_grants": grants}, method="POST")
+    c.check(200 <= s.status < 300, "Open WebUI accepts the share", s)
+    m = mark()
+    r = term("alice", tid, "GET", "files/cwd")
+    c.check(r.status == 200, "files/cwd of alice gets the status 200", r)
+    pods = sandboxes(tid)
+    c.check(len(pods) == 1, "one pod has the label with the template ID", uids(pods))
+    c.check(pods and memory_limit(pods[0]) == "512Mi", "the memory limit of the pod is 512Mi", pods and memory_limit(pods[0]))
+    recs = [x for x in access(audit(m), path="/files/cwd") if x.get("template") == tid]
+    c.check(any(x.get("context") == ctx("alice") for x in recs), "the log has the context user:<id of alice>", recs)
+
+
+def e82(c):
+    tid = need("E80 template")
+    before = uids(sandboxes(tid, ctx("alice")))
+    m = mark()
+    p = templates(f"/{q(sel(tid))}", method="PATCH", body=template_data(memory_limit="1Gi"))
+    c.check(p.status == 200, "Open WebUI accepts the change call", p)
+    c.check(access(audit(m), "PATCH", f"/api/v1/terminals/templates/{tid}", status=200), "the log has the PATCH call with the status 200")
+    c.check(len(before) == 1 and uids(sandboxes(tid, ctx("alice"))) == before, "the pod of alice has the same UID before the restart", before)
+    r = operation("restart", tid, "alice")
+    c.check(r.status == 200, "the restart operation gets 200", r)
+    after = sandboxes(tid, ctx("alice"))
+    c.check(len(after) == 1 and uids(after) != before, "a new pod operates", [before, uids(after)])
+    c.check(after and memory_limit(after[0]) == "1Gi", "the new pod has the memory limit 1Gi", after and memory_limit(after[0]))
+
+
+def e83(c):
+    tid = need("E80 template")
+    m = mark()
+    p = templates(f"/{q(sel(tid))}", method="PATCH", body=template_data(memory_limit="64Gi"))
+    c.check(access(audit(m), "PATCH", f"/api/v1/terminals/templates/{tid}", status=422), "the log has the PATCH call with the status 422")
+    _, data = template_read(tid)
+    c.check(data.get("memory_limit") == "1Gi", "the terminal keeps 1Gi", data.get("memory_limit"))
+    c.record("E83 reply of Open WebUI to PATCH", [p.status, p.detail()])
+    c.record("E83 body has the detail text of warren", p.detail() == MEMORY_TEXT)
+
+
+def e84(c):
+    tid = need("E80 template")
+    c.check(sandboxes(tid, ctx("alice")), "the pod of alice exists")
+    m = mark()
+    p = templates(f"/{q(sel(tid))}", method="PATCH", body=template_data(memory_limit="1Gi", scope="chat"))
+    calls = access(audit(m), "PATCH", f"/api/v1/terminals/templates/{tid}")
+    came = c.record("E84 PATCH comes to warren", bool(calls))
+    c.record("E84 reply of Open WebUI to PATCH", [p.status, p.detail()])
+    if came:
+        c.check(all(x.get("status") == 409 for x in calls), "the log has the PATCH call with the status 409", calls)
+        _, data = template_read(tid)
+        c.check(data.get("scope") == "user", "the terminal keeps the scope user", data.get("scope"))
+
+
+def e85(c):
+    need("E80 template")
+    before = template_configmaps()
+    m = mark()
+    r = templates("", method="POST", body={"id": str(uuid.uuid4()), "connection_id": CONNECTION,
+                                          "data": template_data(name="e2e-refused", image="e2e.invalid/not-permitted:1")})
+    calls = access(audit(m), "POST", "/api/v1/terminals/templates")
+    came = c.record("E85 POST comes to warren", bool(calls))
+    c.record("E85 reply of Open WebUI to POST", [r.status, r.detail()])
+    if came:
+        c.check(all(x.get("status") == 422 for x in calls), "the log has the POST call with the status 422", calls)
+        c.check(template_configmaps() == before and len(before) == 1, "no second ConfigMap exists", template_configmaps())
+
+
+async def e86_async(c):
+    tid = need("E80 template")
+    sid = new_session("alice", tid)
+    ws = await ws_first("alice", tid, f"api/terminals/{sid}")
+    await ws.send(b'echo "e2e-$((80+6)) ok"\n')
+    found, buf = await ws.output(rb"e2e-86 ok")
+    c.check(found, "the terminal of alice operates", buf[-200:])
+    m = mark()
+    delete = asyncio.ensure_future(asyncio.to_thread(templates, f"/{q(sel(tid))}", "admin", "DELETE"))
+    closed = await ws.wait_closed(120)
+    d = await delete
+    c.check(d.status == 200, "Open WebUI accepts the delete call", d)
+    c.check(access(audit(m), "DELETE", f"/api/v1/terminals/templates/{tid}", status=200), "the log has the DELETE call with the status 200")
+    if c.check(closed is not None, "the WebSocket closes"):
+        value = c.record("E86 close at the client", list(closed[:2]))
+        q8 = STATE.get("E24 terminal close") or EXPECTED.get("E24 close of the terminal WebSocket")
+        # With no answer to Q8 the case cannot compare the close: that is a
+        # FAIL (an earlier case failed), as in E62.
+        if c.check(q8 is not None, "an answer to Q8 from E24 exists (close of the terminal WebSocket)"):
+            c.check(value == list(q8), "the close has the code and the text of the answer to Q8", [value, q8])
+    else:
+        await ws.close()
+
+    def gone():
+        return not template_objects(tid, "pods") and not template_objects(tid, "pvc") and f"warren-template-{tid}" not in template_configmaps()
+    c.check(await asyncio.to_thread(wait, gone, 240, 5), "in 240 s, no pod, no volume, and no ConfigMap has the ID")
+    for u in ("admin", "alice"):
+        _, ids = terminal_list(u)
+        c.check(sel(tid) not in ids, f"the terminal list of {u} does not have the terminal", ids)
 
 
 # 5.7, step 9 of the sequence
@@ -1670,7 +1819,8 @@ SEQUENCE = [
     ("E40", e40),
     ("E50", e50), ("E54", e54), ("E51", e51), ("E52", e52), ("E55", e55), ("E53", e53),
     ("E60", e60), ("E62", via_loop(e62_async)),
-    ("E5", e5), ("E9", e9),
+    ("E5", e5), ("E80", e80), ("E81", e81), ("E82", e82), ("E83", e83), ("E84", e84), ("E85", e85),
+    ("E86", via_loop(e86_async)),
     ("E61", e61),
 ]
 

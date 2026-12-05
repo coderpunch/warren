@@ -1,6 +1,6 @@
 # Specification 05: scheduled reset
 
-Status: approved. The owner decided open items O1, O2, O3, O4, and O7 on 2026-11-28. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 7. The work is implemented, except the parts for specification 06: the rules and the tests for the user templates (sections 3, 4.4, and 4.5). The time of this work is in the key `timeout-minutes` of `e2e.yml` of specification 01. No run of that workflow exists yet.
+Status: approved. The owner decided open items O1, O2, O3, O4, and O7 on 2026-11-28. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 7. The work is implemented. The parts for specification 06, the rules and the tests for the user templates (sections 3, 4.4, and 4.5), are implemented with the work of specification 06. The time of this work is in the key `timeout-minutes` of `e2e.yml` of specification 01. No run of that workflow exists yet.
 
 ## 1. Purpose
 

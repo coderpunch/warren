@@ -21,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/kubetest"
 )
 
 var volumeResource = corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
@@ -30,131 +31,30 @@ const protection = "kubernetes.io/pvc-protection"
 // storedVolume returns the volume that the simulated API server has. It
 // does not use the client: a reactor cannot call the client.
 func (e *testEnv) storedVolume(name string) *corev1.PersistentVolumeClaim {
-	obj, err := e.client.Tracker().Get(volumeResource, testNamespace, name)
-	if err != nil {
+	obj := e.volumesServer.Stored(testNamespace, name)
+	if obj == nil {
 		return nil
 	}
-	return obj.(*corev1.PersistentVolumeClaim).DeepCopy()
+	return obj.(*corev1.PersistentVolumeClaim)
 }
 
 // storeVolume writes a volume to the simulated API server with a new
 // resource version.
 func (e *testEnv) storeVolume(v *corev1.PersistentVolumeClaim) {
 	e.t.Helper()
-	v.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
-	if err := e.client.Tracker().Update(volumeResource, v, testNamespace); err != nil {
+	if err := e.volumesServer.Store(v); err != nil {
 		e.t.Errorf("write of a volume to the simulated API server: %v", err)
-	}
-}
-
-// mergeJSON applies a JSON merge patch (RFC 7386) to an object.
-func mergeJSON(object, patch map[string]any) {
-	for key, value := range patch {
-		part, isObject := value.(map[string]any)
-		switch {
-		case value == nil:
-			delete(object, key)
-		case isObject:
-			target, ok := object[key].(map[string]any)
-			if !ok {
-				target = map[string]any{}
-				object[key] = target
-			}
-			mergeJSON(target, part)
-		default:
-			object[key] = value
-		}
 	}
 }
 
 // strictVolumes makes the simulated API server do for a volume what the API
 // server of Kubernetes does, and what the simulated cluster of client-go
-// does not do:
-//
-//   - Each write gives the volume a new resource version.
-//   - An update or a patch with a resource version that is not the current
-//     version gets the status 409.
-//   - A delete with a UID or a resource version that is not the current one
-//     gets the status 409.
-//   - A delete of a volume that has a finalizer sets the deletion time. The
-//     volume stays until a test removes it.
-//
-// Without these rules, a test cannot find a write that lost its condition.
+// does not do (kubetest.Strict). Without these rules, a test cannot find a
+// write that lost its condition. A volume with a finalizer stays after a
+// delete until a test removes it.
 func (e *testEnv) strictVolumes() {
-	conflict := func(name, text string) error {
-		e.conflicts.Add(1)
-		return apierrors.NewConflict(corev1.Resource("persistentvolumeclaims"), name, errors.New(text))
-	}
-	e.client.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		v := action.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
-		v.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
-		return false, nil, nil
-	})
-	e.client.PrependReactor("update", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		v := action.(k8stesting.UpdateAction).GetObject().(*corev1.PersistentVolumeClaim)
-		cur := e.storedVolume(v.Name)
-		if cur == nil {
-			return false, nil, nil
-		}
-		if v.ResourceVersion != "" && v.ResourceVersion != cur.ResourceVersion {
-			return true, nil, conflict(v.Name, "the object has been modified")
-		}
-		v.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
-		return false, nil, nil
-	})
-	e.client.PrependReactor("patch", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		patch := action.(k8stesting.PatchAction)
-		cur := e.storedVolume(patch.GetName())
-		if cur == nil {
-			return false, nil, nil
-		}
-		if patch.GetPatchType() != types.MergePatchType {
-			return true, nil, errors.New("the simulated API server has only the merge patch for a volume")
-		}
-		var change map[string]any
-		if err := json.Unmarshal(patch.GetPatch(), &change); err != nil {
-			return true, nil, err
-		}
-		if meta, ok := change["metadata"].(map[string]any); ok {
-			if version, ok := meta["resourceVersion"]; ok && version != cur.ResourceVersion {
-				return true, nil, conflict(cur.Name, "the object has been modified")
-			}
-		}
-		raw, _ := json.Marshal(cur)
-		var object map[string]any
-		_ = json.Unmarshal(raw, &object)
-		mergeJSON(object, change)
-		raw, _ = json.Marshal(object)
-		next := &corev1.PersistentVolumeClaim{}
-		if err := json.Unmarshal(raw, next); err != nil {
-			return true, nil, err
-		}
-		e.storeVolume(next)
-		return true, next, nil
-	})
-	e.client.PrependReactor("delete", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		del := action.(k8stesting.DeleteAction)
-		cur := e.storedVolume(del.GetName())
-		if cur == nil {
-			return false, nil, nil
-		}
-		if pre := del.GetDeleteOptions().Preconditions; pre != nil {
-			if pre.UID != nil && *pre.UID != cur.UID {
-				return true, nil, conflict(cur.Name, "the UID in the precondition is not the UID of the object")
-			}
-			if pre.ResourceVersion != nil && *pre.ResourceVersion != cur.ResourceVersion {
-				return true, nil, conflict(cur.Name, "the resource version in the precondition is not the version of the object")
-			}
-		}
-		if len(cur.Finalizers) > 0 {
-			if cur.DeletionTimestamp == nil {
-				now := metav1.NewTime(e.clock.Now())
-				cur.DeletionTimestamp = &now
-				e.storeVolume(cur)
-			}
-			return true, nil, nil
-		}
-		return false, nil, nil
+	e.volumesServer = kubetest.NewStrict(e.client, volumeResource, kubetest.Options{
+		Versions: &e.version, Conflicts: &e.conflicts, Now: e.clock.Now,
 	})
 }
 

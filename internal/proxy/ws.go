@@ -18,6 +18,7 @@ import (
 	"github.com/coderpunch/warren/internal/backend"
 	"github.com/coderpunch/warren/internal/httpx"
 	"github.com/coderpunch/warren/internal/scope"
+	"github.com/coderpunch/warren/internal/template"
 )
 
 // wsAuth is the method by which a WebSocket route gets its credential.
@@ -208,6 +209,9 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	rt, rerr := p.resolveRoute(id, sessionID)
 	if rerr != nil {
 		info.Detail = rerr.detail
+		if rerr.kind != "" {
+			p.opts.Metrics.ProxyError(rerr.kind)
+		}
 		closeAndWait(conn, rerr.close, rerr.detail)
 		return
 	}
@@ -266,6 +270,12 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 		case errors.Is(err, backend.ErrVolumeLimit):
 			p.opts.Metrics.ProxyError("limit")
 			refuse(closeForbidden, "You have too many terminals with saved files", "volume limit")
+		case errors.Is(err, backend.ErrTemplateRules):
+			// The code 4003 stops the browser client: a second attempt
+			// does not help (docs/specs/06-writable-templates.md, section
+			// 7.5).
+			p.opts.Metrics.ProxyError("rules")
+			refuse(closeForbidden, template.TextBlocked, rulesDetail(err))
 		case errors.Is(err, backend.ErrNotReady), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 			// The browser client tries again after code 1013.
 			p.opts.Metrics.ProxyError("not_ready")

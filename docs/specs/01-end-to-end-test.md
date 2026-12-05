@@ -363,18 +363,18 @@ Rule for a result that has the word "Record":
 | E3 | `alice` gets the terminal list before E4. She has the Read permission on the connection, and no person shared a terminal with her. | Status 200. Record the list. Answers Q1 for the state before a share. The documentation predicts a list with no terminal (P5). |
 | E4 | `admin` shares each terminal with `alice` and with `bob`. The share is the use-only access grant of one terminal (P1), with the route of open item O1. Each grant is `{"principal_type": "user", "principal_id": "<user ID>", "permission": "read"}` (`protocol.md`, section 10.4). `admin` does not change the connection. | Open WebUI accepts each share with a status from 200 to 299. Record if a call for the share comes to warren (the log), and its status. The source predicts one call for each share: `GET /api/v1/terminals/templates/{id}` with the status 200, and no write call (`protocol.md`, section 10.4). Answers Q2. The cases below need this access. A refusal is result 1 of the stop condition (section 3.2). |
 | E5 | `admin` sends the change call and the delete call for the terminal `spare` through Open WebUI. | If a call comes to warren, the log has it with the status 403. The source predicts for each call: `GET /api/v1/terminals/templates/spare` with the status 200, then the `PATCH` or the `DELETE` with the status 403. Open WebUI then replies with the status 403 and `{"detail": <text of warren>}` (`protocol.md`, section 9.5). After the two calls, the terminal list of `admin` has `spare`. Record the status and the body that Open WebUI replies, and if the body has the `detail` text of warren. If no call comes to warren, record that fact. Answers Q3 for `PATCH` and `DELETE`. |
-| E6 | `admin` gets the limits of the server. | The reply has `network_profiles` with `internet`, `none`, and `custom`. |
+| E6 | `admin` gets the limits of the server. | The reply has `network_profiles` with `internet` and `none`, and not `custom`. The policy file of the test has the key `templates` (specification 06, section 5.1). |
 | E7 | The test runs a command in the pod of the model server with `kubectl exec`. The command sends `GET /api/v1/terminals/templates` to the `url` of the connection, with the correct connection key and a limit of 5 seconds. | The command gets no connection in 5 seconds. The log has no record for the request. Thus a pod that is not Open WebUI cannot use the key. E1 shows that the Open WebUI pod can connect. |
 | E8 | `alice` gets the terminal list after E4. Then `bob` gets it. | Each list has each terminal of section 4.5. Answers Q1 for the state after a share, and Q2. If a list does not have them, this is result 2 of the stop condition. Rule 8 of section 3.2 applies, and the program stops after this case. |
 | E9 | `admin` sends the make call for a new terminal through Open WebUI. Then `admin` sends the change call for the ID of that terminal. | Templates are read-only in the configuration of this test. If the make call comes to warren, the log has `POST /api/v1/terminals/templates` with the status 403. The terminal list of `admin` has no new terminal. For the change call, the source predicts that only `GET /api/v1/terminals/templates/{id}` comes to warren, with the status 404: warren does not know the ID (`internal/api/api.go`, `serveTemplate`). The `PATCH` does not come to warren (`protocol.md`, section 4.6). The source predicts 403 with the `detail` of warren for the make call, and 404 with "Template not found" for the change call. Record the status and the body that Open WebUI replies. Answers Q3 for `POST`. |
 
 Case E5 is permanent: `PATCH` and `DELETE` for a file policy get the status 403 in each configuration of warren.
-Case E9 applies to a configuration in which templates are read-only. The configuration of this test is such a configuration.
+Case E9 applies only to a configuration in which templates are read-only. Since the work of specification 06, the configuration of this test is not such a configuration. Thus E9 is not in the test program and not in the sequence of section 5.8.
 
 Two subsequent specifications change the cases of this section:
 
 - After the work of specification 04, the `data` of each template has the two fields of that specification, section 3.6. Cases E2, E3, and E10 then show if Open WebUI operates with these fields (specification 04, open item O5). That work records the result in `protocol.md`, section 4.6.
-- The work of specification 06 puts the function for user templates on in this test (specification 06, sections 8 and 10.2). Case E6 then expects `internet` and `none`, and not `custom`. That work removes case E9, and it adds cases E80 to E86 after E5 in step 8 of section 5.8.
+- The work of specification 06 puts the function for user templates on in this test (specification 06, sections 8 and 10.2). Case E6 expects `internet` and `none`, and not `custom`. That work removed case E9, and it added cases E80 to E86 after E5 in step 8 of section 5.8. Specification 06, section 10.2, has the rows of these cases.
 
 ### 5.2 HTTP proxy (path A)
 
@@ -530,7 +530,7 @@ The program does the cases in this sequence. The sequence gives each case the st
 | 5 | E40 | |
 | 6 | E50, E54, E51, E52, E55, E53 | E54 stops and starts the instance of `bob`. E55 can stop the instance of `alice`. E53 deletes the files of `alice` in `personal`. No subsequent case needs them. |
 | 7 | E60, E62 | |
-| 8 | E5, E9 | These calls can change records of Open WebUI. Thus they come after the cases that use the terminals. |
+| 8 | E5, E80, E81, E82, E83, E84, E85, E86 | These calls can change records of Open WebUI. Thus they come after the cases that use the terminals. Cases E80 to E86 are in specification 06, section 10.2. |
 | 9 | E61 | The last case, because it changes the connection key. |
 
 Each case leaves the accounts, the shares, and the policy file as they are.
@@ -584,6 +584,7 @@ The owner decided on 2026-11-28: the end-to-end test runs each night and on a ma
 - It then runs `test/e2e/run.sh`. This step also runs when a cluster check failed. Thus one run gives the results of the two scripts.
 - The job has the key `timeout-minutes: 120`. Without the key, a wait with no end holds a hosted runner for 6 hours (`docs.github.com`, "Actions limits").
 - The value 120 is for the checks and the cases of this specification and of specification 02. Such a run takes approximately one hour (specification 02, section 6.2).
+- The work of specification 06 changed the value to 150. With the times of specifications 04, 05, and 06, a run takes approximately 105 minutes. The comment of the key in `e2e.yml` gives the time of each specification.
 - A specification that adds a cluster check or a case gives the time that it adds. If the run then takes more than the limit permits, that work also changes `timeout-minutes`. Specification 05, section 6.3, and specification 07, section 6.4, give such times.
 - A run is green only when the two scripts end with the status 0. A `SKIP` line that section 5 permits does not make a run fail.
 - It keeps these files as an artifact: the `.out` files of the two scripts, `test/e2e/warren-before-restart.log`, and the last logs of warren, of Open WebUI, and of the model server.

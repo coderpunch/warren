@@ -50,6 +50,7 @@ const (
 	msgN1        = "Set openWebUI.namespaceSelector and openWebUI.podSelector" // section 4.7, N1
 	msgN2        = "has none of the keys podSelector, namespaceSelector, and ipBlock"
 	msgN3        = "has a podSelector or a namespaceSelector with no entry"
+	msgRBAC      = "policies has templates.enabled: true, and templates.rbac is false" // section 4.9
 	// Helm starts each error of the schema with this text.
 	msgSchema = "values don't meet the specifications of the schema"
 )
@@ -477,6 +478,7 @@ func TestRT4FailConditions(t *testing.T) {
 		{"N2 empty peer", args(file(minimal), values(t, "metrics: {allowFrom: [{}]}")), msgN2},
 		{"N3 empty pod selector", args(file(minimal), values(t, "metrics: {allowFrom: [{podSelector: {}}]}")), msgN3},
 		{"N3 empty namespace selector", args(file(minimal), values(t, "metrics: {allowFrom: [{namespaceSelector: {matchLabels: {}}}]}")), msgN3},
+		{"user templates with no permission", args(file(minimal), values(t, "policies: {templates: {enabled: true}, policies: [{id: a, name: A, scope: user}]}\ntemplates: {rbac: false}")), msgRBAC},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -758,46 +760,58 @@ func TestRT9PairsOfValues(t *testing.T) {
 	}
 }
 
-// RT10: the Role and the Deployment.
-func TestRT10RoleAndDeployment(t *testing.T) {
-	t.Parallel()
-	type item struct{ group, resource, verb string }
-	items := func(rules []rbacv1.PolicyRule) map[item]bool {
-		out := map[item]bool{}
-		for _, r := range rules {
-			if len(r.ResourceNames) != 0 || len(r.NonResourceURLs) != 0 {
-				t.Errorf("rule %+v has resourceNames or nonResourceURLs", r)
-			}
-			for _, g := range r.APIGroups {
-				for _, res := range r.Resources {
-					for _, v := range r.Verbs {
-						out[item{g, res, v}] = true
-					}
+// item is one permission of a Role: an API group, a resource, and a verb.
+type item struct{ group, resource, verb string }
+
+// items returns the permissions of the rules of a Role.
+func items(t *testing.T, rules []rbacv1.PolicyRule) map[item]bool {
+	t.Helper()
+	out := map[item]bool{}
+	for _, r := range rules {
+		if len(r.ResourceNames) != 0 || len(r.NonResourceURLs) != 0 {
+			t.Errorf("rule %+v has resourceNames or nonResourceURLs", r)
+		}
+		for _, g := range r.APIGroups {
+			for _, res := range r.Resources {
+				for _, v := range r.Verbs {
+					out[item{g, res, v}] = true
 				}
 			}
 		}
-		return out
 	}
-	required := items(kube.RequiredPermissions())
+	return out
+}
+
+// checkRole compares the permissions of the Role warren with
+// kube.RequiredPermissions(templates).
+func checkRole(t *testing.T, docs []doc, templates bool) {
+	t.Helper()
+	required := items(t, kube.RequiredPermissions(templates))
+	role := object[rbacv1.Role](t, docs, "Role", "warren")
+	got := items(t, role.Rules)
+	for i := range got {
+		if !required[i] {
+			t.Errorf("Role warren: the permission %v is not in kube.RequiredPermissions(%v)", i, templates)
+		}
+	}
+	for i := range required {
+		if !got[i] {
+			t.Errorf("Role warren: the permission %v of kube.RequiredPermissions(%v) is absent", i, templates)
+		}
+	}
+}
+
+// RT10: the Role and the Deployment.
+func TestRT10RoleAndDeployment(t *testing.T) {
+	t.Parallel()
 
 	for _, name := range []string{minimal, fullA} {
 		t.Run(filepath.Base(name), func(t *testing.T) {
 			t.Parallel()
 			docs := mustRender(t, file(name)...)
-			role := object[rbacv1.Role](t, docs, "Role", "warren")
-			got := items(role.Rules)
-			for i := range got {
-				if !required[i] {
-					t.Errorf("Role warren: the permission %v is not in kube.RequiredPermissions()", i)
-				}
-			}
-			for i := range required {
-				if !got[i] {
-					t.Errorf("Role warren: the permission %v of kube.RequiredPermissions() is absent", i)
-				}
-			}
+			checkRole(t, docs, false)
 			self := object[rbacv1.Role](t, docs, "Role", "warren-self")
-			if got := items(self.Rules); !maps.Equal(got, map[item]bool{{"", "pods", "get"}: true}) {
+			if got := items(t, self.Rules); !maps.Equal(got, map[item]bool{{"", "pods", "get"}: true}) {
 				t.Errorf("Role warren-self: permissions %v, want only get on pods", got)
 			}
 			checkDeployment(t, docs, name == fullA)
@@ -951,6 +965,87 @@ func TestRT11NoChecksumAnnotation(t *testing.T) {
 	cb := object[corev1.ConfigMap](t, two, "ConfigMap", "warren-policies")
 	if ca.Data["policies.yaml"] == cb.Data["policies.yaml"] {
 		t.Error("the two policy files are the same")
+	}
+}
+
+// annotationUserTemplates is the pod annotation with the switch of the user
+// templates (section 4.9).
+const annotationUserTemplates = "warren.coderpunch.io/user-templates"
+
+// RT12: the permission and the restart for the user templates. The six rows
+// of the table of section 4.9: the Role rule, the pod annotation, and the
+// failure. A change of the switch changes the pod template. A change of a
+// different key of policies does not.
+func TestRT12UserTemplates(t *testing.T) {
+	t.Parallel()
+	on := "policies: {templates: {enabled: true}, policies: [{id: a, name: A, scope: user}]}\n"
+	off := "policies: {templates: {enabled: false}, policies: [{id: a, name: A, scope: user}]}\n"
+	absent := "policies: {policies: [{id: a, name: A, scope: user}]}\n"
+	existing := "existingPolicyConfigMap: site-policies\n"
+	cases := []struct {
+		name       string
+		values     string
+		rule       bool
+		annotation string
+	}{
+		{"chart file and switch true and rbac null", on, true, "true"},
+		{"chart file and switch true and rbac true", on + "templates: {rbac: true}", true, "true"},
+		{"chart file and switch false and rbac null", off, false, "false"},
+		{"chart file and no switch and rbac null", absent, false, "false"},
+		{"chart file and switch false and rbac false", off + "templates: {rbac: false}", false, "false"},
+		{"chart file and no switch and rbac false", absent + "templates: {rbac: false}", false, "false"},
+		{"chart file and switch false and rbac true", off + "templates: {rbac: true}", true, "false"},
+		{"existing file and rbac true", existing + "templates: {rbac: true}", true, "true"},
+		{"existing file and rbac null", existing, false, "false"},
+		{"existing file and rbac false", existing + "templates: {rbac: false}", false, "false"},
+		// The chart does not read the value policies with an existing
+		// file.
+		{"existing file and rbac null and switch true in policies", existing + on, false, "false"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			docs := mustRender(t, args(file(minimal), values(t, c.values))...)
+			checkSchema(t, docs)
+			checkRole(t, docs, c.rule)
+			dep, _ := container(t, docs)
+			if got := dep.Spec.Template.Annotations[annotationUserTemplates]; got != c.annotation {
+				t.Errorf("the pod annotation %s is %q, want %q", annotationUserTemplates, got, c.annotation)
+			}
+		})
+	}
+	// The switch true with rbac false fails, also with
+	// --skip-schema-validation.
+	failing := args(file(minimal), values(t, on+"templates: {rbac: false}"))
+	if got := mustFail(t, failing...); !strings.Contains(got, msgRBAC) {
+		t.Errorf("switch true, rbac false: error %q, want the message %q", got, msgRBAC)
+	}
+	if got := mustFail(t, append(failing, "--skip-schema-validation")...); !strings.Contains(got, msgRBAC) {
+		t.Errorf("switch true, rbac false, --skip-schema-validation: error %q, want the message %q", got, msgRBAC)
+	}
+	if got := mustFail(t, args(file(minimal), values(t, "templates: {rbac: yes-please}"))...); !strings.Contains(got, msgSchema) {
+		t.Errorf("templates.rbac with a text: error %q, want an error of the schema", got)
+	}
+
+	// The pod annotations of the values stay. The annotation of the chart
+	// has priority.
+	docs := mustRender(t, args(file(minimal), values(t, on+"podAnnotations: {example.test/a: b, "+annotationUserTemplates+": \"false\"}"))...)
+	dep, _ := container(t, docs)
+	if a := dep.Spec.Template.Annotations; a["example.test/a"] != "b" || a[annotationUserTemplates] != "true" {
+		t.Errorf("pod annotations %v, want example.test/a and the annotation of the chart", a)
+	}
+
+	template := func(text string) any {
+		t.Helper()
+		dep, _ := container(t, mustRender(t, args(file(minimal), values(t, text))...))
+		return dep.Spec.Template
+	}
+	if reflect.DeepEqual(template(on), template(off)) {
+		t.Error("a change of the switch does not change the pod template")
+	}
+	other := "policies: {templates: {enabled: true, maxTemplates: 5}, policies: [{id: b, name: B, scope: chat}]}\n"
+	if !reflect.DeepEqual(template(on), template(other)) {
+		t.Error("a change of a different key of policies changes the pod template")
 	}
 }
 

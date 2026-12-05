@@ -9,6 +9,11 @@
 #   short-life has a maximum lifetime. Only cases E60 and E62 use them.
 # - The test program reads the IDs of this file. A new case with a new
 #   policy adds the policy to this file.
+# - The key templates turns the user templates on (specification 06,
+#   section 10.2). Cases E80 to E86 make, change, and delete a user template
+#   through Open WebUI. The image of allowedImages is the sandbox image that
+#   run.sh loads into the node. Warren reads templates.enabled only at its
+#   start, and values.yaml gives the permission for the ConfigMaps.
 policies:
   - id: personal
     name: Personal sandbox
@@ -43,3 +48,8 @@ policies:
     name: Short life sandbox
     scope: user
     maxLifetime: 2m
+templates:
+  enabled: true
+  limits: {cpu: 1, memory: 1Gi, storage: 1Gi}
+  allowedImages:
+    - "ghcr.io/open-webui/open-terminal:0.18.1-openshift"

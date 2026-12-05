@@ -79,6 +79,9 @@ if helm status "$RELEASE" --namespace "$NS" >/dev/null 2>&1; then
 fi
 if $K get namespace warren-sandboxes >/dev/null 2>&1 </dev/null; then
   $K -n warren-sandboxes delete pods,pvc --all --wait=true --timeout=300s >/dev/null </dev/null || fail "cannot remove the sandboxes"
+  # The ConfigMaps of the user templates of an earlier run (specification
+  # 06, section 8). helm uninstall does not delete them.
+  $K -n warren-sandboxes delete configmap -l warren.coderpunch.io/kind=template --wait=true --timeout=120s >/dev/null </dev/null || fail "cannot remove the ConfigMaps of the user templates"
 fi
 $K delete namespace openwebui --ignore-not-found --wait=true --timeout=300s >/dev/null </dev/null || fail "cannot remove the namespace openwebui"
 # The objects of the cluster checks (test/cluster/run.sh). The Service

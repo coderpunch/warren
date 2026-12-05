@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 
 	"github.com/coderpunch/warren/internal/scope"
 )
@@ -63,7 +64,30 @@ var (
 	// ErrCapacity means that warren has its maximum number of sandboxes.
 	// The user cannot correct this.
 	ErrCapacity = errors.New("no capacity for a new sandbox")
+	// ErrTemplateRules means that the template of the sandbox violates the
+	// template rules. A second attempt of the user does not help.
+	ErrTemplateRules = errors.New("the template violates the template rules")
 )
+
+// RulesError is the error of a start that the template rules refuse
+// (docs/specs/06-writable-templates.md, section 7.5). It wraps
+// ErrTemplateRules.
+type RulesError struct {
+	// Violation is the text of the violation, in the form
+	// "<field>: <text>" (the field Blocked of the policy). It is a text of
+	// warren, with no value of a request.
+	Violation string
+}
+
+func (e *RulesError) Error() string { return ErrTemplateRules.Error() + ": " + e.Violation }
+
+func (e *RulesError) Unwrap() error { return ErrTemplateRules }
+
+// Field returns the name of the field of the violation.
+func (e *RulesError) Field() string {
+	field, _, _ := strings.Cut(e.Violation, ":")
+	return field
+}
 
 // Backend gives leases on sandboxes. An implementation can start a sandbox
 // and wait until it is ready. The context of Acquire has the deadline for

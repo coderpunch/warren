@@ -594,6 +594,9 @@ Open Terminal uses two different directories that it calls "home":
 
 In the default configuration the server writes to no other path.
 
+The variable `OPEN_TERMINAL_LOG_DIR` changes the log directory. The public settings page of Open Terminal gives it for the directory of the log files (`docs.openwebui.com/features/open-terminal/advanced/configuration`, read on 2026-12-04). Open Terminal 0.18.1 reads it, then the TOML key `log_dir`, else it uses `$XDG_STATE_HOME/open-terminal/logs` or `~/.local/state/open-terminal/logs` (`env.py:48-61`). The logs of `POST /execute` go to its subdirectory `processes` (`main.py:441`, `:1869`).
+Warren does not reserve this name ([policies.md](policies.md), section 8). A policy or a user template that sets it to a path with no write access breaks only the commands of its own sandboxes.
+
 Result for warren: the pod must mount the volume at `$HOME` (`/home/user`). The pod must also set the working directory to the same path.
 
 ### 8.4.1 The start directory and the setup script

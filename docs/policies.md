@@ -5,9 +5,13 @@ This document describes the policy file of warren and the storage of a sandbox.
 ## 1. What a policy is
 
 A policy is a named set of sandbox settings.
-An administrator writes the policies in one YAML file.
-Warren shows each policy to Open WebUI as one read-only template.
+There are two types of policies:
+
+- A file policy. An administrator writes the file policies in one YAML file. Warren shows each file policy to Open WebUI as one read-only template.
+- A user template. A person makes it in Open WebUI with the management API, inside the template rules of the policy file. Warren keeps it in a ConfigMap. The function is off by default. Refer to section 4.4 and to [templates.md](templates.md).
+
 Open WebUI sends the ID of the policy in the header `X-Terminal-Template-Id`.
+This document describes the file policies. Where a rule is different for a user template, the text says so.
 
 Give the file to warren with the flag `--policy-file`.
 On Kubernetes, put the file in a ConfigMap and mount the ConfigMap in the warren pod.
@@ -67,6 +71,8 @@ Warren reads the file with strict rules:
 
 If the file is not valid, warren does not start.
 
+The file has three keys at the top level: `defaults` (section 4.1), `policies` (the list of the file policies), and `templates` (section 4.4). Only `policies` is necessary.
+
 ## 4. Keys of a policy
 
 | Key | Necessary | Default | Function |
@@ -104,6 +110,8 @@ A policy uses a value of `defaults` when it does not set that value.
 - `nodeSelector`, `tolerations`, `imagePullSecrets`, and `command` do not merge. The value of the policy replaces the value of `defaults`.
 - `network`: refer to section 14.3.
 - `reset` does not merge. A policy that sets `reset` replaces the two values of `defaults`: it does not get the time zone of `defaults`. A policy turns the schedule of `defaults` off with `reset: {schedule: "none"}`. The value `none` is also permitted in `defaults`. It has no effect there.
+
+The values of `defaults` also apply to each user template. The values of `templates.base` then apply, and then the fields of the user template ([templates.md](templates.md), section 3.2). A network profile of a user template replaces `defaults.network`.
 
 ### 4.2 Maximum lifetime
 
@@ -309,6 +317,25 @@ Open WebUI does not show the schedule: the template data has no field for it ([p
 Thus the name of the policy must tell the users about the schedule, as in the example of this section. Tell the users about a schedule of `defaults` in the name of each policy that uses it.
 A user who has an open terminal at the time of the reset gets the notice with the text "The terminal restarts: scheduled reset".
 
+### 4.4 Template rules
+
+The optional key `templates` at the top of the file has the rules for user templates. A user template is a template that Open WebUI makes with the management API. [templates.md](templates.md) gives the keys, their rules, the warnings, and the procedures. The design is in [specs/06-writable-templates.md](specs/06-writable-templates.md).
+
+- The key `policies` stays necessary, with a minimum of one policy.
+- Warren examines the key `templates` also when `enabled` is `false`. An error in the key makes the file not valid.
+- `templates.enabled` applies only at the start of warren (section 11).
+- With `templates.enabled: true`, the status call of the management API gives the limits of the key to Open WebUI: `limits`, `allowedImages`, and the names of `networkProfiles`.
+- With `templates.enabled: true`, the management API has three write calls: `POST` makes a user template, `PATCH` changes it, and `DELETE` deletes it ([specs/06-writable-templates.md](specs/06-writable-templates.md), sections 5.2 to 5.4). With `templates.enabled: false`, the make call gets the status 403.
+- A change call or a delete call for the ID of a file policy always gets the status 403. A file policy stays read-only.
+- The body of a write call must be 256 KiB or less. A larger body gets the status 400.
+- The delete of a user template has three steps. Warren writes the annotation `warren.coderpunch.io/deleting` to the ConfigMap. Warren then stops each pod and deletes each volume that has the label `warren.coderpunch.io/template` with the ID, in each scope. Last, the reaper deletes the ConfigMap, 2 minutes after the last pod and the last volume went away.
+- The delete call waits a maximum of 60 seconds for the pods and the volumes. If some stay, the reply is the status 200 with `"deleted": false` and `"pending": true`, and the reaper continues the delete at each run. A delete that is not complete after 10 minutes gives a warning in the log.
+- A user template in deletion is not in the template list, and it starts no sandbox. It keeps its ID until the reaper deletes the ConfigMap.
+- If `defaults.network` has `egress: none`, a file with the key `templates` must set `templates.defaultNetworkProfile`.
+- A user template whose stored data violates the template rules of this time is blocked. It cannot start a sandbox: a request gets the status 409, and a WebSocket gets the close code 4003. Its pods continue until a time limit stops them.
+- A user template whose ConfigMap warren cannot read is held. A request for it gets the status 503, and a WebSocket gets the close code 1013. Its pods and its volumes stay.
+- Warren is not ready until it read the ConfigMaps of the user templates. In that time, it stops no pod and deletes no volume.
+
 ## 5. Scopes
 
 | Scope | One sandbox for each | Default storage |
@@ -379,12 +406,13 @@ Warren deletes a volume in these conditions only:
 - A start made the volume, and the same start did not make the pod. That volume is empty.
 - The volume never got storage, and its storage class or size is different from the policy. That volume is empty. Warren deletes it at the next start, and makes a new volume with the settings of the policy.
 - A time of the reset schedule of the policy comes. Refer to section 4.3.
+- A person deletes a user template. Warren deletes the volumes of the template in each scope. Refer to section 4.4.
 
 The retention time starts when warren finds that the volume has no pod. Warren writes that time to the annotation `warren.coderpunch.io/unused-since` of the volume. A start of the sandbox removes the annotation.
 
 Warren uses the retention time of the policy file at that moment.
 If you make the retention time shorter, the new time applies immediately to the volumes that are already not in use.
-After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
+After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
 
 ### 7.2 Requirements for the StorageClass
 
@@ -410,11 +438,14 @@ Warning: with ephemeral storage, the maximum lifetime (section 4.2) deletes the 
 
 | Flag | Default | Function |
 |---|---|---|
-| `--max-volumes-per-user` | 20 | The maximum number of volumes of the scopes `chat` and `model` that the starts of one user can make. `0` means no limit. |
+| `--max-volumes-per-user` | 20 | The maximum number of volumes of the scopes `chat` and `model`, and of the user templates in each scope, that the starts of one user can make. `0` means no limit. |
 | `--max-volumes` | 0 | The maximum number of all volumes. `0` means no limit. |
 
 When a user is at the limit, a start that needs a new volume gets status 429.
-A sandbox that has its volume can start. A sandbox of the scope `user` or `shared` does not count for the limit of the user.
+A sandbox that has its volume can start. A sandbox of a policy of the file with the scope `user` or `shared` does not count for the limit of the user.
+
+A volume of a user template counts for the limit of the user that started its sandbox first, in each scope. One person can make many user templates of the scope `user` or `shared`, and each one gives a volume. A volume of a user template that warren cannot read, or that is in deletion, counts only for `--max-volumes`.
+With user templates on and `--max-volumes` at 0, warren writes a warning at its start.
 To give a volume back, delete the instance in Open WebUI, or set a retention time.
 
 Set `--max-volumes`, or a ResourceQuota for the sandbox namespace, to limit the total storage.
@@ -451,6 +482,8 @@ A policy cannot set these variables:
 | `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` | Warren mounts the home directory at a fixed path. |
 | `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`, `BASH_ENV`, `ENV` | They select the programs and libraries that the server loads. Change the image. |
 | `OPEN_TERMINAL_CPU_LIMIT`, `OPEN_TERMINAL_CPU_COUNT`, `OPEN_TERMINAL_MEMORY_LIMIT`, `OPEN_TERMINAL_MEMORY_BYTES` | Warren sets them from the limits of the policy (section 6). |
+
+A user template cannot set these names either. A make call or a change call with such a name gets the status 422. A user template also cannot set the names of `templates.base.env` and of `templates.base.lockedEnv` ([templates.md](templates.md), section 5.1).
 
 A new version of warren can add a name to this table. A policy file that sets such a name is not valid for the new version. The new warren process then does not start (section 3). Remove such a name from the file before the upgrade.
 
@@ -569,10 +602,13 @@ If the new file is not valid, warren writes an error to its log and continues wi
 | Reset schedule (`reset`) | Applies at the next run of the reaper, also to the sandboxes that exist. No file goes away before the first time of the new schedule that comes after the change. Refer to section 4.3.3. |
 | You remove a policy | Each chat that uses the terminal gets an error. Warren stops the pods of the policy a maximum of 32 seconds after it reads the file, also a pod with an open terminal. The 2 more seconds are for the notice. An open connection gets the notice ([isolation.md](isolation.md), section 7.2). Warren keeps the volumes. |
 | The scope of a policy changes | Warren does the same as for a removed policy, for the pods and volumes of the previous scope. The retention time of the policy does not apply to the volumes of the previous scope. |
+| `templates.enabled` | No effect until the next start of warren. Warren keeps the template rules that it had before, and writes an error to its log: "templates.enabled changed in the policy file. Start warren again to apply the change." The policies and the defaults of the new file apply to the policies of the file. |
+| Other keys of `templates` (the template rules) | Apply at the read of the file, if `templates.enabled` did not change. A user template that violates the new rules becomes blocked: it starts no sandbox, and its pods continue. If its network profile is gone, or permits less, warren stops its pods with the reason `network_changed` ([templates.md](templates.md), sections 3.4 and 6). |
 
 ### 11.1 Volumes of a removed policy
 
 Rule: the removal of a policy from the file never deletes data. Only an explicit cleanup operation deletes the volumes of that policy.
+This rule applies to a file policy. The delete of a user template deletes its volumes (section 4.4).
 
 Warren keeps the volumes that have no policy, and writes their number to its log after each change of the file.
 The retention time does not apply to these volumes. Open WebUI does not show them, because the template does not exist.
@@ -615,7 +651,20 @@ The Helm chart makes the Role and the RoleBinding with these permissions ([insta
 | `persistentvolumeclaims` | `get`, `list`, `watch`, `create`, `delete`, `patch` |
 | `networkpolicies` (`networking.k8s.io`) | `get`, `list`, `create`, `update`, `patch`, `delete` |
 
-At its start, warren asks Kubernetes for each of these permissions. If one is absent, warren stops with a message that names it.
+With `templates.enabled: true` at the start of warren, warren keeps each user template in one ConfigMap in the sandbox namespace ([templates.md](templates.md), section 9):
+
+| Object | Name | Life |
+|---|---|---|
+| ConfigMap | `warren-template-` and the template ID | From the make call to the end of the delete of the template. |
+
+The ConfigMap has the labels `app.kubernetes.io/managed-by=warren` and `warren.coderpunch.io/kind=template`, and not the labels `template`, `scope`, and `owner` of a sandbox object. The key `template.json` has the data of the template. The annotation `warren.coderpunch.io/deleting` marks a template in deletion. Its value is the time of the delete call.
+With `templates.enabled: true`, the service account also needs this permission. The Helm chart adds it to the Role when the value `templates.rbac` is true. With `templates.rbac: null` (the default), the chart adds it when the chart makes the policy ConfigMap and the value `policies` has `templates.enabled: true` ([install.md](install.md), section 5.3):
+
+| Resource | Verbs |
+|---|---|
+| `configmaps` | `get`, `list`, `watch`, `create`, `update`, `delete` |
+
+At its start, warren asks Kubernetes for each of these permissions. If one is absent, warren stops with a message that names it. Warren asks for the permission for `configmaps` only with `templates.enabled: true`.
 The network policies and the test pod of warren are in [isolation.md](isolation.md), section 9.
 
 ## 13. Metrics and audit records
@@ -623,13 +672,14 @@ The network policies and the test pod of warren are in [isolation.md](isolation.
 | Metric | Meaning |
 |---|---|
 | `warren_volumes` | The number of volumes at this time. |
-| `warren_volume_deletes_total{reason}` | Volumes that warren deleted. The reason is `api`, `retention`, `start_failed`, `unbound`, or `scheduled_reset`. `scheduled_reset` is the scheduled reset (section 4.3). |
+| `warren_volume_deletes_total{reason}` | Volumes that warren deleted. The reason is `api`, `retention`, `start_failed`, `unbound`, `scheduled_reset`, or `template_deleted`. `scheduled_reset` is the scheduled reset (section 4.3). `template_deleted` is the delete of a user template (section 4.4). |
 | `warren_sandbox_creates_total{result="volume_limit"}` | Starts that warren refused because of a volume limit. |
+| `warren_sandbox_creates_total{result="rules"}` | Starts that warren refused because a user template violates the template rules (section 4.4). |
 | `warren_build_info{version}` | The version of the build of warren. The value is always 1. |
-| `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `max_lifetime`, `scheduled_reset`, `api`, `api_restart`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, `other`, and the reasons of [isolation.md](isolation.md), section 7. `max_lifetime` is the maximum lifetime (section 4.2). `scheduled_reset` is the scheduled reset (section 4.3). `api_restart` is the restart operation (section 10). `other` is the stop of a pod whose annotation `warren.coderpunch.io/stop-reason` has a reason that warren does not know, for example from a different version of warren. |
+| `warren_sandbox_reaps_total{reason}` | Pods that warren stopped. The reasons are `idle`, `failed`, `not_ready`, `max_lifetime`, `scheduled_reset`, `api`, `api_restart`, `bad_key`, `stuck`, `volume_gone`, `no_policy`, `other`, and the reasons of [isolation.md](isolation.md), section 7. `max_lifetime` is the maximum lifetime (section 4.2). `scheduled_reset` is the scheduled reset (section 4.3). `api_restart` is the restart operation (section 10). `template_deleted` is the stop of a pod of a user template in deletion. `other` is the stop of a pod whose annotation `warren.coderpunch.io/stop-reason` has a reason that warren does not know, for example from a different version of warren. |
 | `warren_scheduled_resets_total{result}` | Scheduled resets that ended. The result is `done`, `dropped` (the reset did not start), or `failed`. Refer to section 4.3.5. |
 | `warren_scheduled_resets_due` | The sandboxes that the last run of the reaper found due for a scheduled reset. This includes the sandboxes that wait for the delete delay, for a pod in deletion, or for a worker, and the resets in progress. |
-| `warren_proxy_errors_total{kind}` | Requests that warren could not send to a sandbox. The kinds are `limit`, `not_ready`, `backend`, `upstream`, and `stopped`. `stopped` is a request or a WebSocket that got the notice of a stop ([isolation.md](isolation.md), section 7.2). |
+| `warren_proxy_errors_total{kind}` | Requests that warren could not send to a sandbox. The kinds are `limit`, `not_ready`, `rules`, `backend`, `upstream`, and `stopped`. `stopped` is a request or a WebSocket that got the notice of a stop ([isolation.md](isolation.md), section 7.2). `rules` is a start that the template rules refused (section 4.4). `not_ready` also counts a request for a user template that warren cannot read, and a request before warren read the user templates. |
 
 Warren writes an audit record (`"log":"audit"`) when it makes a volume and when it deletes a volume. The record has the sandbox name, the policy, and the context.
 The record of a new volume also has the user and the size. The record of a deleted volume also has the reason.
@@ -637,6 +687,19 @@ The record of a new volume also has the user and the size. The record of a delet
 - The record `volume created` has the field `reason` when warren makes the volume in place of a deleted volume. The reason is `reset` (the reset operation), `unbound` (section 7.1), or `scheduled_reset`. The record of the first volume of a sandbox has no reason.
 - The record `volume deleted` of a scheduled reset also has the field `schedule_time`: the time of the schedule in RFC 3339 form.
 - The record `sandbox deleted` of a pod that a scheduled reset stopped has the reason `scheduled_reset`.
+- The records `sandbox deleted` and `volume deleted` of the delete of a user template have the reason `template_deleted`.
+
+Warren also writes these audit records for the user templates (section 4.4). A call of the management API has no user identity, thus these records are the only record in warren of a write call.
+
+| Message | When | Fields |
+|---|---|---|
+| `template created` | A make call is successful. | `template` (the ID), `scope`, `image` (`true` if the template sets an image), `network_profile`, and `variables` (the names of the variables, in the order of the names). |
+| `template changed` | A change call is successful. | The fields of `template created`, and `changed`: the names of the fields that have a new value. |
+| `template delete started` | A delete call writes the annotation `warren.coderpunch.io/deleting`. | `template`, and the numbers of `pods` and `volumes` of the template at that time. |
+| `template deleted` | The reaper deletes the ConfigMap of the template. | `template`. |
+| `template write refused` | A write call gets a status of 400 or more. | `template` (only if the ID has the form of a UUID), `operation` (`create`, `change`, or `delete`), `status`, and `field` (for the status 422 of a field). |
+
+No record has the name of a template, the text of its image, or the value of a variable. A user selects these texts.
 
 ## 14. Network
 
@@ -685,7 +748,8 @@ An item of `allow` can permit a private address. Use it with care: a sandbox run
 - `egress: none`: the sandbox can open no connection. Package installation and downloads do not operate.
 - `egress: none` with `dns: true`: the sandbox can ask the DNS service only. Data can go out in DNS questions.
 
-Open WebUI shows the network settings of a template as `internet`, `none`, or `custom`. `none` means no connection and no DNS.
+Open WebUI shows the network settings of a file policy as `internet`, `none`, or `custom`. `none` means no connection and no DNS.
+A user template shows the name of its network profile ([templates.md](templates.md), section 3.4). The name rules of the profiles keep the words `internet`, `none`, and `custom` exact.
 
 ### 14.3 The network settings of the defaults
 

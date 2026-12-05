@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/coderpunch/warren/internal/api"
@@ -38,6 +39,7 @@ import (
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/proxy"
 	"github.com/coderpunch/warren/internal/server"
+	"github.com/coderpunch/warren/internal/template"
 )
 
 type config struct {
@@ -195,7 +197,7 @@ func parseFlags(args []string) (config, error) {
 	fs.DurationVar(&c.startTimeout, "start-timeout", startTimeout, "delete a sandbox that is not ready after this time")
 	fs.IntVar(&c.maxPerUser, "max-sandboxes-per-user", maxPerUser, "maximum number of sandboxes that one user can start (0 = no limit)")
 	fs.IntVar(&c.maxSandboxes, "max-sandboxes", maxSandboxes, "maximum number of sandboxes (0 = no limit)")
-	fs.IntVar(&c.maxVolumes, "max-volumes-per-user", maxVolumes, "maximum number of volumes of the chat scope and the model scope that one user can have (0 = no limit)")
+	fs.IntVar(&c.maxVolumes, "max-volumes-per-user", maxVolumes, "maximum number of volumes of the chat scope and the model scope, and of the user templates in each scope, that one user can have (0 = no limit)")
 	fs.IntVar(&c.maxVolumesTotal, "max-volumes", maxVolumesTotal, "maximum number of volumes (0 = no limit)")
 	fs.DurationVar(&c.volumeDelay, "volume-delete-delay", volumeDelay, "after a start of warren and after a change of the policy file, delete no volume and do no scheduled reset for this time")
 	fs.StringVar(&c.warrenNamespace, "warren-namespace", envDefault("WARREN_NAMESPACE", ownNamespace()), "namespace of the warren pods (the default is the namespace of this pod)")
@@ -265,8 +267,10 @@ func newLogger(level string) (*slog.Logger, error) {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: l})), nil
 }
 
-// kubeBackend makes the Kubernetes backend.
-func kubeBackend(c config, policies *policy.Store, logger *slog.Logger, m *metrics.Metrics) (*kube.Manager, error) {
+// kubeBackend makes the Kubernetes backend. With the user templates on (the
+// source has template rules), it also makes the template cache and gives it
+// to the source. The caller starts the cache with Store.Run.
+func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metrics.Metrics) (*kube.Manager, error) {
 	var restConfig *rest.Config
 	var err error
 	if c.kubeconfig != "" {
@@ -314,12 +318,26 @@ func kubeBackend(c config, policies *policy.Store, logger *slog.Logger, m *metri
 		AllowOtherPods:       c.allowOtherPods,
 		SkipEnforcementCheck: c.skipNetworkTest,
 	}
+	rules, templates := source.Rules()
+	warnMaxVolumes(logger, templates, c.maxVolumesTotal)
+	// The interface stays nil with the function off: the reaper then
+	// continues no delete of a user template.
+	var deletes kube.Templates
+	if templates {
+		store, err := template.NewStore(template.StoreConfig{Client: client, Namespace: c.sandboxNamespace, Logger: logger}, rules)
+		if err != nil {
+			return nil, err
+		}
+		source.Templates = store
+		deletes = store
+	}
 	manager, err := kube.New(kube.Config{
 		Network:           network,
 		Client:            client,
 		Namespace:         c.sandboxNamespace,
 		Image:             c.sandboxImage,
-		Policies:          policies,
+		Policies:          source,
+		Templates:         deletes,
 		IdleTimeout:       c.idleTimeout,
 		MaxLifetime:       c.maxLifetime,
 		StartTimeout:      c.startTimeout,
@@ -346,7 +364,9 @@ func kubeBackend(c config, policies *policy.Store, logger *slog.Logger, m *metri
 	if own := ownNamespace(); c.kubeconfig == "" && own != "" && own == c.sandboxNamespace {
 		return nil, fmt.Errorf("warren operates in the sandbox namespace %q. The sandboxes must have a namespace of their own", own)
 	}
-	missing, err := kube.MissingPermissions(ctx, client, c.sandboxNamespace)
+	// The switch templates.enabled applies only at the start, thus the
+	// permission needs no check after a new read of the policy file.
+	missing, err := kube.MissingPermissions(ctx, client, c.sandboxNamespace, templates)
 	switch {
 	case err != nil:
 		logger.Warn("warren cannot examine its permissions in the sandbox namespace", "error", err.Error())
@@ -490,9 +510,14 @@ func watchKeys(ctx context.Context, path string, keys *auth.Keys, logger *slog.L
 // it, thus a change between the first read and the start of this function
 // is not lost.
 //
+// templates holds the template rules, and enabled is the value of the
+// switch templates.enabled at the start of warren. Warren reads the switch
+// only at its start (docs/specs/06-writable-templates.md, section 4.1): a
+// new file with a different value changes no template rule.
+//
 // idleTimeout and maxLifetime are the values of the flags, for the warnings
 // of warnShortLifetime.
-func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, store *policy.Store, idleTimeout, maxLifetime time.Duration, logger *slog.Logger) {
+func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, store *policy.Store, templates *template.Source, enabled bool, idleTimeout, maxLifetime time.Duration, logger *slog.Logger) {
 	digest := func() ([sha256.Size]byte, []byte, error) {
 		data, err := os.ReadFile(path)
 		return sha256.Sum256(data), data, err
@@ -521,8 +546,102 @@ func watchPolicies(ctx context.Context, path string, last [sha256.Size]byte, sto
 		}
 		store.Replace(set)
 		logger.Info("policies replaced", "policies", len(set.List()))
-		warnShortLifetime(logger, set.List(), idleTimeout, maxLifetime)
+		applyTemplateRules(set, templates, enabled, logger)
+		// The new file can give a file policy the ID of a user
+		// template. Before the template cache is complete,
+		// reportConflicts writes the records.
+		if templates.Templates != nil && templates.Synced() {
+			logConflicts(templates, logger)
+		}
+		warnShortLifetime(logger, withTemplateBase(set.List(), templates), idleTimeout, maxLifetime)
 	}
+}
+
+// maxVolumesWarning is the text of the warning of warnMaxVolumes.
+const maxVolumesWarning = "user templates are on, and warren has no limit for all volumes. One person can make many templates with a volume each. " +
+	"Set --max-volumes, or a ResourceQuota for the sandbox namespace."
+
+// warnMaxVolumes writes one warning when the user templates are on and the
+// flag --max-volumes is 0 (docs/specs/06-writable-templates.md, section
+// 7.4).
+func warnMaxVolumes(logger *slog.Logger, templates bool, maxVolumes int) {
+	if templates && maxVolumes == 0 {
+		logger.Warn(maxVolumesWarning)
+	}
+}
+
+// logConflicts writes one error record for each ID that a file policy and a
+// ConfigMap of a user template have (docs/specs/06-writable-templates.md,
+// section 7.1). The file policy is in use.
+func logConflicts(source *template.Source, logger *slog.Logger) {
+	for _, id := range source.Conflicts() {
+		logger.Error(conflictRecord, "template", id, "configmap", template.ObjectName(id))
+	}
+}
+
+// conflictRecord is the text of the record of logConflicts.
+const conflictRecord = "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. Change the ID of the policy, or delete the ConfigMap."
+
+// reportConflicts waits until the template cache is complete, then writes
+// the records of logConflicts. It returns when the context ends.
+func reportConflicts(ctx context.Context, source *template.Source, logger *slog.Logger) {
+	if cache.WaitForCacheSync(ctx.Done(), source.Synced) {
+		logConflicts(source, logger)
+	}
+}
+
+// templatesChanged is the error record for a new value of the switch
+// templates.enabled in a file that warren reads again.
+const templatesChanged = "templates.enabled changed in the policy file. Start warren again to apply the change."
+
+// applyTemplateRules gives the template rules of a new file to the source,
+// after a new read of the file. enabled is the switch of the file at the
+// start. If the switch of the new file is different, the function does not
+// change, and the template rules of the source stay. The file policies and
+// the defaults of the new file apply also then.
+//
+// The source has rules only with the function on: in development mode the
+// switch can be on, and the function is off.
+func applyTemplateRules(set *policy.Set, templates *template.Source, enabled bool, logger *slog.Logger) {
+	rules := set.TemplateRules()
+	if rules.Enabled != enabled {
+		logger.Error(templatesChanged)
+		return
+	}
+	if _, on := templates.Rules(); on {
+		templates.SetRules(template.NewRules(rules))
+	}
+}
+
+// templateBaseID is the name of the policy of Rules.Base in a log record.
+const templateBaseID = "templates.base"
+
+// withTemplateBase adds the policy of Rules.Base to a list of policies,
+// with the user templates on. Thus the warnings of warnShortLifetime are
+// also for the settings that each user template gets.
+func withTemplateBase(policies []policy.Policy, templates *template.Source) []policy.Policy {
+	if rules, on := templates.Rules(); on {
+		policies = append(policies, rules.Base(templateBaseID))
+	}
+	return policies
+}
+
+// newTemplateSource reads the switch templates.enabled at the start of
+// warren, and makes the source of the template rules. With the switch on,
+// the source gets the template rules. In development mode warren has no
+// Kubernetes client, and the function is always off. The result enabled is
+// the value of the switch in the file, for watchPolicies.
+func newTemplateSource(set *policy.Set, store *policy.Store, devMode bool, logger *slog.Logger) (source *template.Source, enabled bool) {
+	source = &template.Source{File: store}
+	rules := set.TemplateRules()
+	switch {
+	case !rules.Enabled:
+	case devMode:
+		logger.Warn("templates.enabled is true in the policy file. User templates are not available in development mode.")
+	default:
+		source.SetRules(template.NewRules(rules))
+	}
+	return source, rules.Enabled
 }
 
 // warnShortLifetime writes one warning for each policy whose maximum
@@ -620,7 +739,8 @@ func run(args []string) error {
 		return fmt.Errorf("policy file %s: %w", c.policyFile, err)
 	}
 	policies := policy.NewStore(policySet)
-	warnShortLifetime(logger, policySet.List(), c.idleTimeout, c.maxLifetime)
+	templates, templatesEnabled := newTemplateSource(policySet, policies, c.devUpstreamURL != "", logger)
+	warnShortLifetime(logger, withTemplateBase(policySet.List(), templates), c.idleTimeout, c.maxLifetime)
 	tools := openapi.Default()
 	if c.openAPIFile != "" {
 		data, err := os.ReadFile(c.openAPIFile)
@@ -641,7 +761,7 @@ func run(args []string) error {
 			return err
 		}
 	} else {
-		if manager, err = kubeBackend(c, policies, logger, metric); err != nil {
+		if manager, err = kubeBackend(c, templates, logger, metric); err != nil {
 			return err
 		}
 		sandboxes, instances = manager, manager
@@ -658,7 +778,7 @@ func run(args []string) error {
 
 	px := proxy.New(proxy.Options{
 		Keys:           keys,
-		Policies:       policies,
+		Policies:       templates,
 		Backend:        sandboxes,
 		Logger:         logger,
 		AllowSetCookie: c.allowSetCookie,
@@ -668,11 +788,13 @@ func run(args []string) error {
 	// The template data shows the times in effect. A policy that sets no
 	// time has the time of the flag.
 	management := &api.Handler{
-		Policies:     policies,
+		Policies:     templates,
+		Templates:    templates,
 		Instances:    instances,
 		DefaultImage: c.sandboxImage,
 		IdleTimeout:  c.idleTimeout,
 		MaxLifetime:  c.maxLifetime,
+		Logger:       logger,
 	}
 	main := &http.Server{
 		Addr: c.listen,
@@ -736,13 +858,20 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go watchKeys(ctx, c.apiKeyFile, keys, logger)
-	go watchPolicies(ctx, c.policyFile, sha256.Sum256(policyData), policies, c.idleTimeout, c.maxLifetime, logger)
+	go watchPolicies(ctx, c.policyFile, sha256.Sum256(policyData), policies, templates, templatesEnabled, c.idleTimeout, c.maxLifetime, logger)
 
 	errc := make(chan error, 3)
 	// The pod cache must operate until the last request is complete. Thus
 	// the manager does not stop on the signal. It stops when run returns.
 	managerCtx, stopManager := context.WithCancel(context.Background())
 	defer stopManager()
+	// The template cache starts before the manager, with the context of
+	// the manager: the cache must operate until the last request is
+	// complete.
+	if templates.Templates != nil {
+		templates.Templates.Run(managerCtx)
+		go reportConflicts(managerCtx, templates, logger)
+	}
 	if manager != nil {
 		go func() {
 			if err := manager.Run(managerCtx); err != nil {

@@ -2,6 +2,8 @@ package backend
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/url"
 	"testing"
 	"time"
@@ -33,5 +35,22 @@ func TestStaticLease(t *testing.T) {
 	case <-l.Done():
 		t.Error("Done of the static lease closed after Release")
 	default:
+	}
+}
+
+// A RulesError wraps ErrTemplateRules, also in a second wrap, and gives the
+// field of its violation.
+func TestRulesError(t *testing.T) {
+	var err error = &RulesError{Violation: "memory_limit: the value must be from 16Mi to 1Gi"}
+	wrapped := fmt.Errorf("start sandbox: %w", err)
+	if !errors.Is(wrapped, ErrTemplateRules) {
+		t.Error("the error does not wrap ErrTemplateRules")
+	}
+	var rules *RulesError
+	if !errors.As(wrapped, &rules) || rules.Field() != "memory_limit" {
+		t.Errorf("field = %q, want memory_limit", rules.Field())
+	}
+	if (&RulesError{}).Field() != "" {
+		t.Error("an empty violation has a field")
 	}
 }

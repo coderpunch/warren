@@ -1,6 +1,7 @@
 # The content of minimal.yaml, and the other member of each pair of
 # full-a.yaml: image.digest and existingPolicyConfigMap. Together, the two
-# files set each value of the chart.
+# files set each value of the chart. With existingPolicyConfigMap, the value
+# templates.rbac gives the permission for the user templates.
 connectionKey:
   existingSecret:
     name: warren-key
@@ -15,6 +16,8 @@ openWebUI:
 image:
   digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 existingPolicyConfigMap: site-policies
+templates:
+  rbac: true
 sandboxNamespace:
   name: sandboxes
   create: false

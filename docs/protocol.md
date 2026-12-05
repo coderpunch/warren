@@ -452,7 +452,7 @@ Response rules:
 - If Open WebUI cannot connect, or the time limit ends, it replies with the status 503 and the text "Terminals is unavailable" (`utils/terminals.py:68-69`).
 - Open WebUI has no handler of its own for this error. `main.py:562` is a handler for a different error. Thus the client gets the default form of FastAPI: `{"detail": <text>}`.
 - The time limit is 180 seconds (`utils/terminals.py:51`).
-- Not known: aiohttp 3.14.5 possibly refuses to read a JSON body whose `Content-Type` is not `application/json`. Then a success reply gives the status 503, and an error reply loses its `detail`. The library is not a permitted source. Warren sends `Content-Type: application/json` on each reply of the management API (`internal/httpx/httpx.go`). Cases E5 and E9 of `specs/01-end-to-end-test.md` show the result.
+- Not known: aiohttp 3.14.5 possibly refuses to read a JSON body whose `Content-Type` is not `application/json`. Then a success reply gives the status 503, and an error reply loses its `detail`. The library is not a permitted source. Warren sends `Content-Type: application/json` on each reply of the management API (`internal/httpx/httpx.go`). Case E5 of `specs/01-end-to-end-test.md` and cases E80 to E86 of `specs/06-writable-templates.md`, section 10.2, show the result.
 
 Call frequency:
 
@@ -460,8 +460,10 @@ Call frequency:
 - This occurs for each path A request, for each WebSocket that opens, and each 10 seconds for each open WebSocket.
 - It also occurs before each tool call (`utils/tools.py:1703-1706`) and for each helper call.
 - Open WebUI sends `GET api/v1/terminals/templates` for each request for the terminal list (`routers/terminals.py:279`).
-- If one of these calls fails, the user request fails.
+- If the read of one template fails, the user request fails.
+- If the template list fails, Open WebUI writes a warning and leaves out all templates of that connection. The terminal list has the status 200 (`utils/terminals.py:167-171`).
 - Open WebUI also sends `GET api/v1/terminals/templates/{id}` before each template operation: change, delete, read of one template, read and write of the access grants, instance list, instance status, and each instance operation (`template_connection`, `utils/terminals.py:140-148`).
+- The one exception is the delete that Open WebUI sends after a make call when it cannot keep the access grant of the new template. That delete has no read before it (`routers/templates.py:86-92`).
 - For a write call, Open WebUI then uses the `id` of that reply in the path (`routers/templates.py:105-106`, `:113-115`, `:175-176`, `:195-199`). Thus the `id` of the reply must be the requested ID.
 - `utils/terminals.py` calls `server_request` only at lines 147 (`template_connection`), 168 (template list), and 341 (`find_terminal_connection`). This confirms the call frequency above (2026-12-04).
 
@@ -480,8 +482,9 @@ Data rules that the client shows:
 - The value `default` is the `context_id` of the shared instance of a template with no scope (`UserTerminalsModal.svelte:267-268`).
 - The instance `status` value `running` means that the instance operates. The user interface shows all other values as "Stopped" (`UserTerminalsModal.svelte:684`).
 - `allowed_images` is one string with commas between the items. The user interface ignores an item that contains `*` (`UserTerminalsModal.svelte:105-108`).
-- `max_cpu` can be a JSON number or a string. The dialog uses `Number(max)` (2026-12-04). The user interface accepts only a decimal number for the CPU limit, for example `0.5` (`UserTerminalsModal.svelte:154`).
+- `max_cpu` can be a JSON number or a string. The dialog uses `Number(max)` (2026-12-04). The user interface accepts a number for the CPU limit, for example `0.5` (`UserTerminalsModal.svelte:154`). The item after the next item gives the forms that it accepts.
 - `max_memory` and `max_storage` must be strings: a number with an optional unit, for example `512Mi` or `2Gi` (`UserTerminalsModal.svelte:145-161`). The dialog calls `.trim()` on them. Another JSON type causes a `TypeError` in the dialog (2026-12-04).
+- The size check of the dialog ignores the case of the letters, and it permits a space and a `b` after the unit. It gives `m` the value 10^6. The CPU check accepts each finite number of `Number(value)`, for example `.5` and `1e-1` (`UserTerminalsModal.svelte:145-161`). Thus the dialog accepts texts such as `2gi`, `2 Gi`, `2GB`, `512m`, and `.5`. Kubernetes reads `512m` as 0.512 bytes. Warren refuses these texts with the status 422 (`specs/06-writable-templates.md`, section 6).
 - `network_profiles` is a list of strings (`UserTerminalsModal.svelte:616`).
 - An instance operation body always has the three keys. A key with no value is null (`routers/templates.py:35-38`, `:196`).
 - For a shared instance, `user_id` in an operation body is the ID of the manager that sends the operation (`routers/templates.py:196`).
@@ -539,6 +542,13 @@ The routes: the browser calls the template routes of Open WebUI below `/api/v1/t
 - After the make call, Open WebUI makes the selector from the `id` of the reply. If the write of the access grant fails, Open WebUI sends `DELETE` for that ID to the orchestrator (`routers/templates.py:82-94`). Thus the success reply must have the `id` of the request.
 - Open WebUI percent-encodes the template ID in the selector and in each path to the orchestrator (`quote` with `safe=""`). `split_template_id` refuses a selector that does not give the same text again (`utils/terminals.py:102-103`, `:114-126`, `routers/templates.py:41-42`). A UUID has no character that `quote` changes.
 
+The replies of warren to the write calls, with `templates.enabled: true` (`specs/06-writable-templates.md`, sections 5.2 to 5.4 and 5.6):
+
+- `POST`: the status 200 with the template and the `id` of the request. Open WebUI then gives the status 201 to its client.
+- `PATCH`: the status 200 with the changed template.
+- `DELETE`: the status 200 with `{"id": ..., "deleted": true}`. If pods or volumes of the template stay after 60 seconds, the body is `{"id": ..., "deleted": false, "pending": true}`. The status is 200 because Open WebUI removes the access grants only after a success, and the delete always continues.
+- An error reply has a JSON string in `detail`. Thus the user interface shows the text of warren. The texts are fixed, and they contain no text of the request.
+
 Other facts of the template calls (2026-12-04, `routers/templates.py:54-118`, `:148-229`):
 
 - The status call: Open WebUI permits `GET /api/v1/terminals/templates/connections/{connection_id}/status` only with write access on the connection. Otherwise the reply is 403 "Creation is not allowed". Then it sends `GET api/v1/terminals/status`. Thus only a manager of the connection causes the status call.
@@ -553,6 +563,23 @@ Other facts of the template calls (2026-12-04, `routers/templates.py:54-118`, `:
 - For `context_id` = `default` the context is `{}`. An operation from the dialog then has the ID of the manager as `user_id`.
 - `DELETE` of a template sends `DELETE api/v1/terminals/templates/{id}` with no body. Only after a success does Open WebUI remove all access grants of the selector. Thus after a refusal of the orchestrator, the grants stay (`routers/templates.py:113-118`).
 - The make call replies to the browser with the status 201, with the reply of the orchestrator and `terminal_id`. `PATCH` and `DELETE` give the JSON body of the orchestrator with no change (`routers/templates.py:77-94`, `:103-118`).
+
+The template calls of a person for a template of a different person (2026-12-05, the second fact of open item O3 of `specs/06-writable-templates.md`):
+
+- Open WebUI keeps no owner of a template. After a make call, it stores only one access grant `read` for the person who made the template (`routers/templates.py:86-89`).
+- The read of one template, the change, the delete, the read and the write of the shares, the instance list, and each instance operation call `template_connection(user, terminal_id, 'write')` (`routers/templates.py:99`, `:105`, `:113`, `:123`, `:133`, `:175`, `:195`).
+- `template_connection` examines only the write access on the connection (`has_connection_write_access`). It does not examine the person who made the template (`utils/terminals.py:140-148`).
+- Thus a person with write access on the connection can read, change, and delete each template of the connection, and replace its shares. That person can also list the instances of each template and send each instance operation.
+- An instance operation uses the `user_id` of the request body, or else the ID of the caller (`body.user_id or user.id`). Open WebUI does not examine that the caller is the owner of the instance (`routers/templates.py:196`).
+- A person with write access sees each template of the connection in the terminal list (`utils/terminals.py:164`, `:173-183`).
+- A person with only read access gets the status 403 "Terminal connection write access required" for each of these calls, before Open WebUI calls the orchestrator (`utils/terminals.py:143-145`). The instance status route is the exception: it needs only read access and a read grant on the template (section 4.6, "Other facts of the template calls").
+
+The accounts that get the variables of `data.env` from Open WebUI (2026-12-05, the third fact of open item O3 of `specs/06-writable-templates.md`):
+
+- The read of one template gives the reply of the orchestrator to the client with no change, with `data.env` (`routers/templates.py:97-100`). The replies of the make call and of the change call are also the replies of the orchestrator (`routers/templates.py:94`, `:106-108`). These routes need write access on the connection (`utils/terminals.py:140-145`).
+- The terminal list gives each user only `id`, `url`, `name`, `template_id`, `scope`, and `config.chat_uploads` (`routers/terminals.py:282-290`). `list_template_connections` takes only `name` and `scope` from `data` (`utils/terminals.py:184-197`).
+- The other backend readers of a template use only `data.name` and `data.scope` (section 4.6, open item O5 of `specs/04-maximum-lifetime.md`), and they give no template data to a client.
+- Thus only an account with write access on the connection gets `data.env` from Open WebUI. A user with only read access and a share of the template gets no variable from Open WebUI.
 
 Fields of template `data` that the documentation names, and that the dialog of Open WebUI does not send:
 
@@ -906,11 +933,12 @@ Thus no test proves the access grants for a file policy at this time. The answer
 - E3 records the terminal list of `alice` before a share. E4 shares each terminal with `alice` and `bob`, and records the calls to warren for each share. E8 makes sure that, after the shares, the lists of `alice` and `bob` have each terminal of the policy file.
 - If Open WebUI refuses a share of E4, or a list of E8 does not have each terminal, the stop condition of specification 01, section 3.2, rule 4, is true.
 - After the first complete run, put the results of E3, E4, and E8 in the place of these predictions. Do this also when the stop condition is true.
+- The work of `specs/06-writable-templates.md` uses these predictions (its open item O3). The first green run of `e2e.yml` must confirm Q1 and Q2.
 
 Change of decision 6: on 2026-11-28 the owner decided that a user must be able to make a terminal in Open WebUI.
-Warren will also implement the `POST`, `PATCH`, and `DELETE` calls of section 4.6 for templates that a user makes. The policies of the warren configuration stay read-only.
-The code does not have these calls at this time. The design is in `specs/06-writable-templates.md`.
-The replies of the code at this time are these (`internal/api/api.go`, `ServeHTTP` and `serveTemplate`):
+Warren also implements the `POST`, `PATCH`, and `DELETE` calls of section 4.6 for templates that a user makes. The policies of the warren configuration stay read-only.
+[templates.md](templates.md) describes the user templates. The function is on only with `templates.enabled: true` (`policies.md`, section 4.4).
+The replies with the function off are these (`internal/api/api.go`, `ServeHTTP`, `createTemplate`, `changeTemplate`, and `deleteTemplate`):
 
 | Call | Reply of warren | Reply of Open WebUI to its client (source prediction of 2026-12-04, section 4.6) |
 |---|---|---|
@@ -920,7 +948,7 @@ The replies of the code at this time are these (`internal/api/api.go`, `ServeHTT
 
 Open WebUI sends the ID of a new template in the `POST` call (section 4.6), and warren refuses that call.
 Thus a subsequent `PATCH` or `DELETE` call for that ID gets the status 404, and not 403. Warren gets only the `GET` of the template for that ID.
-Cases E5 and E9 of `specs/01-end-to-end-test.md` record the real values. No run of that test exists yet.
+Case E5 of `specs/01-end-to-end-test.md` records the real values for `PATCH` and `DELETE` of a file policy. The configuration of the end-to-end test has the user templates on, thus case E9 for the replies with the function off is not in the test. Cases E83, E84, and E85 of `specs/06-writable-templates.md`, section 10.2, record the replies of Open WebUI to a refused `PATCH` and a refused `POST`. No run of that test exists yet.
 
 Because the identity is in headers, warren must have these protections:
 

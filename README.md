@@ -20,6 +20,7 @@ The documents in [docs/specs/](docs/specs/README.md) describe this work. The sta
 | [docs/open-terminal-api.md](docs/open-terminal-api.md) | The Open Terminal routes that warren must proxy |
 | [docs/feature-parity.md](docs/feature-parity.md) | Features of the enterprise orchestrator and the warren plan |
 | [docs/policies.md](docs/policies.md) | The policy file, the storage of a sandbox, and the instance operations |
+| [docs/templates.md](docs/templates.md) | User templates: the templates that a person makes in Open WebUI, their rules, the warnings, and the procedures |
 | [docs/isolation.md](docs/isolation.md) | The security settings of a pod, the network policies, and the test of the network plugin |
 | [docs/threat-model.md](docs/threat-model.md) | The threats, the protections, and what stays open |
 | [docs/specs/](docs/specs/README.md) | Proposals for the work that is not complete |

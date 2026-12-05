@@ -156,7 +156,7 @@ curl -H "Authorization: Bearer $(cat connection.key)" -H "X-User-Id: user-1" -H 
 1. Keep the trust model. Refer to section 7.
 2. Add a test for each change in behaviour. For a correction, add a test that fails without the correction.
 3. Changes to authentication, scope resolution, or policies must have unit tests.
-4. Do not add a database. Warren keeps its state in Kubernetes labels, annotations, and Secrets.
+4. Do not add a database. Warren keeps its state in Kubernetes objects: labels, annotations, Secrets, ConfigMaps, and PersistentVolumeClaims.
 5. Add a dependency only when it is necessary. Give the reason in the pull request.
 6. Write an error message that tells the administrator what to do.
 7. Do not write a secret to a log. This includes keys, tokens, and query strings.

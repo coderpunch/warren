@@ -171,6 +171,9 @@ STEP6 = values_file("step6.yaml", json.dumps({
     "networkPolicy": {"enabled": True},
     "openWebUI": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "wclient"}}, "podSelector": {"matchLabels": {"app": "client"}}},
     "metrics": {"allowFrom": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "wclient"}}, "podSelector": {"matchLabels": {"app": "scraper"}}}]}}))
+# Step 8a: the switch of the user templates. Helm merges the map policies of
+# this file into the map of STEP4.
+STEP8A = values_file("step8a.yaml", json.dumps({"policies": {"templates": {"enabled": True}}}))
 
 # ---------- step 1: warren and the test pods ----------
 check("step 1: warren is ready", warren_ready() and len(warren_pods()) == 1, warren_pods())
@@ -286,6 +289,40 @@ wp = [p for p in items("pods", SYS, "-l", "app.kubernetes.io/name=warren") if "d
 ready = len(wp) == 1 and any(c["type"] == "Ready" and c["status"] == "True" for c in wp[0]["status"].get("conditions", []))
 restarts = [c["restartCount"] for c in wp[0]["status"].get("containerStatuses", [])] if wp else None
 check("step 8: the warren pod is ready, and its restart count is 0", ready and restarts == [0] and [p["metadata"]["name"] for p in wp] == before, (restarts, [p["metadata"]["name"] for p in wp]))
+
+# ---------- step 8a: the switch of the user templates ----------
+# Specification 02, section 4.9, and specification 06, section 4.1: warren
+# reads the switch templates.enabled only at its start. The chart gives the
+# Role the permission for the ConfigMaps, and the pod annotation makes a new
+# warren pod.
+before = warren_pods()
+code, out = helm_upgrade("-f", STEP4, "-f", STEP5, "-f", STEP6, "-f", STEP8A, "--wait", "--timeout", "5m")
+check("step 8a: helm upgrade --wait with policies.templates.enabled: true", code == 0, out)
+check("step 8a: the rollout completes", warren_ready())
+after = warren_pods()
+check("step 8a: a new warren pod replaces the old pod", len(after) == 1 and not set(after) & set(before), (before, after))
+dep = json.loads(kubectl("-n", SYS, "get", "deploy", "warren", "-o", "json"))
+annotation = (dep["spec"]["template"]["metadata"].get("annotations") or {}).get(P + "user-templates")
+check("step 8a: the pod annotation warren.coderpunch.io/user-templates is true", annotation == "true", annotation)
+rules = json.loads(kubectl("-n", SBX, "get", "role", "warren", "-o", "json")).get("rules", [])
+verbs = sorted(v for r in rules if r.get("resources") == ["configmaps"] and r.get("apiGroups") == [""] for v in r.get("verbs", []))
+check("step 8a: the Role warren has the permission for the ConfigMaps", verbs == sorted(["get", "list", "watch", "create", "update", "delete"]), rules)
+s, b = call("GET", "/api/v1/terminals/status", user=None)
+try: st = json.loads(b) if s == 200 else {}
+except ValueError: st = {}
+# With the function on, the status call has the limits of the template rules
+# (specification 06, section 5.1). max_cpu is a JSON number.
+on = isinstance(st.get("max_cpu"), (int, float)) and not isinstance(st.get("max_cpu"), bool) and st.get("network_profiles") == ["internet", "none"]
+check("step 8a: the function is on: the status call has the limits of the template rules", s == 200 and on, (s, b[:300]))
+check("step 8a: the template list has the policies personal and added", wait(lambda: {"personal", "added"} <= set(templates()), 60, 3), templates())
+check("step 8a: the WebSocket of step 5 gets the close code 1012", t2 is not None and t2.done.wait(90) and t2.code == 1012, t2 and t2.code)
+# A new terminal keeps the sandbox in use until step 9: the idle time of
+# values.yaml is 90 seconds.
+t3, info = term_open()
+check("step 8a: a new terminal opens, and the file of step 3 exists", term_run(t3, "cat /home/user/chart.txt", b"chart-data"), info if t3 is None else t3.buf[-160:])
+pod = sandbox_pod()
+check("step 8a: the sandbox pod of alice has the UID of step 3: the rollout stopped no sandbox", pod is not None and pod["metadata"]["uid"] == UID, pod and pod["metadata"]["uid"])
+check("step 8a: no warren pod restarted", all(c["restartCount"] == 0 for p in items("pods", SYS, "-l", "app.kubernetes.io/name=warren") if "deletionTimestamp" not in p["metadata"] for c in p["status"].get("containerStatuses", [])))
 
 # ---------- step 9: removal of the release ----------
 code, out = helm("uninstall", "warren", "--namespace", SYS)

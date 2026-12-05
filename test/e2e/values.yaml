@@ -10,10 +10,15 @@
 #   namespace and must not connect (case E7).
 # - The idle time is longer than the full run. Only the policy short-idle
 #   stops a sandbox because of the idle time.
-# - alice has a maximum of 8 sandboxes at one time. The default of the
-#   binary is 5.
+# - alice has a maximum of 10 sandboxes at one time. The default of the
+#   binary is 5. The user template of cases E80 to E86 adds one sandbox.
+# - policies.yaml turns the user templates on. The chart cannot read the
+#   ConfigMap warren-e2e-policies, thus templates.rbac gives the permission
+#   for the ConfigMaps of the user templates (specification 02, section 4.9).
 image: {repository: warren, tag: dev}
 existingPolicyConfigMap: warren-e2e-policies
+templates:
+  rbac: true
 connectionKey:
   existingSecret:
     name: warren-key

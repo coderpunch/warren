@@ -151,6 +151,19 @@
     "existingPolicyConfigMap": {
       "type": "string"
     },
+    "templates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rbac": {
+          "description": "The permission for the ConfigMaps of the user templates. null means: from the value policies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
     "connectionKey": {
       "type": "object",
       "additionalProperties": false,

@@ -50,6 +50,10 @@ type Config struct {
 	Image string
 	// Policies gives the settings of a sandbox for its template ID.
 	Policies Policies
+	// Templates gives the user templates in deletion, and deletes their
+	// ConfigMaps (docs/specs/06-writable-templates.md, section 7.7). It is
+	// nil with the user templates off.
+	Templates Templates
 	// Network has the data for the network policies of the sandboxes.
 	Network NetworkConfig
 	// IdleTimeout is the time after which warren stops a sandbox that had
@@ -68,8 +72,9 @@ type Config struct {
 	// MaxTotal is the maximum number of sandboxes. Zero means no limit.
 	MaxTotal int
 	// MaxVolumesPerUser is the maximum number of volumes of the chat scope
-	// and the model scope that the starts of one user can make. Zero means
-	// no limit. The other scopes have one volume for each user or policy.
+	// and the model scope, and of the user templates in each scope, that
+	// the starts of one user can make. Zero means no limit. The other
+	// scopes of a file policy have one volume for each user or policy.
 	MaxVolumesPerUser int
 	// MaxVolumes is the maximum number of volumes. Zero means no limit.
 	MaxVolumes int
@@ -112,9 +117,28 @@ type Config struct {
 	Now func() time.Time
 }
 
-// Policies gives the policy for a template ID.
+// Policies gives the policy for a template ID. A template is a file policy
+// or a user template (docs/specs/06-writable-templates.md).
 type Policies interface {
+	// Get returns the policy of a usable or a blocked template.
 	Get(id string) (policy.Policy, bool)
+	// Lookup returns the policy and the status of a template ID
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	Lookup(id string) (policy.Policy, policy.Status)
+	// Synced reports whether the source of the policies is complete.
+	// Before that, each user template looks absent.
+	Synced() bool
+}
+
+// Templates gives the user templates in deletion. *template.Store
+// implements it.
+type Templates interface {
+	// Deleting returns the IDs of the templates in deletion. The value is
+	// the time of the delete call.
+	Deleting() map[string]time.Time
+	// Remove deletes the ConfigMap of a template. The status "not found"
+	// is a success.
+	Remove(ctx context.Context, id string) error
 }
 
 // errWait means that a sandbox cannot start at this time. The caller must
@@ -169,9 +193,12 @@ type state struct {
 	nodeBlocked types.UID
 
 	// volumePending is true from a start request that makes a volume until
-	// the cache shows the volume. volumeScope is the scope of that start.
+	// the cache shows the volume. volumeCounts is true when that volume
+	// counts for the volume limit of the user (refer to unbounded).
 	volumePending bool
-	volumeScope   scope.Kind
+	volumeCounts  bool
+	// template is the template ID of the last start request.
+	template string
 	// unschedulable is the UID of the pod for which warren wrote a log
 	// record, because Kubernetes found no node for it. stuck is the UID of
 	// the pod for which warren wrote a log record, because the pod stays
@@ -266,6 +293,9 @@ type Manager struct {
 	// resetsDue is the number of sandboxes that the last run of the reaper
 	// found due for a scheduled reset.
 	resetsDue atomic.Int64
+	// holds has the record of each user template in deletion that this
+	// process saw, by template ID. m.mu protects it.
+	holds map[string]*deleteRecord
 }
 
 // badKey is the record of pods of one sandbox that refused their key.
@@ -351,6 +381,7 @@ func New(cfg Config) (*Manager, error) {
 		resetActive:   map[string]context.CancelFunc{},
 		resetFailures: map[string]resetFailure{},
 		dueReported:   map[string]int{},
+		holds:         map[string]*deleteRecord{},
 	}
 	if m.cfg.Verify == nil {
 		m.cfg.Verify = verifyKey
@@ -411,8 +442,11 @@ func (m *Manager) policiesSince() time.Time {
 // reaper can make a resource quota free that stops the test pod.
 func (m *Manager) Run(ctx context.Context) error {
 	m.factory.Start(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced, m.volumes.HasSynced) {
-		return errors.New("kube: the cache of the pods and the volumes did not start")
+	// Before the template cache is complete, each user template looks
+	// absent. Without this wait, the first run of the reaper would stop
+	// their pods (docs/specs/06-writable-templates.md, section 7.6).
+	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced, m.volumes.HasSynced, m.cfg.Policies.Synced) {
+		return errors.New("kube: the cache of the pods, the volumes, and the user templates did not start")
 	}
 	m.startResetWorkers(ctx)
 	// One run of the reaper before the first test: it makes the network
@@ -495,9 +529,12 @@ func (m *Manager) nodeChanged(obj any) {
 	}
 }
 
-// Synced reports whether the cache has the current state of the cluster.
-// Without it, warren cannot see the sandboxes.
-func (m *Manager) Synced() bool { return m.informer.HasSynced() && m.volumes.HasSynced() }
+// Synced reports whether the cache has the current state of the cluster,
+// and the source of the policies is complete. Without it, warren cannot see
+// the sandboxes, or it does not know the user templates.
+func (m *Manager) Synced() bool {
+	return m.informer.HasSynced() && m.volumes.HasSynced() && m.cfg.Policies.Synced()
+}
 
 // Ready reports whether a sandbox can start: the cache has the current state
 // of the cluster, and the sandbox namespace refuses the connections that no
@@ -508,8 +545,10 @@ func (m *Manager) Ready() bool { return m.NotReadyReason() == "" }
 // empty text.
 func (m *Manager) NotReadyReason() string {
 	switch {
-	case !m.Synced():
+	case !m.informer.HasSynced() || !m.volumes.HasSynced():
 		return "the cache of the pods and the volumes is not ready"
+	case !m.cfg.Policies.Synced():
+		return "the cache of the user templates is not ready"
 	case !m.networkReady.Load():
 		return withCause("the sandbox namespace has no network policy that refuses all connections", &m.policyProblem)
 	case m.otherPolicies.Load() < 0:
@@ -1009,12 +1048,16 @@ const createStale = 20 * time.Second
 //
 // With exempt, the limit for each user does not apply. A manager who starts
 // the sandbox of a chat or a model uses it for other users.
+//
+// A blocked template starts no sandbox: start then returns an error that
+// wraps backend.ErrTemplateRules, and makes no state record and no object.
 func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) error {
 	name := req.Ref.Name()
 	owner := ownerDigest(req.UserID)
-	pol, ok := m.cfg.Policies.Get(req.Ref.TemplateID)
-	if !ok {
-		return fmt.Errorf("no policy has the ID %q", req.Ref.TemplateID)
+	pol, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
+	if err := refusal(req.Ref.TemplateID, pol, status); err != nil {
+		m.countRefusal(err)
+		return err
 	}
 	// A caller can wait before this call, for example for the end of the
 	// previous pod. Warren can become not ready in that time.
@@ -1077,7 +1120,7 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		// The limit for each user is for the scopes in which one user can
 		// have very many sandboxes. A person who manages the template is
 		// exempt, as for the pod limit. The total limit has no exemption.
-		userLimit := !exempt && unbounded(req.Ref.Kind) && m.cfg.MaxVolumesPerUser > 0 && ownerVolumes >= m.cfg.MaxVolumesPerUser
+		userLimit := !exempt && unbounded(req.Ref.Kind, pol.UserTemplate) && m.cfg.MaxVolumesPerUser > 0 && ownerVolumes >= m.cfg.MaxVolumesPerUser
 		if userLimit || (m.cfg.MaxVolumes > 0 && volumes >= m.cfg.MaxVolumes) {
 			m.dropLocked(name)
 			m.mu.Unlock()
@@ -1091,7 +1134,8 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		}
 	}
 	st.volumePending = newVolume
-	st.volumeScope = req.Ref.Kind
+	st.volumeCounts = unbounded(req.Ref.Kind, pol.UserTemplate)
+	st.template = req.Ref.TemplateID
 	st.starting = true
 	st.creating = true
 	st.createStart = m.now()
@@ -1118,6 +1162,12 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		}
 		m.mu.Unlock()
 		switch {
+		case errors.Is(err, backend.ErrTemplateRules):
+			// The second read of the policy in createObjects refused
+			// the start.
+			m.cfg.Metrics.Create("rules")
+			done <- err
+			return
 		case err != nil:
 			m.cfg.Metrics.Create("error")
 			m.cfg.Logger.Warn("cannot start a sandbox", "sandbox", name, "error", err.Error())
@@ -1162,25 +1212,93 @@ func (m *Manager) countLocked(owner string) (ownerCount, total int) {
 	return ownerCount, total
 }
 
-// unbounded reports whether one user can have very many sandboxes of a
-// scope: a user makes a new chat at each time, and Open WebUI does not
-// examine each model ID (docs/protocol.md, section 6).
-func unbounded(kind scope.Kind) bool {
-	return kind == scope.KindChat || kind == scope.KindModel
+// refusal returns the error of a start for the result of a lookup of the
+// policy, or nil for a usable template
+// (docs/specs/06-writable-templates.md, sections 7.3 and 7.5). A blocked
+// template gives an error that wraps backend.ErrTemplateRules. A held
+// template and a template cache that is not complete give
+// backend.ErrNotReady: the condition can end with no action of the user. A
+// template in deletion has no policy.
+func refusal(id string, pol policy.Policy, status policy.Status) error {
+	switch status {
+	case policy.StatusUsable:
+		return nil
+	case policy.StatusBlocked:
+		return &backend.RulesError{Violation: pol.Blocked}
+	case policy.StatusHeld, policy.StatusUnknown:
+		return backend.ErrNotReady
+	}
+	return fmt.Errorf("no policy has the ID %q", id)
+}
+
+// countRefusal counts a start that the template rules refuse, in the
+// metric of the start requests. The function that returns the error first
+// calls it, thus each refused start counts one time.
+func (m *Manager) countRefusal(err error) {
+	if errors.Is(err, backend.ErrTemplateRules) {
+		m.cfg.Metrics.Create("rules")
+	}
+}
+
+// blockedRefusal returns the error of a start for a blocked template, or
+// nil for each other status. It counts the refusal. Start, Restart, and the
+// start operation call it before they examine or stop a pod: a pod that
+// operates continues, and no start is possible.
+func (m *Manager) blockedRefusal(id string) error {
+	if pol, status := m.cfg.Policies.Lookup(id); status == policy.StatusBlocked {
+		err := refusal(id, pol, status)
+		m.countRefusal(err)
+		return err
+	}
+	return nil
+}
+
+// unbounded reports whether one user can have very many volumes of a scope:
+// a user makes a new chat at each time, and Open WebUI does not examine each
+// model ID (docs/protocol.md, section 6). Each scope of a user template is
+// such a scope: one person can make very many user templates
+// (docs/specs/06-writable-templates.md, section 7.4). userTemplate is the
+// field UserTemplate of the policy.
+func unbounded(kind scope.Kind, userTemplate bool) bool {
+	return userTemplate || kind == scope.KindChat || kind == scope.KindModel
 }
 
 // orphan reports whether an object has no policy at this time: its policy
 // is not in the file, or the policy has a different scope. A sandbox name
 // includes the scope, thus no request can get to such an object.
+//
+// An object of a held template, of a template in deletion, or of a template
+// that the template cache does not know at this time is not an orphan: its
+// policy can come back with no change of the object
+// (docs/specs/06-writable-templates.md, section 7.3).
 func (m *Manager) orphan(labels map[string]string) bool {
-	pol, ok := m.cfg.Policies.Get(labels[LabelTemplate])
-	return !ok || string(pol.Scope) != labels[LabelScope]
+	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+	switch status {
+	case policy.StatusUsable, policy.StatusBlocked:
+		return string(pol.Scope) != labels[LabelScope]
+	case policy.StatusAbsent:
+		return true
+	}
+	return false
 }
 
-// volumeCountLocked counts the volumes of the chat scope and the model
-// scope of one owner, and all volumes. A volume with no policy counts only
-// for the total: its user cannot use it and cannot give it back. It includes the start requests whose
-// volume the cache does not show at this time.
+// countsForOwner reports whether a volume with these labels counts for the
+// volume limit of its owner. The volume must have a usable or a blocked
+// policy with its scope, and the scope must be unbounded. A volume of a held
+// template or of a template in deletion counts only for the total.
+func (m *Manager) countsForOwner(labels map[string]string) bool {
+	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+	if status != policy.StatusUsable && status != policy.StatusBlocked {
+		return false
+	}
+	return string(pol.Scope) == labels[LabelScope] && unbounded(pol.Scope, pol.UserTemplate)
+}
+
+// volumeCountLocked counts the volumes of one owner that count for the
+// volume limit of a user (refer to unbounded), and all volumes. A volume
+// with no policy counts only for the total: its user cannot use it and
+// cannot give it back. It includes the start requests whose volume the
+// cache does not show at this time.
 func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 	seen, live := map[string]bool{}, map[string]bool{}
 	for _, obj := range m.volumes.GetStore().List() {
@@ -1191,7 +1309,7 @@ func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 		}
 		live[pvc.Name] = true
 		total++
-		if pvc.Labels[LabelOwner] == owner && unbounded(scope.Kind(pvc.Labels[LabelScope])) && !m.orphan(pvc.Labels) {
+		if pvc.Labels[LabelOwner] == owner && m.countsForOwner(pvc.Labels) {
 			ownerCount++
 		}
 	}
@@ -1200,13 +1318,13 @@ func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 		// deletion or gone, and the cache does not show the new volume.
 		if st.kept != nil && !live[name] {
 			total++
-			if st.kept[LabelOwner] == owner && unbounded(scope.Kind(st.kept[LabelScope])) && !m.orphan(st.kept) {
+			if st.kept[LabelOwner] == owner && m.countsForOwner(st.kept) {
 				ownerCount++
 			}
 		}
 		if st.volumePending && !seen[name] {
 			total++
-			if st.owner == owner && unbounded(st.volumeScope) {
+			if st.owner == owner && st.volumeCounts {
 				ownerCount++
 			}
 		}
@@ -1340,6 +1458,14 @@ func volumeMatches(pvc *corev1.PersistentVolumeClaim, pol policy.Policy) bool {
 
 // createObjects makes the volume, the Secret, and the pod. It reports
 // whether it made the pod.
+//
+// It reads the policy again after it made the volume, and again after it
+// made the pod (docs/specs/06-writable-templates.md, section 7.5). If the
+// template is not usable at that time, or its scope is not the scope of the
+// request, it removes what this start made, and returns the error that
+// start gives for that status. Thus a delete of the template, a change of
+// its scope, or a change of the rules in the time of the start leaves no
+// new object.
 func (m *Manager) createObjects(ctx context.Context, name string, req backend.Request, pol policy.Policy) (bool, error) {
 	pods := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace)
 	secrets := m.cfg.Client.CoreV1().Secrets(m.cfg.Namespace)
@@ -1363,6 +1489,17 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		}
 		newVolume = uid
 	}
+	// readAgain reads the policy of the request again.
+	readAgain := func() error {
+		p, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
+		if err := refusal(req.Ref.TemplateID, p, status); err != nil {
+			return err
+		}
+		if p.Scope != req.Ref.Kind {
+			return fmt.Errorf("no policy has the ID %q", req.Ref.TemplateID)
+		}
+		return nil
+	}
 	// removeNewVolume deletes the volume of this start when the start does
 	// not make the pod. The volume is empty. If it stayed, it would count
 	// for the limits, and it would show as a stopped sandbox.
@@ -1384,6 +1521,10 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		case !apierrors.IsNotFound(err):
 			m.cfg.Logger.Warn("cannot delete the empty volume of a start that failed", "sandbox", name, "error", err.Error())
 		}
+	}
+	if err := readAgain(); err != nil {
+		removeNewVolume()
+		return false, err
 	}
 
 	// Each start has a new key in a new Secret.
@@ -1435,6 +1576,22 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 			// pod has the Secret of its own start, and it uses the volume.
 			return false, nil
 		}
+		removeNewVolume()
+		return false, err
+	}
+	if err := readAgain(); err != nil {
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		zero := int64(0)
+		// The pod is new, and the policy does not permit it. Delete it
+		// with no grace period, as for the check of the user namespace
+		// below.
+		if derr := pods.Delete(c, name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pod.UID}}); derr != nil && !apierrors.IsNotFound(derr) {
+			// The reaper stops the pod: it has no policy, or the policy
+			// refuses the start.
+			m.cfg.Logger.Warn("cannot delete the pod of a start that the policy refused", "sandbox", name, "error", errorText(derr))
+		}
+		removeStartObjects()
 		removeNewVolume()
 		return false, err
 	}
@@ -1816,6 +1973,12 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 	if !m.Ready() {
 		return backend.ErrNotReady
 	}
+	// A blocked template starts no sandbox. Without this check, the start
+	// operation for a pod that operates would be successful
+	// (docs/specs/06-writable-templates.md, section 7.5).
+	if err := m.blockedRefusal(req.Ref.TemplateID); err != nil {
+		return err
+	}
 	name := req.Ref.Name()
 	pod := m.pod(name)
 	// A pod that warren decided to stop is a pod in deletion. The caller
@@ -2011,9 +2174,16 @@ func (m *Manager) waitGone(ctx context.Context, name string, uid types.UID) erro
 
 // Restart stops a sandbox, waits until its pod is gone, and starts it again.
 // The sandbox stays on the account of the user that started it.
+//
+// For a blocked template, Restart returns an error that wraps
+// backend.ErrTemplateRules, and the pod continues: the pod could not start
+// again.
 func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 	if !m.Ready() {
 		return backend.ErrNotReady
+	}
+	if err := m.blockedRefusal(req.Ref.TemplateID); err != nil {
+		return err
 	}
 	name := req.Ref.Name()
 	by := ""
@@ -2153,8 +2323,11 @@ func (e afterDeleteError) Unwrap() []error { return []error{e.err, errAfterDelet
 // volume gets the annotation unused-since with the value unusedSince, if
 // that text is not empty.
 func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error {
-	pol, ok := m.cfg.Policies.Get(ref.TemplateID)
-	if !ok || !pol.Persistent() || pol.Scope != ref.Kind {
+	// A blocked template keeps files, thus it gets the volume. A held
+	// template and a template in deletion get none
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	pol, status := m.cfg.Policies.Lookup(ref.TemplateID)
+	if (status != policy.StatusUsable && status != policy.StatusBlocked) || !pol.Persistent() || pol.Scope != ref.Kind {
 		return nil
 	}
 	// Do not use the context of the request. The old volume is gone. If the
@@ -2736,6 +2909,183 @@ func (m *Manager) WaitReady(ctx context.Context, ref scope.Ref) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// TemplateObjects returns the objects of a user template
+// (docs/specs/06-writable-templates.md, sections 5.3 and 7.7): the pods and
+// the volumes in the caches that have the template label with the ID, also
+// in deletion, and the starts in progress for the template. The scope label
+// has no effect. It reads only the caches, and it changes nothing. The
+// caller makes sure that the caches are complete.
+func (m *Manager) TemplateObjects(id string) (pods, volumes, starts int) {
+	if id == "" {
+		return 0, 0, 0
+	}
+	for _, obj := range m.informer.GetStore().List() {
+		if obj.(*corev1.Pod).Labels[LabelTemplate] == id {
+			pods++
+		}
+	}
+	for _, obj := range m.volumes.GetStore().List() {
+		if obj.(*corev1.PersistentVolumeClaim).Labels[LabelTemplate] == id {
+			volumes++
+		}
+	}
+	now := m.now()
+	m.mu.Lock()
+	for _, st := range m.sandboxes {
+		if st.template == id && (st.starting || (st.creating && now.Sub(st.createStart) < createStale)) {
+			starts++
+		}
+	}
+	m.mu.Unlock()
+	return pods, volumes, starts
+}
+
+// deleteTemplatePass does one pass of step 2 of the delete of a user
+// template (docs/specs/06-writable-templates.md, section 7.7). It stops each
+// pod of the template with the reason template_deleted, and it sends the
+// delete request of each volume of the template. It never waits for the end
+// of an object. It returns the objects that stay (TemplateObjects).
+//
+// A pass does not set the marks resetting and volumeBusy: these marks
+// protect a sandbox that continues, and a sandbox of a template in deletion
+// does not continue.
+func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volumes, starts int) {
+	// The stops of a pass are as the stops of a run of the reaper: the
+	// notice to all leases first, then one wait, then the delete requests.
+	var stops []*podStop
+	for _, obj := range m.informer.GetStore().List() {
+		pod := obj.(*corev1.Pod)
+		if pod.Labels[LabelTemplate] != id || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if s := m.beginStop(ctx, pod, "template_deleted", false); s != nil {
+			stops = append(stops, s)
+		}
+	}
+	m.awaitNotice(ctx, stops)
+	for _, s := range stops {
+		// sendDelete writes the failure to the log. The next pass tries
+		// again.
+		_ = m.sendDelete(ctx, s)
+	}
+	m.deleteTemplateVolumes(ctx, id)
+	return m.TemplateObjects(id)
+}
+
+// deleteTemplateVolumes sends the delete request of each volume of a user
+// template that has no deletion time, with the UID of the volume. It does
+// not wait for the pod of a volume: Kubernetes removes a volume when no pod
+// uses it. The delay of --volume-delete-delay does not apply: the delete of
+// a template is an explicit operation of a person.
+//
+// Kubernetes accepts a second delete request for a volume in deletion: each
+// volume has a finalizer. The cache can show a volume without the deletion
+// time of a previous pass, or of a different process. Thus the request has
+// the resource version of the cache also, and only a request that deleted
+// the volume counts and writes the record.
+func (m *Manager) deleteTemplateVolumes(ctx context.Context, id string) {
+	for _, obj := range m.volumes.GetStore().List() {
+		pvc := obj.(*corev1.PersistentVolumeClaim)
+		if pvc.Labels[LabelTemplate] != id || pvc.DeletionTimestamp != nil {
+			continue
+		}
+		deleted, err := m.deleteTemplateVolume(ctx, pvc)
+		switch {
+		case deleted:
+			m.cfg.Metrics.VolumeDelete("template_deleted")
+			m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", pvc.Name, "reason", "template_deleted",
+				"template", id, "context", pvc.Annotations[AnnotationContext])
+		case err != nil:
+			m.cfg.Logger.Warn("cannot delete a volume of a user template in deletion. Warren tries again.",
+				"sandbox", pvc.Name, "template", id, "error", errorText(err))
+		}
+	}
+}
+
+// deleteTemplateVolume sends the delete request of one volume of a user
+// template, with the UID and the resource version of the cache. It reports
+// whether the request deleted the volume. A volume that is gone, in
+// deletion, or replaced is not an error: a reset, the reaper, or a
+// different warren process works on the same volume.
+func (m *Manager) deleteTemplateVolume(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (bool, error) {
+	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
+	uid, version := pvc.UID, pvc.ResourceVersion
+	for attempt := 0; ; attempt++ {
+		err := pvcs.Delete(ctx, pvc.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+			UID: &uid, ResourceVersion: &version,
+		}})
+		switch {
+		case err == nil:
+			return true, nil
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case !apierrors.IsConflict(err):
+			return false, err
+		case attempt > 0:
+			// The next pass reads the volume again.
+			return false, nil
+		}
+		// A change after the read of the cache, for example a mark of the
+		// reaper, also gives a conflict. Read the volume again.
+		cur, err := pvcs.Get(ctx, pvc.Name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case err != nil:
+			return false, err
+		case cur.UID != uid || cur.DeletionTimestamp != nil || cur.Labels[LabelTemplate] != pvc.Labels[LabelTemplate]:
+			return false, nil
+		}
+		version = cur.ResourceVersion
+	}
+}
+
+// maxErrorText is the maximum number of bytes of an error text of
+// Kubernetes in a log record of the delete of a user template.
+const maxErrorText = 256
+
+// errorText returns the error text of Kubernetes for a log record, with a
+// maximum of maxErrorText bytes (docs/specs/06-writable-templates.md,
+// section 5.6).
+func errorText(err error) string {
+	text := err.Error()
+	if len(text) > maxErrorText {
+		text = text[:maxErrorText]
+	}
+	return text
+}
+
+// DeleteTemplate does step 2 of the delete of a user template for the
+// management API (docs/specs/06-writable-templates.md, sections 5.4 and
+// 7.7). It does passes until no object of the template stays, or until the
+// context ends. Between two passes it waits for an event of a pod or a
+// volume, or for pollInterval. It returns the numbers of the last pass.
+//
+// It needs complete caches. If not, it returns backend.ErrNotReady.
+func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
+	if !m.Synced() {
+		return 0, 0, 0, backend.ErrNotReady
+	}
+	for {
+		// Get the channel before the pass: an event in the pass must wake
+		// the wait.
+		wake := m.waiter()
+		pods, volumes, starts = m.deleteTemplatePass(ctx, id)
+		if pods+volumes+starts == 0 {
+			return 0, 0, 0, nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return pods, volumes, starts, nil
 		case <-wake:
 			timer.Stop()
 		case <-timer.C:

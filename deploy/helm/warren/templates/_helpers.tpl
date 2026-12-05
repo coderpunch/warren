@@ -38,6 +38,40 @@ The name of the ConfigMap with the policy file.
 {{- end }}
 
 {{/*
+The user templates (docs/specs/06-writable-templates.md, section 7.1, and
+docs/specs/02-helm-chart-and-image.md, section 4.9). "warren.userTemplates"
+is the switch templates.enabled of the value policies. It is "true" or
+"false", and "false" when the key is absent. The chart cannot read a policy
+file that it does not make: with existingPolicyConfigMap, the value
+templates.rbac gives the switch. "warren.templatesRBAC" is "true" when the
+Role has the rule for the ConfigMaps. The pod annotation
+warren.coderpunch.io/user-templates has the value of "warren.userTemplates":
+a change of it makes a new warren pod, which reads the switch at its start.
+*/}}
+{{- define "warren.userTemplates" -}}
+{{- $rbac := (.Values.templates | default dict).rbac -}}
+{{- if .Values.existingPolicyConfigMap -}}
+{{- and (kindIs "bool" $rbac) $rbac -}}
+{{- else -}}
+{{- $templates := index (.Values.policies | default dict) "templates" -}}
+{{- $enabled := false -}}
+{{- if kindIs "map" $templates -}}
+{{- $enabled = index $templates "enabled" -}}
+{{- end -}}
+{{- and (kindIs "bool" $enabled) $enabled -}}
+{{- end -}}
+{{- end }}
+
+{{- define "warren.templatesRBAC" -}}
+{{- $rbac := (.Values.templates | default dict).rbac -}}
+{{- if kindIs "bool" $rbac -}}
+{{- $rbac -}}
+{{- else -}}
+{{- include "warren.userTemplates" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 A time of the limits values. The caller examines null with kindIs "invalid":
 "if" and "default" see 0 as empty. The text 0 and the number 0 give "0".
 */}}
@@ -180,6 +214,10 @@ the schema, because the flag --skip-schema-validation turns the schema off.
 {{- if has .name $written }}
 {{- fail (printf "extraEnv has the variable %s. The chart writes this variable. Remove the item from extraEnv, and use the value of the chart or an item of extraArgs." .name) }}
 {{- end }}
+{{- end }}
+{{- $rbac := (.Values.templates | default dict).rbac }}
+{{- if and (not .Values.existingPolicyConfigMap) (eq (include "warren.userTemplates" .) "true") (kindIs "bool" $rbac) (not $rbac) }}
+{{- fail "policies has templates.enabled: true, and templates.rbac is false. Warren needs the permission for the ConfigMaps of the user templates, and it does not start without it. Set templates.rbac to true or null, or remove templates.enabled from policies." }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- if not (and (include "warren.hasEntry" .Values.openWebUI.namespaceSelector) (include "warren.hasEntry" .Values.openWebUI.podSelector)) }}

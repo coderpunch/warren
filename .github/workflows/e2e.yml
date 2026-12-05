@@ -52,10 +52,11 @@ jobs:
     #   - specifications 01 and 02 (all checks and cases): 60 minutes
     #   - specification 04 (check lifetime and case E62): 10 minutes
     #   - specification 05 (scheduled reset in the check storage): 10 minutes
-    # Total: approximately 80 minutes. A specification that adds a cluster
+    #   - specification 06 (check templates and cases E80 to E86): 25 minutes
+    # Total: approximately 105 minutes. A specification that adds a cluster
     # check or a case adds its time here. If the total then comes near the
     # limit, change the limit in the same work (specification 01, section 7).
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       # Each action has a full commit ID. A tag can change, a commit cannot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

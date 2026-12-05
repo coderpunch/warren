@@ -40,6 +40,17 @@ policies:
 # value policies.
 existingPolicyConfigMap: ""
 
+templates:
+  # The permission for the ConfigMaps of the user templates in the Role of
+  # the sandbox namespace (docs/specs/06-writable-templates.md, section
+  # 7.1). Warren needs it when the policy file has templates.enabled: true.
+  # null: the chart gives the permission when it makes the ConfigMap of the
+  # policy file and the value policies has templates.enabled: true. With
+  # existingPolicyConfigMap, the chart cannot read the file: set true when
+  # the file turns the user templates on. Warren reads the switch only at
+  # its start: a change of the switch makes a new warren pod.
+  rbac: null
+
 connectionKey:
   existingSecret:
     # The Secret with the connection key, in the release namespace. This

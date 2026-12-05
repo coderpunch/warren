@@ -448,7 +448,8 @@ func TestScheduleRemovesTheMarkWithNoSchedule(t *testing.T) {
 	}
 }
 
-// gatedPolicies is a policy store whose Get waits for a condition.
+// gatedPolicies is a policy store whose Get and Lookup wait for a
+// condition.
 type gatedPolicies struct {
 	*policy.Store
 	gate func()
@@ -457,6 +458,11 @@ type gatedPolicies struct {
 func (g gatedPolicies) Get(id string) (policy.Policy, bool) {
 	g.gate()
 	return g.Store.Get(id)
+}
+
+func (g gatedPolicies) Lookup(id string) (policy.Policy, policy.Status) {
+	g.gate()
+	return g.Store.Lookup(id)
 }
 
 // Two managers write the mark of one volume in the same run. One patch gets
@@ -1465,7 +1471,11 @@ func TestScheduleRemovedPolicyWhileInTheQueue(t *testing.T) {
 type unclockedPolicies struct{ s *policy.Store }
 
 func (u unclockedPolicies) Get(id string) (policy.Policy, bool) { return u.s.Get(id) }
-func (u unclockedPolicies) List() []policy.Policy               { return u.s.List() }
+func (u unclockedPolicies) Lookup(id string) (policy.Policy, policy.Status) {
+	return u.s.Lookup(id)
+}
+func (u unclockedPolicies) Synced() bool          { return true }
+func (u unclockedPolicies) List() []policy.Policy { return u.s.List() }
 
 // R9, C5: the policy of an entry is gone, or has a different scope with the
 // same schedule, and policiesSince does not change. Only C5 refuses the
@@ -2087,10 +2097,12 @@ func TestScheduleRecordOfTheNextTime(t *testing.T) {
 	}
 }
 
-// getOnly is a Policies value with the method Get only.
+// getOnly is a Policies value with no method List.
 type getOnly struct{ s *policy.Store }
 
-func (g getOnly) Get(id string) (policy.Policy, bool) { return g.s.Get(id) }
+func (g getOnly) Get(id string) (policy.Policy, bool)             { return g.s.Get(id) }
+func (g getOnly) Lookup(id string) (policy.Policy, policy.Status) { return g.s.Lookup(id) }
+func (g getOnly) Synced() bool                                    { return true }
 
 // A Policies value with no method List gives a record only for a policy
 // that has an object.

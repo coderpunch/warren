@@ -25,10 +25,13 @@ spec:
     metadata:
       labels:
         {{- include "warren.labels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
+      {{- /*
+      Warren reads the switch templates.enabled only at its start. A change
+      of this annotation makes a new warren pod (warren.userTemplates).
+      */}}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- $annotations := merge (dict "warren.coderpunch.io/user-templates" (include "warren.userTemplates" .)) (.Values.podAnnotations | default dict) }}
+        {{- toYaml $annotations | nindent 8 }}
     spec:
       serviceAccountName: {{ .Release.Name | quote }}
       {{- /*

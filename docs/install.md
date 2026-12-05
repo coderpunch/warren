@@ -272,6 +272,13 @@ Warren reads a changed policy file with no restart ([policies.md](policies.md), 
 - `helm upgrade` is successful also when the new file is not valid. Warren writes an error to its log and continues with the previous policies.
 - The file that is not valid stays in the ConfigMap. The next start of the pod then fails, for example after work on the node. Correct the file before the next start.
 
+User templates ([templates.md](templates.md)): the policy key `templates.enabled: true` turns them on. Warren reads that switch only at its start, and it needs a permission for the ConfigMaps of the sandbox namespace:
+
+- With the value `policies`, the chart reads the switch. It adds the permission for `configmaps` to the Role of the sandbox namespace, and the pod annotation `warren.coderpunch.io/user-templates` gets the value of the switch. Thus `helm upgrade` with a changed switch makes a new warren pod (section 6.1).
+- With `existingPolicyConfigMap`, the chart cannot read the file. Set the value `templates.rbac: true` when the file has `templates.enabled: true`. The pod annotation then follows `templates.rbac`.
+- With `existingPolicyConfigMap`, a change of the switch in your ConfigMap alone does not make a new pod. Start warren again after the change: `kubectl -n warren-system rollout restart deploy/warren`.
+- `templates.rbac: false` removes the permission also when the value `policies` turns the function on. Warren then does not start.
+
 ### 5.4 Image reference
 
 The chart writes the image of the warren container with the first rule of this table that applies:
@@ -346,6 +353,7 @@ The chart does these items of [threat-model.md](threat-model.md), section 6:
 | 4 | The network policy of warren (section 5.1). TLS is on only with `tls.existingSecret` (section 5.8). |
 | 5 | The key is in a Secret. The chart has no value for it. |
 | 6 | The Role of the chart has only the permissions of [isolation.md](isolation.md), section 9, and [policies.md](policies.md), section 12. The chart makes no ClusterRole. |
+| 12 | A part of the item: the Role has the permission for `configmaps` only when `templates.rbac` is true, or when the value `policies` turns the user templates on (section 5.3). |
 
 Do the other items yourself.
 
@@ -362,6 +370,7 @@ helm upgrade warren oci://ghcr.io/coderpunch/charts/warren --version <version> -
 - With `--wait`, Helm reports a rollout that does not complete in the time of `--timeout`.
 - The option `--rollback-on-failure` puts the previous revision back in that condition.
 - After each change of the policy file, read the log of warren (section 5.3).
+- A change of the policy key `templates.enabled` applies only after a new start of warren (section 5.3).
 
 For the chart of the repository, use the directory `deploy/helm/warren` and the image values of section 3.5 in place of the chart reference.
 
@@ -397,6 +406,7 @@ helm rollback warren <revision> --namespace warren-system --wait --timeout 10m
 - With `existingPolicyConfigMap`, Helm does not change the policy file. Remove the keys of the newer version from the file before the rollback.
 - If you do not remove them, the pod of the older version does not start. The pod of the newer version continues to serve, because `maxUnavailable` is 0.
 - A version of warren before the maximum lifetime refuses the policy key `maxLifetime`, in a policy and in `defaults`. Remove the key from the policy file before the rollback. With the value `policies` of the chart, the rollback puts the previous file back.
+- A version of warren before the user templates refuses the policy key `templates`. It also does not read the ConfigMaps of the user templates: it stops their sandboxes with the reason `no_policy` and keeps their volumes and their ConfigMaps. Remove the key `templates` from the policy file before the rollback. With the value `policies` of the chart, the rollback puts the previous file back. After a new upgrade with the function on, the user templates are there again ([templates.md](templates.md), section 8.1).
 - A version of warren before the scheduled reset refuses the policy key `reset`, in a policy and in `defaults`. Remove the key from the policy file before the rollback. With the value `policies` of the chart, the rollback puts the previous file back. The older version does not use the annotation `warren.coderpunch.io/reset-schedule` of the volumes and the pods, and does not remove it. After a new upgrade with the same schedule, warren finds these marks. It then does the resets of the times of the schedule that were in that period, after the delete delay ([policies.md](policies.md), section 4.3.3).
 
 The command `helm history warren --namespace warren-system` shows the revisions.
@@ -417,12 +427,18 @@ Do these steps:
    kubectl -n warren-sandboxes delete pod -l app.kubernetes.io/managed-by=warren
    ```
 
-3. Keep the sandbox namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
+3. Delete the ConfigMaps of the user templates, if you do not keep the sandbox namespace for a later installation. A delete of the ConfigMaps removes the user templates:
+
+   ```bash
+   kubectl -n warren-sandboxes delete configmap -l warren.coderpunch.io/kind=template
+   ```
+
+4. Keep the sandbox namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
 
 After step 1, these objects stay:
 
 - The sandbox namespace. It keeps the ownership data of the release: the annotations `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace`, and the label `app.kubernetes.io/managed-by`.
-- The objects that warren made in the namespace: the sandbox pods, their Secrets, their network policies, and the volumes. Helm does not own them.
+- The objects that warren made in the namespace: the sandbox pods, their Secrets, their network policies, the volumes, and the ConfigMaps of the user templates. Helm does not own them.
 - The sandbox pods continue to operate. No warren stops them: they have no idle stop.
 - The network policy of each pod stays. Thus the isolation of the pods stays.
 - The Secret of the connection key, and a ConfigMap of `existingPolicyConfigMap`. The chart did not make them.
@@ -456,6 +472,7 @@ The file `values.schema.json` of the chart gives the types. Helm refuses a value
 | `sandboxImage` | Empty | The flag `--sandbox-image`. Empty means the default of the binary. |
 | `policies` | One policy: `personal`, scope `user` | The complete policy file. Section 5.3. |
 | `existingPolicyConfigMap` | Empty | A ConfigMap with the policy file in the key `policies.yaml`. Section 5.3. |
+| `templates.rbac` | `null` | The permission for the ConfigMaps of the user templates in the Role of the sandbox namespace. `null`: the chart gives it when it makes the policy ConfigMap and the value `policies` has `templates.enabled: true`. Set `true` with `existingPolicyConfigMap` when the file turns the user templates on. Section 5.3. |
 | `connectionKey.existingSecret.name` | Empty | The Secret with the connection key. Necessary. Section 3.1. |
 | `connectionKey.existingSecret.key` | `key` | The entry of the Secret with the key file. |
 | `tls.existingSecret` | Empty | A Secret of the type `kubernetes.io/tls`. Section 5.8. |
@@ -472,7 +489,7 @@ The file `values.schema.json` of the chart gives the types. Helm refuses a value
 | `extraEnv` | `[]` | More variables of the warren container. Section 5.5. |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | More volumes of the warren pod, and their mounts in the warren container. Section 5.5. |
 | `resources` | Requests: `100m` CPU, `128Mi` memory. Limit: `512Mi` memory. | The resources of the warren container. |
-| `nodeSelector`, `tolerations`, `affinity`, `priorityClassName`, `podAnnotations` | Empty | The fields of the warren pod with the same names. |
+| `nodeSelector`, `tolerations`, `affinity`, `priorityClassName`, `podAnnotations` | Empty | The fields of the warren pod with the same names. The chart also sets the pod annotation `warren.coderpunch.io/user-templates` (section 5.3). |
 | `metrics.service.enabled`, `metrics.serviceMonitor.enabled` | `false` | Section 5.9. |
 | `metrics.allowFrom` | `[]` | The sources that can connect to port 9090, as `NetworkPolicyPeer` objects. Section 5.1. |
 

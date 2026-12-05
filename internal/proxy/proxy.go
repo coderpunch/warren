@@ -20,6 +20,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/coderpunch/warren/internal/auth"
 	"github.com/coderpunch/warren/internal/backend"
 	"github.com/coderpunch/warren/internal/httpx"
@@ -27,11 +29,18 @@ import (
 	"github.com/coderpunch/warren/internal/openapi"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
+	"github.com/coderpunch/warren/internal/template"
 )
 
-// Policies gives the policy for a template ID.
+// Policies gives the policy for a template ID. A template is a file policy
+// or a user template (docs/specs/06-writable-templates.md).
 type Policies interface {
 	Get(id string) (policy.Policy, bool)
+	// Lookup returns the policy and the status of a template ID
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	Lookup(id string) (policy.Policy, policy.Status)
+	// Synced reports whether the template cache is complete.
+	Synced() bool
 }
 
 // Options configures a Proxy.
@@ -194,6 +203,22 @@ type routeError struct {
 	status int
 	close  int
 	detail string
+	// retryAfter is the value of the header Retry-After of the HTTP
+	// reply, or empty for no header. kind is the kind of the failure in
+	// the metric warren_proxy_errors_total, or empty for no count.
+	retryAfter, kind string
+}
+
+// report writes the HTTP reply of the failure, and counts it.
+func (p *Proxy) report(w http.ResponseWriter, info *httpx.Info, rerr *routeError) {
+	info.Detail = rerr.detail
+	if rerr.kind != "" {
+		p.opts.Metrics.ProxyError(rerr.kind)
+	}
+	if rerr.retryAfter != "" {
+		w.Header().Set("Retry-After", rerr.retryAfter)
+	}
+	httpx.Error(w, rerr.status, rerr.detail)
 }
 
 // readIdentity examines the identity headers. It does not look at policies,
@@ -201,11 +226,11 @@ type routeError struct {
 func readIdentity(h http.Header) (scope.Identity, string, *routeError) {
 	id, err := scope.IdentityFromHeaders(h)
 	if err != nil {
-		return scope.Identity{}, "", &routeError{http.StatusBadRequest, closeBad, err.Error()}
+		return scope.Identity{}, "", &routeError{status: http.StatusBadRequest, close: closeBad, detail: err.Error()}
 	}
 	sessionID, err := scope.SingleHeader(h, scope.HeaderSessionID)
 	if err != nil {
-		return scope.Identity{}, "", &routeError{http.StatusBadRequest, closeBad, err.Error()}
+		return scope.Identity{}, "", &routeError{status: http.StatusBadRequest, close: closeBad, detail: err.Error()}
 	}
 	return id, sessionID, nil
 }
@@ -214,25 +239,38 @@ func readIdentity(h http.Header) (scope.Identity, string, *routeError) {
 // authentication, because the result shows which templates exist.
 func (p *Proxy) resolveRoute(id scope.Identity, sessionID string) (route, *routeError) {
 	if id.TemplateID == "" {
-		return route{}, &routeError{http.StatusBadRequest, closeBad, scope.HeaderTemplateID + " is necessary"}
+		return route{}, &routeError{status: http.StatusBadRequest, close: closeBad, detail: scope.HeaderTemplateID + " is necessary"}
 	}
-	pol, ok := p.opts.Policies.Get(id.TemplateID)
-	if !ok {
-		return route{}, &routeError{http.StatusNotFound, closeNotFound, "Template not found"}
+	// A blocked template gets a route: a sandbox that operates gives a
+	// lease. Only a start is refused. The conditions "held" and "not
+	// known" can end with no action of the user, thus the browser can try
+	// again after the close code 1013 (docs/specs/06-writable-templates.md,
+	// section 7.3).
+	pol, status := p.opts.Policies.Lookup(id.TemplateID)
+	switch status {
+	case policy.StatusUsable, policy.StatusBlocked:
+	case policy.StatusHeld:
+		return route{}, &routeError{status: http.StatusServiceUnavailable, close: websocket.CloseTryAgainLater,
+			detail: template.TextHeld, retryAfter: "30", kind: "not_ready"}
+	case policy.StatusUnknown:
+		return route{}, &routeError{status: http.StatusServiceUnavailable, close: websocket.CloseTryAgainLater,
+			detail: template.TextNotReady, retryAfter: "5", kind: "not_ready"}
+	default:
+		return route{}, &routeError{status: http.StatusNotFound, close: closeNotFound, detail: "Template not found"}
 	}
 	ref, err := scope.Resolve(pol.Scope, id)
 	switch {
 	case err == nil:
 	case errors.Is(err, scope.ErrMissingChat), errors.Is(err, scope.ErrMissingModel):
 		// Open WebUI uses status 409 for a context that is absent.
-		return route{}, &routeError{http.StatusConflict, closeForbidden, capitalize(err.Error())}
+		return route{}, &routeError{status: http.StatusConflict, close: closeForbidden, detail: capitalize(err.Error())}
 	default:
-		return route{}, &routeError{http.StatusBadRequest, closeBad, capitalize(err.Error())}
+		return route{}, &routeError{status: http.StatusBadRequest, close: closeBad, detail: capitalize(err.Error())}
 	}
 	// Open WebUI selects the users of a terminal with its access grants. A
 	// policy can also have a list of users. This is a second protection.
 	if !pol.Allows(id.UserID) {
-		return route{}, &routeError{http.StatusForbidden, closeForbidden, "The policy of this terminal does not permit this user"}
+		return route{}, &routeError{status: http.StatusForbidden, close: closeForbidden, detail: "The policy of this terminal does not permit this user"}
 	}
 	return route{id: id, sessionID: sessionID, ref: ref}, nil
 }
@@ -302,8 +340,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	info.Detail = rerr.detail
-	httpx.Error(w, rerr.status, rerr.detail)
+	p.report(w, info, rerr)
 }
 
 func (p *Proxy) serveRoute(w http.ResponseWriter, r *http.Request, rt route) {
@@ -347,6 +384,12 @@ func (p *Proxy) acquireFailed(w http.ResponseWriter, r *http.Request, err error)
 		info.Detail = "client went away"
 		// The client is not there. The status is for the log only.
 		w.WriteHeader(499)
+	case errors.Is(err, backend.ErrTemplateRules):
+		// The text does not name the field: a user with only the Read
+		// permission cannot correct the template.
+		info.Detail = rulesDetail(err)
+		p.opts.Metrics.ProxyError("rules")
+		httpx.Error(w, http.StatusConflict, template.TextBlocked)
 	case errors.Is(err, backend.ErrNotReady), errors.Is(err, context.DeadlineExceeded):
 		info.Detail = "sandbox not ready"
 		p.opts.Metrics.ProxyError("not_ready")
@@ -372,6 +415,17 @@ func (p *Proxy) acquireFailed(w http.ResponseWriter, r *http.Request, err error)
 			"error", truncate(err.Error(), maxErrorText))
 		httpx.Error(w, http.StatusBadGateway, "The terminal is not available")
 	}
+}
+
+// rulesDetail returns the audit detail of a start that the template rules
+// refused: "template rules: " and the name of the field.
+func rulesDetail(err error) string {
+	field := ""
+	var rules *backend.RulesError
+	if errors.As(err, &rules) {
+		field = rules.Field()
+	}
+	return "template rules: " + field
 }
 
 // forwardedHeaders are the only request headers that warren copies to a

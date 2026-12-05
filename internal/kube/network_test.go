@@ -1542,43 +1542,83 @@ func TestFirstLeaseKeepsANodeAddressThatTheReaperWrote(t *testing.T) {
 }
 
 // RequiredPermissions must give the operations that MissingPermissions asks
-// for, and no other operation. The Role of the Helm chart has these rules.
+// for, and no other operation, with the user templates on and off. The Role
+// of the Helm chart has these rules.
 func TestRequiredPermissionsAgreeWithMissingPermissions(t *testing.T) {
 	type item struct{ group, resource, verb string }
-	asked := map[item]bool{}
-	client := fake.NewClientset()
-	client.PrependReactor("create", "selfsubjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		review := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview)
-		a := review.Spec.ResourceAttributes
-		asked[item{a.Group, a.Resource, a.Verb}] = true
-		return true, &authorizationv1.SelfSubjectAccessReview{Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true}}, nil
-	})
-	if missing, err := MissingPermissions(context.Background(), client, "sandboxes"); err != nil || len(missing) != 0 {
-		t.Fatalf("MissingPermissions = %v, %v", missing, err)
-	}
-	rules := RequiredPermissions()
-	if len(rules) != len(requiredPermissions) {
-		t.Errorf("RequiredPermissions has %d rules, want one for each of the %d items", len(rules), len(requiredPermissions))
-	}
-	given := map[item]bool{}
-	for _, r := range rules {
-		if len(r.APIGroups) != 1 || len(r.Resources) != 1 || len(r.ResourceNames) != 0 || len(r.NonResourceURLs) != 0 {
-			t.Errorf("rule %+v must have one API group, one resource, and no names or URLs", r)
-			continue
+	for _, templates := range []bool{false, true} {
+		asked := map[item]bool{}
+		client := fake.NewClientset()
+		client.PrependReactor("create", "selfsubjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			review := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview)
+			a := review.Spec.ResourceAttributes
+			asked[item{a.Group, a.Resource, a.Verb}] = true
+			return true, &authorizationv1.SelfSubjectAccessReview{Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true}}, nil
+		})
+		if missing, err := MissingPermissions(context.Background(), client, "sandboxes", templates); err != nil || len(missing) != 0 {
+			t.Fatalf("templates %v: MissingPermissions = %v, %v", templates, missing, err)
 		}
-		for _, verb := range r.Verbs {
-			if verb == "*" || r.Resources[0] == "*" {
-				t.Errorf("rule %+v has a *", r)
+		rules := RequiredPermissions(templates)
+		if want := len(permissions(templates)); len(rules) != want {
+			t.Errorf("templates %v: RequiredPermissions has %d rules, want one for each of the %d items", templates, len(rules), want)
+		}
+		given := map[item]bool{}
+		for _, r := range rules {
+			if len(r.APIGroups) != 1 || len(r.Resources) != 1 || len(r.ResourceNames) != 0 || len(r.NonResourceURLs) != 0 {
+				t.Errorf("rule %+v must have one API group, one resource, and no names or URLs", r)
+				continue
 			}
-			given[item{r.APIGroups[0], r.Resources[0], verb}] = true
+			for _, verb := range r.Verbs {
+				if verb == "*" || r.Resources[0] == "*" {
+					t.Errorf("rule %+v has a *", r)
+				}
+				given[item{r.APIGroups[0], r.Resources[0], verb}] = true
+			}
+		}
+		if !maps.Equal(asked, given) {
+			t.Errorf("templates %v: RequiredPermissions gives %v, MissingPermissions asks for %v", templates, given, asked)
+		}
+		configMaps := false
+		for i := range given {
+			configMaps = configMaps || i.resource == "configmaps"
+		}
+		if configMaps != templates {
+			t.Errorf("templates %v: the permissions have the ConfigMaps: %v", templates, configMaps)
+		}
+		// The caller can change the result with no effect on the list.
+		rules[0].Verbs[0] = "changed"
+		rules[len(rules)-1].Verbs[0] = "changed"
+		if again := RequiredPermissions(templates); again[0].Verbs[0] == "changed" || again[len(again)-1].Verbs[0] == "changed" {
+			t.Error("RequiredPermissions returns the verbs of the list, not a copy")
 		}
 	}
-	if !maps.Equal(asked, given) {
-		t.Errorf("RequiredPermissions gives %v, MissingPermissions asks for %v", given, asked)
+	if len(requiredPermissions) != 4 {
+		t.Errorf("permissions(true) changed the list of this time: %d items", len(requiredPermissions))
 	}
-	// The caller can change the result with no effect on the list.
-	rules[0].Verbs[0] = "changed"
-	if RequiredPermissions()[0].Verbs[0] == "changed" {
-		t.Error("RequiredPermissions returns the verbs of the list, not a copy")
+}
+
+// With the user templates on, MissingPermissions names each absent verb of
+// the ConfigMaps (docs/specs/06-writable-templates.md, section 7.1). With
+// the user templates off, the list is the list of this time: it asks for no
+// verb of the ConfigMaps.
+func TestMissingPermissionsOfTheTemplates(t *testing.T) {
+	client := fake.NewClientset()
+	asked := 0
+	client.PrependReactor("create", "selfsubjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		a := action.(k8stesting.CreateAction).GetObject().(*authorizationv1.SelfSubjectAccessReview).Spec.ResourceAttributes
+		allowed := a.Resource != "configmaps"
+		if !allowed {
+			asked++
+		}
+		return true, &authorizationv1.SelfSubjectAccessReview{Status: authorizationv1.SubjectAccessReviewStatus{Allowed: allowed}}, nil
+	})
+	missing, err := MissingPermissions(context.Background(), client, "sandboxes", true)
+	want := []string{"get configmaps", "list configmaps", "watch configmaps", "create configmaps", "update configmaps", "delete configmaps"}
+	if err != nil || !slices.Equal(missing, want) {
+		t.Errorf("templates on: MissingPermissions = %v, %v, want %v", missing, err, want)
+	}
+	asked = 0
+	if missing, err := MissingPermissions(context.Background(), client, "sandboxes", false); err != nil || len(missing) != 0 || asked != 0 {
+		t.Errorf("templates off: MissingPermissions = %v, %v, and %d questions about the ConfigMaps, want none", missing, err, asked)
 	}
 }

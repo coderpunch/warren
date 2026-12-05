@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coderpunch/warren/internal/policy"
+	"github.com/coderpunch/warren/internal/template"
 )
 
 var base = []string{"--api-key-file", "k", "--policy-file", "p", "--sandbox-namespace", "sandboxes"}
@@ -145,7 +146,7 @@ func TestWatchPoliciesReplacesTheSet(t *testing.T) {
 	store := policy.NewStore(set)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, 30*time.Minute, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, &template.Source{File: store}, false, 30*time.Minute, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	has := func(id string) bool { _, ok := store.Get(id); return ok }
 	eventually := func(what string, cond func() bool) {
@@ -316,7 +317,7 @@ func TestWatchPoliciesWarnsShortLifetime(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, 30*time.Minute, time.Hour, slog.New(slog.NewJSONHandler(out, nil)))
+		watchPolicies(ctx, path, sha256.Sum256([]byte(first)), store, &template.Source{File: store}, false, 30*time.Minute, time.Hour, slog.New(slog.NewJSONHandler(out, nil)))
 	}()
 	second := "policies:\n  - {id: a, name: A, scope: user}\n  - {id: b, name: B, scope: user, maxLifetime: 10m}\n"
 	tmp := path + ".tmp"

@@ -1,10 +1,10 @@
 #!/bin/bash
 # Build warren, put it into the cluster of setup.sh, install it with the Helm
 # chart, and do the cluster checks.
-# Use: run.sh [isolation] [storage] [lifecycle] [lifetime] [chart]   (default: all five)
+# Use: run.sh [isolation] [storage] [lifecycle] [lifetime] [templates] [chart]   (default: all six)
 # Set WARREN_IMAGE to use a warren image that Docker already has.
 # Necessary programs: docker, kind, Helm 4, python3. The checks lifecycle,
-# lifetime, and chart also need the Python package "websockets".
+# lifetime, templates, and chart also need the Python package "websockets".
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -14,7 +14,7 @@ PYTHON="${PYTHON:-python3}"
 TERMINAL=ghcr.io/open-webui/open-terminal:0.18.1
 CHART=../../deploy/helm/warren
 checks=("$@")
-[ ${#checks[@]} -eq 0 ] && checks=(isolation storage lifecycle lifetime chart)
+[ ${#checks[@]} -eq 0 ] && checks=(isolation storage lifecycle lifetime templates chart)
 
 # The chart needs Helm 4.0 or later.
 helm_version="$(helm version --template '{{.Version}}' 2>/dev/null)"
@@ -45,13 +45,15 @@ load() {
   rm -f "$tar"
 }
 
-# Remove all sandboxes, install warren with the chart and the base values,
-# and start warren again. The arguments are more values for Helm.
+# Remove all sandboxes and the ConfigMaps of the user templates, install
+# warren with the chart and the base values, and start warren again. The
+# arguments are more values for Helm.
 deploy() {
   $K -n warren-sandboxes delete pods,pvc --all --wait=true --timeout=120s >/dev/null 2>&1 </dev/null
+  $K -n warren-sandboxes delete configmap -l warren.coderpunch.io/kind=template --wait=true --timeout=60s >/dev/null 2>&1 </dev/null
   $K get namespace warren-system >/dev/null 2>&1 </dev/null || $K create namespace warren-system >/dev/null </dev/null || exit 1
   # The policy file is in a ConfigMap that Helm does not own. The checks
-  # storage, isolation, and lifetime change it.
+  # storage, isolation, lifetime, and templates change it.
   "$PYTHON" -c 'import json, sys; print(json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
     "metadata": {"name": "warren-test-policies", "namespace": "warren-system"},
     "data": {"policies.yaml": open(sys.argv[1]).read()}}))' policies.yaml | $K apply -f - >/dev/null || exit 1
@@ -86,6 +88,10 @@ for check in "${checks[@]}"; do
     # The base values set no maximum lifetime.
     lifetime) deploy ;;
     storage) deploy ;;
+    # The templates check adds the key templates to the policy file. The
+    # chart cannot read that ConfigMap, thus the value templates.rbac gives
+    # the permission for the ConfigMaps of the user templates.
+    templates) deploy --set templates.rbac=true ;;
     # The address is the constant PUBLIC_BLOCKED of isolation.py.
     isolation) deploy --set limits.maxSandboxesPerUser=10 --set 'network.egressBlockedCIDRs={203.0.113.20/32}' ;;
     chart) deploy -f values-chart.yaml ;;

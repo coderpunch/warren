@@ -762,7 +762,7 @@ policies:
 	}
 	d := time.Hour
 	s := Spec{MaxLifetime: &d}
-	c := s.clone()
+	c := s.Clone()
 	*c.MaxLifetime = time.Minute
 	if *s.MaxLifetime != time.Hour {
 		t.Error("clone shares the maximum lifetime")
@@ -929,7 +929,7 @@ func TestResetCloneAndOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := mustGet(t, set, "a").Spec
-	c := src.clone()
+	c := src.Clone()
 	if c.Reset == nil || c.Reset.String() != "0 4 * * 1 Europe/Berlin" {
 		t.Errorf("clone: reset = %v", c.Reset)
 	}
@@ -937,11 +937,11 @@ func TestResetCloneAndOverlay(t *testing.T) {
 		t.Error("clone shares the schedule")
 	}
 	var dst Spec
-	dst.overlay(src)
+	dst.Overlay(src)
 	if dst.Reset == nil || dst.Reset.String() != "0 4 * * 1 Europe/Berlin" {
 		t.Errorf("overlay: reset = %v", dst.Reset)
 	}
-	dst.overlay(Spec{})
+	dst.Overlay(Spec{})
 	if dst.Reset == nil || dst.Reset.String() != "0 4 * * 1 Europe/Berlin" {
 		t.Errorf("overlay with no reset: reset = %v", dst.Reset)
 	}

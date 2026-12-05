@@ -1,8 +1,9 @@
 {{- /*
 The Role of warren in the sandbox namespace. Its rules must be the same as
-kube.RequiredPermissions() in internal/kube/network.go: warren stops at its
-start if a permission is absent, and the render test RT10 fails for an
-absent or an additional permission.
+kube.RequiredPermissions(templates) in internal/kube/network.go, with
+templates from "warren.templatesRBAC": warren stops at its start if a
+permission is absent, and the render tests RT10 and RT12 fail for an absent
+or an additional permission.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -24,6 +25,11 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, create, update, patch, delete]
+  {{- if eq (include "warren.templatesRBAC" .) "true" }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, delete]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

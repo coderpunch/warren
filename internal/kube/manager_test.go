@@ -21,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/kubetest"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
 )
@@ -56,6 +57,8 @@ type testEnv struct {
 	// conflicts is the number of volume requests that the simulated API
 	// server refused with the status 409.
 	conflicts atomic.Int64
+	// volumesServer has the rules of the API server for the volumes.
+	volumesServer *kubetest.Strict
 	// policyConflicts is the number of update requests for a network policy
 	// that the simulated API server refused with the status 409.
 	policyConflicts atomic.Int64

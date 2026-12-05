@@ -304,6 +304,7 @@ Warren stops a pod in these conditions, in addition to the conditions of [polici
 | `start_error` | The container cannot start, for example because the command is not in the image. The log has the message of Kubernetes. Warren stops the pod when the condition stays for 2 minutes. An image that Kubernetes cannot pull is not such a condition: warren writes the message, and the 2 minutes start at the first cause that is such a condition. |
 | `public_address` | An address of the pod is not in a blocked network. |
 | `no_network_policy` | A version of warren before the network policies started the pod. Warren uses this reason only in the conditions of section 8. |
+| `template_deleted` | A person deleted the user template of the sandbox ([policies.md](policies.md), section 4.4). Warren also deletes the volume of the sandbox. |
 
 ### 7.1 Changes of the network settings
 
@@ -356,6 +357,7 @@ An idle pod has no open connection in the warren process that stops it.
 | `api` | The terminal stops: a management operation |
 | `api_restart` | The terminal restarts: a management operation |
 | `no_policy`, `network_changed` | The terminal stops: its configuration changed |
+| `template_deleted` | The terminal stops: a person deleted it |
 | Each other reason. Also a pod that a person or Kubernetes deleted. | The terminal stops |
 
 The texts have no data of a user and no name of a Kubernetes object.
@@ -403,6 +405,14 @@ The Helm chart puts them in the Role `<release>` of the sandbox namespace ([inst
 | Resource | Verbs |
 |---|---|
 | `networkpolicies` (`networking.k8s.io`) | `get`, `list`, `create`, `update`, `patch`, `delete` |
+
+With `templates.enabled: true` in the policy file, warren also needs the permission for the ConfigMaps of the user templates in the sandbox namespace ([policies.md](policies.md), section 12, and [templates.md](templates.md), section 9.2):
+
+| Resource | Verbs |
+|---|---|
+| `configmaps` | `get`, `list`, `watch`, `create`, `update`, `delete` |
+
+With this permission, warren can read and change each ConfigMap of the sandbox namespace. A sandbox has no credential for the Kubernetes API. Thus put no other ConfigMap in the sandbox namespace.
 
 Optional permission in the namespace of warren, to let warren examine its own pod. The Helm chart puts it in the Role `<release>-self` of the release namespace:
 
