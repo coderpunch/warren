@@ -1,0 +1,45 @@
+# The policy file of the end-to-end test (specification 01, section 4.5).
+# Do not use this file for a real installation.
+# - run.sh puts the Open WebUI user ID of alice in the place of E2E_ALICE_ID
+#   in a copy of this file. It writes the copy into the ConfigMap
+#   warren-e2e-policies.
+# - No policy has a retention key. Thus warren deletes no volume because of
+#   a time.
+# - Only short-idle has an idle time that is shorter than the run, and only
+#   short-life has a maximum lifetime. Only cases E60 and E62 use them.
+# - The test program reads the IDs of this file. A new case with a new
+#   policy adds the policy to this file.
+policies:
+  - id: personal
+    name: Personal sandbox
+    scope: user
+  - id: by-chat
+    name: Chat sandbox
+    scope: chat
+  - id: team
+    name: Team sandbox
+    scope: shared
+  - id: by-model
+    name: Model sandbox
+    scope: model
+  - id: tuned
+    name: Tuned sandbox
+    scope: user
+    users: ["E2E_ALICE_ID"]
+  - id: short-idle
+    name: Short idle sandbox
+    scope: user
+    idleTimeout: 45s
+  - id: spare
+    name: Spare sandbox
+    scope: user
+  - id: agent
+    name: Agent sandbox
+    scope: user
+    env:
+      OPEN_TERMINAL_ACP_AGENTS: '{"e2e":{"name":"E2E agent","command":"python3 /home/user/e2e_agent.py"}}'
+  # Case E62 of specification 04.
+  - id: short-life
+    name: Short life sandbox
+    scope: user
+    maxLifetime: 2m

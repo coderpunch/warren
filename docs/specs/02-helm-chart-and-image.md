@@ -1,6 +1,6 @@
 # Specification 02: Helm chart and release of the container image
 
-Status: approved. The owner approved the start of the work on 2026-12-04, with the recommended option of each open item. Part A of section 12 is implemented. Part B (the release workflow) is not implemented.
+Status: approved. The owner approved the start of the work on 2026-12-04, with the recommended option of each open item. Part A of section 12 is implemented. Part B is written: the workflow `.github/workflows/release.yml`, the section "Releases" of `CONTRIBUTING.md` (section 11), and the values of the first release in `install.md`, section 2. Its condition in section 12, a green run of `e2e.yml`, is not true yet. Part B is complete after the first green run of `e2e.yml` and the first release (acceptance items 1, 3, 9, 10, and 15 of section 10). The image digest and the chart digest come from that release.
 
 ## 1. Purpose
 
@@ -600,6 +600,7 @@ Attestations:
 
 - The job `image` uses the attest action of GitHub (`actions/attest`) for the build provenance. The inputs are `subject-name: ghcr.io/coderpunch/warren` with no tag, `subject-digest`, and `push-to-registry: true`.
 - The job `sbom` makes the file `sbom.spdx.json` for `ghcr.io/coderpunch/warren@<digest>`. The format is SPDX JSON.
+- The digest is the digest of the image index. Syft reads one platform of the index. The job sets that platform with the variable `SYFT_PLATFORM: linux/amd64`. Thus the SBOM is the SBOM of the `linux/amd64` image, and the attestation for the index digest contains that SBOM. The two platforms have the same Go modules and the same version of the base image.
 - The program is Syft, through the action `anchore/sbom-action` with a full commit ID. The documentation of GitHub names this action for an SBOM attestation.
 - This program is the one new program of the release that is not from GitHub, Docker, Helm, or Sigstore. Thus its job has no write permission and no `id-token` permission.
 - The job `sbom-attest` gets the file from the artifacts of the run. It uses the attest action with `sbom-path`, the same `subject-name` and `subject-digest`, and `push-to-registry: true`.

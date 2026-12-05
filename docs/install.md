@@ -6,7 +6,7 @@ After the installation, do the checklist of [threat-model.md](threat-model.md), 
 
 Status: the project has published no release at this time. The registry has no image and no chart of warren.
 Until the first release, install the chart from the repository with an image that you build (section 3.5).
-The release workflow is not in the repository at this time (`specs/02-helm-chart-and-image.md`, section 6).
+The release workflow is `.github/workflows/release.yml` (`specs/02-helm-chart-and-image.md`, section 6). A push of a release tag starts it.
 
 The examples use the release name `warren` in the namespace `warren-system`. The chart gives its objects the name of the release.
 
@@ -17,12 +17,17 @@ The examples use the release name `warren` in the namespace `warren-system`. The
 - A cluster with a network plugin that applies NetworkPolicy objects. Without such a plugin, warren does not become ready ([isolation.md](isolation.md), section 4).
 - A namespace for warren and a different namespace for the sandboxes. Warren does not start when the two namespaces are the same ([isolation.md](isolation.md), section 5).
 
-The image and the chart of a release will need no GitHub account and no credential.
+The image and the chart of a release need no GitHub account and no credential. The release workflow examines this for each release, before it makes the GitHub release.
+
+To examine the signatures and the attestations of a release (section 2), you also need:
+
+- cosign. The release workflow uses cosign 3.1.5 (the variable `COSIGN_VERSION` of `.github/workflows/release.yml`).
+- The GitHub CLI `gh`, for the attestations.
 
 ## 2. Signatures
 
-Each release will sign the image and the chart with cosign and the identity of the release workflow. The project keeps no signature key.
-The text of each GitHub release will give the image digest, the chart digest, and the version.
+Each release signs the image and the chart with cosign and the identity of the release workflow. The project keeps no signature key.
+The text of each GitHub release gives the image digest, the chart digest, the version, and these commands with the values of that release.
 These commands examine the two signatures. Put the values of the release in place of the words in angle brackets:
 
 ```bash
@@ -51,9 +56,26 @@ This command examines the build provenance attestation of the image:
 gh attestation verify oci://ghcr.io/coderpunch/warren@sha256:<image digest> -R coderpunch/warren
 ```
 
-For the SBOM attestation, add the option `--predicate-type` with the SPDX type of the SBOM file of the release.
+This command examines the SBOM attestation of the image. The SBOM is SPDX 2.3:
 
-The release workflow will give the cosign version that it uses, and the SPDX type of the SBOM. This document will name them after the first release.
+```bash
+gh attestation verify oci://ghcr.io/coderpunch/warren@sha256:<image digest> -R coderpunch/warren --predicate-type https://spdx.dev/Document/v2.3
+```
+
+The values of the release workflow, before the first release:
+
+| Item | Value |
+|---|---|
+| cosign | 3.1.5 (`COSIGN_VERSION` in `.github/workflows/release.yml`) |
+| SBOM | SPDX 2.3, from Syft 1.57.2 (`SYFT_VERSION`). The predicate type is `https://spdx.dev/Document/v2.3`. |
+| Helm of the tests and of the release | 4.3.2 (`HELM_VERSION`) |
+| Image platforms | `linux/amd64` and `linux/arm64` |
+| Image digest, chart digest | No value before the first release. The text of each GitHub release gives them. |
+
+- The image digest is the digest of the image index. The chart of a release gives the same digest (section 5.4).
+- The SBOM attestation and the build provenance attestation are in the attestation store of GitHub and in the registry with the image. The release has no SBOM file of its own.
+- The SBOM is the SBOM of the `linux/amd64` image. Its attestation is for the digest of the image index. The two platforms have the same Go modules and the same version of the base image.
+
 Sources, read on 2026-12-04: `https://docs.sigstore.dev/cosign/verifying/verify/` and `https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations`.
 
 ## 3. Installation
@@ -121,7 +143,7 @@ helm install warren oci://ghcr.io/coderpunch/charts/warren --version <version> -
 ```
 
 No release exists at this time. Until the first release, use section 3.5.
-Give the version of the release with `--version`. The chart of a release will give the image digest of that release (section 5.4).
+Give the version of the release with `--version`. The chart of a release gives the image digest of that release (section 5.4).
 
 ### 3.4 Readiness
 

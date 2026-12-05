@@ -3,7 +3,8 @@
 These scripts test warren on a real Kubernetes cluster. They use a kind cluster on your computer, the published Open Terminal images, and a build of warren from this repository.
 They install warren with the Helm chart of `deploy/helm/warren`.
 
-The checks are manual. The CI of this repository does not run them. They call warren directly and do not use Open WebUI.
+You can do the checks on your computer. The workflow `.github/workflows/e2e.yml` also does them each night and on a manual start. It runs `run.sh` with no argument, and then the end-to-end test. A pull request does not run them.
+The checks call warren directly and do not use Open WebUI. For the test with a real Open WebUI, refer to [test/e2e/README.md](../e2e/README.md).
 
 ## 1. What the checks cover
 
@@ -20,10 +21,10 @@ Each script prints one line for each check. A line starts with `PASS` or `FAIL`.
 ## 2. Requirements
 
 - Docker
-- kind 0.33 or later
-- Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml`.
-- Python 3.10 or later
-- The Python package `websockets`, for `lifecycle.py`, `lifetime.py`, and `chart.py`
+- kind 0.33 or later. The workflow `e2e.yml` uses the version of its variable `KIND_VERSION`.
+- Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml` and in `.github/workflows/e2e.yml`.
+- Python 3.11 or later
+- The Python package `websockets`, for `lifecycle.py`, `lifetime.py`, and `chart.py`. The file `test/e2e/requirements.txt` gives the version and the hashes. Install it with `pip install --require-hashes -r test/e2e/requirements.txt`.
 - A network connection to `ghcr.io`, to `raw.githubusercontent.com`, and to the registry of the Calico images
 
 ## 3. Make the cluster
@@ -33,6 +34,8 @@ test/cluster/setup.sh
 ```
 
 The script makes a kind cluster with the name `warren-dev` and installs Calico. Calico is necessary because the default network plugin of kind does not enforce NetworkPolicy on all kernels. If a cluster does not enforce NetworkPolicy, warren does not become ready.
+
+The script examines the SHA-256 value of the Calico manifest before it uses the manifest. The release workflow also runs this script. For a different Calico version, set `CALICO_VERSION` and `CALICO_SHA256` together.
 
 An earlier version of `run.sh` installed warren with the file `manifests.yaml` and not with the chart. A cluster from that version has objects of warren that Helm does not own, and Helm refuses to install the chart. Delete such a cluster and make it again:
 

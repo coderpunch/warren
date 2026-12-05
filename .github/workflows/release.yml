@@ -1,0 +1,837 @@
+name: Release
+
+# The release of warren: the image, the chart, and the GitHub release
+# (specification 02, section 6). The procedure is in CONTRIBUTING.md,
+# section "Releases".
+#
+# Rules of this file:
+#   - The only trigger is a push of a tag. The workflow never runs for a pull
+#     request and never uses the code of a fork.
+#   - All jobs but ci and e2e are jobs of this file. Thus the identity in the
+#     certificate of each signature and of each attestation is
+#     https://github.com/coderpunch/warren/.github/workflows/release.yml@refs/tags/v<version>
+#   - A script gets the name of the tag and each other value of an
+#     expression only from an environment variable. No run text has an
+#     expression.
+#   - The release changes no file in Git.
+on:
+  push:
+    # GitHub also accepts names such as v1.2.3-rc.1 for this filter. The job
+    # conditions refuses each name that is not v and three numbers.
+    tags: ["v*.*.*"]
+
+# All permissions are off. Each job gets only the permissions of the table
+# of specification 02, section 6.1.
+permissions: {}
+
+# One run for each tag. A second run of the same tag waits. It does not stop
+# the first run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/coderpunch/warren
+  # The chart reference for helm install, helm pull, and cosign.
+  CHART: ghcr.io/coderpunch/charts/warren
+  # The push target of the chart. Helm adds the name and the version of the
+  # chart (specification 02, section 3).
+  CHART_TARGET: oci://ghcr.io/coderpunch/charts
+  # The exact Helm version, as in ci.yml and e2e.yml. Renovate proposes a new
+  # version (renovate.json). With a new version, also change the two
+  # checksums: they are the SHA-256 checksums of
+  # helm-<version>-linux-amd64.tar.gz and helm-<version>-linux-arm64.tar.gz,
+  # from the .sha256sum files of the Helm release. Keep the version and the
+  # amd64 checksum the same as in ci.yml and e2e.yml.
+  HELM_VERSION: v4.3.2
+  HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+  HELM_SHA256_ARM64: df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0
+  # The exact kind version for test/cluster/setup.sh, as in e2e.yml. With a
+  # new version, also change KIND_SHA256: it is the SHA-256 checksum of
+  # kind-linux-amd64, from the file kind-linux-amd64.sha256sum of the kind
+  # release. Keep the two values the same as in e2e.yml.
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  # The exact cosign version. The action sigstore/cosign-installer installs
+  # it and examines the file. docs/install.md, section 2, names this version.
+  COSIGN_VERSION: v3.1.5
+  # The exact Syft version for the SBOM. The action anchore/sbom-action
+  # installs it with the installer of that Syft release. Syft 1.57.2 writes
+  # SPDX 2.3. Thus the predicate type of the SBOM attestation is
+  # https://spdx.dev/Document/v2.3 (docs/install.md, section 2).
+  SYFT_VERSION: v1.57.2
+  # The BuildKit image of the builder of the job image. It has a digest,
+  # thus each release uses the same BuildKit.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+  # The media types that the registry API can give for a manifest: an image
+  # index, an image manifest, and a chart manifest.
+  MANIFEST_TYPES: >-
+    application/vnd.oci.image.index.v1+json,
+    application/vnd.docker.distribution.manifest.list.v2+json,
+    application/vnd.oci.image.manifest.v1+json,
+    application/vnd.docker.distribution.manifest.v2+json
+
+defaults:
+  run:
+    # With "shell: bash", GitHub uses "bash -eo pipefail". A command that
+    # fails in a pipe then fails the step.
+    shell: bash
+
+jobs:
+  conditions:
+    name: Conditions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Each action has a full commit ID. A tag can change, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The complete history, for the check of the default branch.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        name: Name of the tag
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::The workflow starts only for a tag, not for \"$REF_TYPE\"."
+            exit 1
+          fi
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "$TAG" =~ $re ]]; then
+            echo "::error::The tag \"$TAG\" is not a release tag. A release tag is v and three numbers, for example v1.2.3. The workflow publishes nothing."
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Public repository
+        # An artifact attestation needs a public repository on the plans
+        # GitHub Free, Pro, and Team. The signatures go into the public log
+        # of Sigstore (condition P1).
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" != "false" ]; then
+            echo "::error::The repository is not public (private: \"$PRIVATE\"). Make the repository public before a release (condition P1 of specification 02, section 6.3)."
+            exit 1
+          fi
+      - name: Commit on the default branch
+        # This check stops a tag on a commit of a different branch. It does
+        # not stop a person who changes this file on a branch: the tag
+        # ruleset of condition P5 does that.
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            echo "::error::The event gives no default branch."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::The commit $GITHUB_SHA is not in the history of the branch $DEFAULT_BRANCH. Make the tag on a commit of $DEFAULT_BRANCH."
+            exit 1
+          fi
+
+  # The checks for the commit of the tag (specification 02, section 6.2). A
+  # called workflow runs with the commit of the caller. The jobs that publish
+  # need these two jobs.
+  ci:
+    name: CI
+    needs: conditions
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  e2e:
+    name: E2E
+    needs: conditions
+    permissions:
+      contents: read
+    uses: ./.github/workflows/e2e.yml
+
+  image:
+    name: Image
+    needs: [conditions, ci, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    env:
+      VERSION: ${{ needs.conditions.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The version is new
+        # The workflow never puts a different image in place of a version.
+        # If the registry has the tag, a person makes a tag with a new
+        # version (CONTRIBUTING.md, section "Releases").
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: coderpunch/warren
+        run: |
+          # The token for the registry API. The password goes to curl on
+          # its standard input, not as an argument.
+          # "|| true": with "bash -eo pipefail", a refusal of the registry
+          # (for example 403 DENIED) stops the step at the assignment. The
+          # check below must then print the message of condition P3.
+          token="$(printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GH_TOKEN" \
+            | curl -fsS -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPOSITORY}:pull,push" \
+            | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p' || true)"
+          if [ -z "$token" ]; then
+            echo "::error::The registry gave no token for $REPOSITORY. Condition P3 of specification 02, section 6.3, possibly applies."
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          code="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+            | curl -sS -K - -o /dev/null -w '%{http_code}' -I \
+              -H "Accept: ${MANIFEST_TYPES//[[:space:]]/}" \
+              "https://ghcr.io/v2/${REPOSITORY}/manifests/${VERSION}")"
+          case "$code" in
+            404) echo "The registry has no tag $VERSION of $IMAGE." ;;
+            200) echo "::error::The registry has the tag $VERSION of $IMAGE. Do not use this version again. Make a tag with a new version."; exit 1 ;;
+            *) echo "::error::The registry gave the status $code for the tag $VERSION of $IMAGE."; exit 1 ;;
+          esac
+      - name: Set up Docker Buildx
+        # One push of two platforms needs Buildx. The Dockerfile needs no
+        # emulator (specification 02, section 5). The builder uses no cache
+        # of a different workflow run.
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: Log in to the registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: build
+        name: Build and push the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # The run keeps no build record of BuildKit as an artifact.
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          # The checked-out files, with .dockerignore. Not the Git context.
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          # Only the tag of the version. Never the tag latest.
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/coderpunch/warren
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          push: true
+          # The attestations of the steps below replace the attestations of
+          # BuildKit. Thus the index has only the two platforms.
+          provenance: false
+          sbom: false
+      - id: digest
+        name: Image digest
+        # The digest of the image index. All subsequent jobs use this digest.
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The build gave no valid digest: \"$DIGEST\"."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Image: $IMAGE@$DIGEST"
+      - name: Build provenance attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          # The name has no tag. The digest identifies the image.
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.digest.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs the permission artifact-metadata: write.
+          # The table of specification 02, section 6.1, does not give it.
+          create-storage-record: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the image
+        # A keyless signature with the identity of this workflow. The project
+        # keeps no key.
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  sbom:
+    name: SBOM
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Syft is the one program of the release that is not from GitHub,
+    # Docker, Helm, or Sigstore. Thus this job has no write permission and no
+    # id-token permission.
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Make the SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          # The digest is the digest of the image index. Syft reads one
+          # platform of the index: this variable sets it, thus it does not
+          # depend on the runner. The SBOM is the SBOM of the linux/amd64
+          # image (specification 02, section 6.1, "Attestations").
+          SYFT_PLATFORM: linux/amd64
+        with:
+          image: ${{ env.IMAGE }}@${{ needs.image.outputs.digest }}
+          # The package is possibly private before the first release
+          # (condition P4). The token can only read packages.
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ github.token }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          syft-version: ${{ env.SYFT_VERSION }}
+          # The step below keeps the file. The release has no SBOM file of
+          # its own.
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - name: Examine the SBOM
+        # docs/install.md gives the predicate type of SPDX 2.3.
+        env:
+          SBOM: ${{ runner.temp }}/sbom.spdx.json
+        run: |
+          got="$(jq -r '.spdxVersion' "$SBOM")"
+          if [ "$got" != "SPDX-2.3" ]; then
+            echo "::error::The SBOM has the version \"$got\", not SPDX-2.3. Change the predicate type in docs/install.md, section 2, and in this check."
+            exit 1
+          fi
+      - name: Keep the SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom.spdx.json
+          if-no-files-found: error
+
+  sbom-attest:
+    name: SBOM attestation
+    needs: [image, sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Get the SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom
+      - name: Log in to the registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: SBOM attestation
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          sbom-path: ${{ runner.temp }}/sbom/sbom.spdx.json
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  chart:
+    name: Chart
+    needs: [conditions, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      VERSION: ${{ needs.conditions.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Helm
+        # The job does not use the Helm program of the runner image. It
+        # installs one exact version and examines the checksum of the file.
+        run: |
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tar.gz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/helm.tar.gz" -C "$dir" --strip-components=1 linux-amd64/helm
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Helm version
+        run: |
+          got="$(helm version --template '{{.Version}}')"
+          if [ "$got" != "$HELM_VERSION" ]; then
+            echo "helm is version $got, not $HELM_VERSION"
+            exit 1
+          fi
+      - name: The version is new
+        # The workflow never puts a different chart in place of a version.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: coderpunch/charts/warren
+        run: |
+          # "|| true": with "bash -eo pipefail", a refusal of the registry
+          # (for example 403 DENIED) stops the step at the assignment. The
+          # check below must then print the message of condition P3.
+          token="$(printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GH_TOKEN" \
+            | curl -fsS -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPOSITORY}:pull,push" \
+            | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p' || true)"
+          if [ -z "$token" ]; then
+            echo "::error::The registry gave no token for $REPOSITORY. Condition P3 of specification 02, section 6.3, possibly applies."
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          code="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+            | curl -sS -K - -o /dev/null -w '%{http_code}' -I \
+              -H "Accept: ${MANIFEST_TYPES//[[:space:]]/}" \
+              "https://ghcr.io/v2/${REPOSITORY}/manifests/${VERSION}")"
+          case "$code" in
+            404) echo "The registry has no version $VERSION of $CHART." ;;
+            200) echo "::error::The registry has the version $VERSION of $CHART. Do not use this version again. Make a tag with a new version."; exit 1 ;;
+            *) echo "::error::The registry gave the status $code for the version $VERSION of $CHART."; exit 1 ;;
+          esac
+      - name: Write the image digest into the chart
+        # Only the work directory changes. The release changes no file in
+        # Git (specification 02, section 4.2).
+        run: |
+          if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The job image gave no valid digest: \"$IMAGE_DIGEST\"."
+            exit 1
+          fi
+          file=deploy/helm/warren/Chart.yaml
+          empty='  warren.coderpunch.io/image-digest: ""'
+          if ! grep -qxF "$empty" "$file"; then
+            echo "::error::$file has no empty annotation warren.coderpunch.io/image-digest."
+            exit 1
+          fi
+          sed -i "s|^${empty}\$|  warren.coderpunch.io/image-digest: \"${IMAGE_DIGEST}\"|" "$file"
+          grep -qxF "  warren.coderpunch.io/image-digest: \"${IMAGE_DIGEST}\"" "$file"
+      - name: Package the chart
+        run: |
+          out="$RUNNER_TEMP/chart"
+          mkdir -p "$out"
+          helm package deploy/helm/warren --version "$VERSION" --app-version "$VERSION" --destination "$out"
+          pkg="$out/warren-$VERSION.tgz"
+          test -f "$pkg"
+          # The package has the version, the appVersion, and the digest.
+          meta="$(helm show chart "$pkg")"
+          q="[\"']?"
+          v="${VERSION//./\\.}"
+          for line in "version: $q$v$q" "appVersion: $q$v$q" "[[:space:]]+warren\.coderpunch\.io/image-digest: $q$IMAGE_DIGEST$q"; do
+            if ! grep -Eqx "$line" <<<"$meta"; then
+              echo "::error::The package has no line that agrees with: $line"
+              echo "$meta"
+              exit 1
+            fi
+          done
+          echo "PACKAGE=$pkg" >> "$GITHUB_ENV"
+      - name: Log in to the registry
+        # cosign uses the Docker login. Helm uses its own login below.
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        name: Push the chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          log="$RUNNER_TEMP/helm-push.log"
+          helm push "$PACKAGE" "$CHART_TARGET" 2>&1 | tee "$log"
+          helm registry logout ghcr.io
+          # The output of the job is the digest that helm push prints.
+          digest="$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "$log")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::helm push printed no digest."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Chart: $CHART@$digest"
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the chart
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$CHART@$DIGEST"
+
+  public:
+    name: Public check (${{ matrix.arch }})
+    needs: [conditions, image, chart, sbom-attest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    # No permission and no registry login: the job gets the packages as a
+    # computer with no GitHub account (specification 02, section 6.3).
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.conditions.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+      CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Empty configuration
+        # Docker, cosign, and Helm get no credential from the runner.
+        run: |
+          for d in docker helm-config helm-cache helm-data; do
+            mkdir -p "$RUNNER_TEMP/empty/$d"
+          done
+          {
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/empty/docker"
+            echo "HELM_CONFIG_HOME=$RUNNER_TEMP/empty/helm-config"
+            echo "HELM_REGISTRY_CONFIG=$RUNNER_TEMP/empty/helm-config/registry/config.json"
+            echo "HELM_CACHE_HOME=$RUNNER_TEMP/empty/helm-cache"
+            echo "HELM_DATA_HOME=$RUNNER_TEMP/empty/helm-data"
+          } >> "$GITHUB_ENV"
+      - name: Install Helm
+        # The job does not use the Helm program of the runner image. It
+        # installs one exact version and examines the checksum of the file.
+        run: |
+          case "$ARCH" in
+            amd64) sum="$HELM_SHA256" ;;
+            arm64) sum="$HELM_SHA256_ARM64" ;;
+            *) echo "no Helm checksum for $ARCH"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tar.gz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz"
+          echo "${sum}  $dir/helm.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/helm.tar.gz" -C "$dir" --strip-components=1 "linux-${ARCH}/helm"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Helm version
+        run: |
+          got="$(helm version --template '{{.Version}}')"
+          if [ "$got" != "$HELM_VERSION" ]; then
+            echo "helm is version $got, not $HELM_VERSION"
+            exit 1
+          fi
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: The tags give the digests of the release
+        # An anonymous token of the registry API, as a computer with no
+        # credential gets it.
+        run: |
+          digest_of() {
+            local token
+            token="$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$1:pull" \
+              | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p')"
+            [ -n "$token" ] || return 1
+            printf 'header = "Authorization: Bearer %s"\n' "$token" \
+              | curl -fsS -K - -I -H "Accept: ${MANIFEST_TYPES//[[:space:]]/}" \
+                "https://ghcr.io/v2/$1/manifests/$2" \
+              | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip'
+          }
+          # "|| true": a failure must give the message below, and not stop
+          # the step at the assignment ("bash -eo pipefail").
+          got="$(digest_of coderpunch/warren "$VERSION" || true)"
+          if [ "$got" != "$IMAGE_DIGEST" ]; then
+            echo "::error::The tag $VERSION of $IMAGE gives \"$got\", not $IMAGE_DIGEST."
+            exit 1
+          fi
+          got="$(digest_of coderpunch/charts/warren "$VERSION" || true)"
+          if [ "$got" != "$CHART_DIGEST" ]; then
+            echo "::error::The version $VERSION of $CHART gives \"$got\", not $CHART_DIGEST."
+            exit 1
+          fi
+      - name: Platforms of the image
+        run: |
+          docker buildx imagetools inspect --raw "$IMAGE@$IMAGE_DIGEST" > "$RUNNER_TEMP/index.json"
+          python3 -I - "$RUNNER_TEMP/index.json" <<'EOF'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              index = json.load(f)
+          types = ("application/vnd.oci.image.index.v1+json",
+                   "application/vnd.docker.distribution.manifest.list.v2+json")
+          if index.get("mediaType") not in types:
+              sys.exit("the manifest is not an image index: %r" % index.get("mediaType"))
+          found = {"%s/%s" % (m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
+                   for m in index.get("manifests", [])}
+          missing = {"linux/amd64", "linux/arm64"} - found
+          if missing:
+              sys.exit("the index has no manifest for: %s" % ", ".join(sorted(missing)))
+          print("platforms: %s" % ", ".join(sorted(found)))
+          EOF
+      - name: Chart from the registry
+        run: |
+          meta="$(helm show chart "oci://$CHART" --version "$VERSION")"
+          q="[\"']?"
+          v="${VERSION//./\\.}"
+          for line in "version: $q$v$q" "appVersion: $q$v$q" "[[:space:]]+warren\.coderpunch\.io/image-digest: $q$IMAGE_DIGEST$q"; do
+            if ! grep -Eqx "$line" <<<"$meta"; then
+              echo "::error::The chart has no line that agrees with: $line"
+              echo "$meta"
+              exit 1
+            fi
+          done
+      - name: Signature of the image
+        # The command of docs/install.md, section 2.
+        run: |
+          cosign verify "$IMAGE@$IMAGE_DIGEST" \
+            --certificate-identity "https://github.com/coderpunch/warren/.github/workflows/release.yml@refs/tags/v$VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - name: Signature of the chart
+        # The command of docs/install.md, section 2.
+        run: |
+          cosign verify "$CHART@$CHART_DIGEST" \
+            --certificate-identity "https://github.com/coderpunch/warren/.github/workflows/release.yml@refs/tags/v$VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - name: Start the image
+        # The runner has the platform of the image. Thus no emulator starts
+        # the binary.
+        run: |
+          docker pull "$IMAGE@$IMAGE_DIGEST"
+          arch="$(docker image inspect --format '{{.Architecture}}' "$IMAGE@$IMAGE_DIGEST")"
+          if [ "$arch" != "$ARCH" ]; then
+            echo "::error::Docker got the image for $arch, not for $ARCH."
+            exit 1
+          fi
+          got="$(docker run --rm "$IMAGE@$IMAGE_DIGEST" --version)"
+          if [ "$got" != "$VERSION" ]; then
+            echo "::error::warren --version printed \"$got\", not \"$VERSION\"."
+            exit 1
+          fi
+      - name: Instructions
+        if: ${{ failure() }}
+        run: |
+          echo "::error::A computer with no credential cannot get or examine the packages of this release."
+          echo "::error::For the first release, an owner of the organisation makes the packages warren and charts/warren public, and connects each package to the repository (condition P4 of specification 02, section 6.3). Then use \"Re-run failed jobs\"."
+
+  install:
+    name: Installation
+    needs: [conditions, image, public]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # No permission: the job installs the packages as an administrator does.
+    permissions: {}
+    env:
+      VERSION: ${{ needs.conditions.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+      K: docker exec warren-dev-control-plane kubectl
+    steps:
+      - name: Get the source of the tag
+        # Only for test/cluster/setup.sh. The job has no permission, thus it
+        # gets the public repository with no token.
+        run: |
+          src="$RUNNER_TEMP/src"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -C "$src" checkout -q FETCH_HEAD
+          echo "SRC=$src" >> "$GITHUB_ENV"
+      - name: Empty configuration
+        # Helm gets no credential from the runner.
+        run: |
+          for d in docker helm-config helm-cache helm-data; do
+            mkdir -p "$RUNNER_TEMP/empty/$d"
+          done
+          {
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/empty/docker"
+            echo "HELM_CONFIG_HOME=$RUNNER_TEMP/empty/helm-config"
+            echo "HELM_REGISTRY_CONFIG=$RUNNER_TEMP/empty/helm-config/registry/config.json"
+            echo "HELM_CACHE_HOME=$RUNNER_TEMP/empty/helm-cache"
+            echo "HELM_DATA_HOME=$RUNNER_TEMP/empty/helm-data"
+          } >> "$GITHUB_ENV"
+      - name: Install Helm
+        run: |
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tar.gz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/helm.tar.gz" -C "$dir" --strip-components=1 linux-amd64/helm
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Helm version
+        run: |
+          got="$(helm version --template '{{.Version}}')"
+          if [ "$got" != "$HELM_VERSION" ]; then
+            echo "helm is version $got, not $HELM_VERSION"
+            exit 1
+          fi
+      - name: Install kind
+        run: |
+          dir="$RUNNER_TEMP/kind"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $dir/kind" | sha256sum -c -
+          chmod +x "$dir/kind"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: kind version
+        run: |
+          got="$(kind version)"
+          case "$got" in
+            "kind $KIND_VERSION "*) ;;
+            *) echo "kind is \"$got\", not $KIND_VERSION"; exit 1 ;;
+          esac
+      - name: Make the kind cluster
+        run: '"$SRC/test/cluster/setup.sh"'
+      - name: Kubeconfig for Helm
+        # As in test/cluster/run.sh: the address of the node in place of the
+        # name of the node.
+        run: |
+          node=warren-dev-control-plane
+          address="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$node")"
+          [ -n "$address" ] || { echo "no address for the node $node"; exit 1; }
+          kind get kubeconfig --name warren-dev --internal | sed "s|https://$node:|https://$address:|" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: Namespace and connection key
+        # The commands of docs/install.md, section 3.1.
+        run: |
+          $K create namespace warren-system
+          $K -n warren-system create secret generic warren-key --from-literal=key="$(openssl rand -hex 32)"
+      - name: Install the chart of the release
+        # Only the name of the key Secret and the two openWebUI selectors.
+        # All other values have the default of the chart.
+        run: |
+          cat > "$RUNNER_TEMP/values.yaml" <<'EOF'
+          connectionKey:
+            existingSecret:
+              name: warren-key
+          openWebUI:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: open-webui
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: open-webui
+          EOF
+          helm install warren "oci://$CHART" --version "$VERSION" --namespace warren-system \
+            -f "$RUNNER_TEMP/values.yaml" --wait --timeout 5m
+      - name: Image of the pod
+        run: |
+          want="$IMAGE@$IMAGE_DIGEST"
+          got="$($K -n warren-system get pods -l app.kubernetes.io/name=warren,app.kubernetes.io/instance=warren \
+            -o jsonpath='{range .items[*]}{.spec.containers[0].image}{"\n"}{end}')"
+          if [ -z "$got" ] || [ "$(printf '%s\n' "$got" | sort -u)" != "$want" ]; then
+            echo "::error::The warren pod has the image \"$got\", not \"$want\"."
+            exit 1
+          fi
+          $K -n warren-system wait --for=condition=Ready pod \
+            -l app.kubernetes.io/name=warren,app.kubernetes.io/instance=warren --timeout=10s
+      - name: Logs
+        if: ${{ failure() }}
+        run: |
+          $K -n warren-system get all,events || true
+          $K -n warren-system describe pods || true
+          $K -n warren-system logs deploy/warren --all-containers --timestamps || true
+
+  release:
+    name: GitHub release
+    needs: [conditions, image, chart, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.conditions.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+      CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Text of the release
+        # The commands of docs/install.md with the values of this release.
+        # The job examined each value: the version is three numbers, and each
+        # digest is sha256 and 64 hexadecimal characters.
+        run: |
+          re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$VERSION" =~ $re ]] || { echo "::error::wrong version \"$VERSION\""; exit 1; }
+          for d in "$IMAGE_DIGEST" "$CHART_DIGEST"; do
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::wrong digest \"$d\""; exit 1; }
+          done
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ## Packages
+
+          | Item | Value |
+          |---|---|
+          | Image | `@IMAGE@:@VERSION@` |
+          | Image digest | `@IMAGE_DIGEST@` |
+          | Chart reference | `oci://@CHART@`, version `@VERSION@` |
+          | Chart digest | `@CHART_DIGEST@` |
+
+          The image is for `linux/amd64` and `linux/arm64`. The chart gives the image digest of this release.
+          The image and the chart need no credential.
+
+          ## Installation
+
+          Refer to `docs/install.md` of this tag.
+
+          ```bash
+          helm install warren oci://@CHART@ --version @VERSION@ --namespace warren-system -f values.yaml --wait --timeout 5m
+          ```
+
+          ## Signatures
+
+          The release workflow used cosign @COSIGN_VERSION@.
+
+          ```bash
+          cosign verify @IMAGE@@@IMAGE_DIGEST@ \
+            --certificate-identity https://github.com/coderpunch/warren/.github/workflows/release.yml@refs/tags/v@VERSION@ \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          ```
+
+          ```bash
+          cosign verify @CHART@@@CHART_DIGEST@ \
+            --certificate-identity https://github.com/coderpunch/warren/.github/workflows/release.yml@refs/tags/v@VERSION@ \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          ```
+
+          ## Attestations
+
+          The build provenance attestation of the image:
+
+          ```bash
+          gh attestation verify oci://@IMAGE@@@IMAGE_DIGEST@ -R coderpunch/warren
+          ```
+
+          The SBOM attestation of the image (SPDX 2.3, from Syft @SYFT_VERSION@):
+
+          ```bash
+          gh attestation verify oci://@IMAGE@@@IMAGE_DIGEST@ -R coderpunch/warren --predicate-type https://spdx.dev/Document/v2.3
+          ```
+          EOF
+          sed -i \
+            -e "s|@IMAGE_DIGEST@|$IMAGE_DIGEST|g" \
+            -e "s|@CHART_DIGEST@|$CHART_DIGEST|g" \
+            -e "s|@VERSION@|$VERSION|g" \
+            -e "s|@IMAGE@|$IMAGE|g" \
+            -e "s|@CHART@|$CHART|g" \
+            -e "s|@COSIGN_VERSION@|$COSIGN_VERSION|g" \
+            -e "s|@SYFT_VERSION@|$SYFT_VERSION|g" \
+            "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Make the release
+        run: gh release create "$TAG" --verify-tag --title "warren $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

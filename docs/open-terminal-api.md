@@ -207,6 +207,71 @@ Refer to section 7.1 for the port proxy.
 | DELETE | `/agents/sessions/{sid}` | Bearer | No | Stop the agent | `open_terminal/agents/router.py:108-113` |
 | WebSocket | `/agents/sessions/{sid}/connect` | First message | No | JSON line relay to the agent. One message can have 16 MiB. | `open_terminal/agents/router.py:116-202` |
 
+The facts below are from 2026-12-04. They are the Open Terminal part of open item O14 of `specs/01-end-to-end-test.md`. The Open WebUI part is in `protocol.md`, section 4.7.
+The message forms come only from the source of Open Terminal 0.18.1 and Open WebUI 0.13.4. The public specification of ACP version 1 was not read.
+
+The variable `OPEN_TERMINAL_ACP_AGENTS` (fact (a) of O14):
+
+- The server reads it when it loads the agents module, at its start (`open_terminal/agents/sessions.py:63-110`, `README.md:117-121`).
+- The value is a JSON object `{"<id>": {"name": ..., "command": ...}}`. The ID must agree with `[a-z0-9][a-z0-9_-]{0,47}`. The command must be a string with text. The server splits it with `shlex`.
+- The server registers the agent as the provider `acp-<id>` (`open_terminal/agents/sessions.py:106`). The default of the name is the ID.
+- Text that is not valid JSON, a value that is not an object, or a bad entry gives only a warning in the log. The server ignores that entry.
+- Example: the value `{"e2e":{"name":"E2E agent","command":"python3 /home/user/e2e_agent.py"}}` is valid. It gives the provider `acp-e2e`.
+
+The start of an agent process (`open_terminal/agents/sessions.py:45`, `:63-76`, `:129-212`, `env.py:7-15`, `:156-157`, `Dockerfile.openshift:17`):
+
+- At each start of a process, the server looks for the program with `shutil.which(BINARY, path=env["PATH"])`. `BINARY` is the first `shlex` part of the command. A configured agent has no variable that replaces the program.
+- The `PATH` of the search starts with `<Path.home()>/.local/bin`, `/.cursor/bin`, and `/.opencode/bin`. In single-user mode, `Path.home()` is `$HOME`.
+- If the server finds no program, the reply is the status 409 with "<name> is not installed in this environment".
+- The working directory is `fs.resolve_path(options.cwd or fs.home)`. `fs.home` is the working directory of the server process (section 8.4). The directory must exist, else the status is 400 with "Agent working directory does not exist".
+- The environment is `sanitized_environ()` (section 8.6). It has no variable with the prefix `OPEN_TERMINAL_`, except `OPEN_TERMINAL_BROWSER_NO_SANDBOX=true` when that function is on. The server also removes `CLAUDECODE`.
+- Standard input, standard output, and standard error are pipes. The process starts in a new session. The limit of one line is 16 MiB (`LIMIT`).
+- The server reads the agent program only when it starts a process, and not at its own start. A process starts for each probe of `GET /agents` and for each session.
+- Thus the program must be on the `PATH` of the sandbox. For the example above, that is `python3`.
+
+The cache of `GET /agents` (`open_terminal/agents/discovery.py:57-101`, `open_terminal/agents/sessions.py:110`, `:190-197`):
+
+- The server keeps each provider entry for 30 seconds, for each key of `X-User-Id`, home directory, working directory, and provider.
+- After 30 seconds, it returns the old entry and makes a new probe in the background.
+- A failed probe stays in the cache as `available` = false.
+- A new pod has an empty cache.
+
+A probe of `GET /agents` (fact (b) of O14, `open_terminal/agents/acp.py:4-121`, `open_terminal/agents/discovery.py:16-54`, `:105-111`, `open_terminal/agents/sessions.py:215-237`):
+
+- Each probe starts the agent and writes one JSON-RPC 2.0 line for each message.
+- ID 1, `initialize`, with `{protocolVersion: 1, clientInfo: {name: "open_terminal", version: "1"}, clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false}}`. The result must have `protocolVersion` 1.
+- ID 2, `session/new`, with `{cwd, mcpServers: []}`. The result gives `sessionId` and the models. The models are in `configOptions` (an entry with `category` = `model` or `id` = `model`), or in `models.availableModels` (`[{modelId, name}]`) with `models.currentModelId`.
+- The server sends `session/set_model` or `session/set_config_option` for each model that is not the current model.
+- It sends `session/delete` only when `agentCapabilities.sessionCapabilities` has `delete`.
+- A request of the agent gets the error -32601.
+- The limit is 20 seconds for each agent (`asyncio.timeout(20)`, `open_terminal/agents/discovery.py:49`). The probes of all providers run at the same time.
+- After the probe, the server sends the TERM signal to the process group, and the KILL signal after 3 seconds.
+- Each line of standard output must be JSON.
+
+The reply of `GET /agents` (`open_terminal/agents/discovery.py:65-112`):
+
+- `{"protocol_version": 1, "agents": [{"id": "acp-e2e", "name": "E2E agent", "models": [{"id": "e2e", "name": "e2e", "supportedReasoningEfforts": []}], "available": true}, ...]}`.
+- An agent that is not installed has `available` = false, and `error` = the text of the status 409.
+
+The start of a session (`open_terminal/agents/router.py:50-98`):
+
+- `X-Session-Id` is necessary, else the status is 400.
+- The status is 409 for the same `request_id` with different options, or for a second active turn in the chat.
+- The status is 429 above 16 sessions for each owner.
+- Otherwise the server starts the agent and replies with `{id, agent, cwd, running, resume_at, fork, protocol_version: 1}`.
+
+The WebSocket `/agents/sessions/{sid}/connect` (`open_terminal/agents/router.py:116-202`, `open_terminal/agents/sessions.py:262-296`, `:312-316`):
+
+- The first message from the client is `{"type": "auth", "token": ..., "cursor": ...}`.
+- From the client: `{"type": "input", "sequence": n, "data": "<JSON line>\n"}`, `{"type": "ack", "sequence": n}`, and `{"type": "eof"}`. Open WebUI 0.13.4 does not send `eof` (`protocol.md`, section 4.7).
+- To the client: `{"type": "output", "sequence": n, "data": "<one line of stdout>"}`, `{"type": "ack", "sequence": n}`, and `{"type": "exit", "code": ..., "error": ...}`.
+- Close codes: 4401 for a bad first message or a bad key, 4409 when a different client is connected, 4400 for each other exception (also an unknown session, an owner mismatch, and a bad cursor), and 4004 when the server removes the session. Section 4.3 has the same codes.
+- Each line of standard output must be UTF-8 JSON. An empty line also fails. Otherwise the `exit` message has the error "Agent protocol failed: <name of the exception>".
+- The server keeps only the last 20 parts of standard error. It does not send them to the client (`open_terminal/agents/sessions.py:257`, `:298-300`).
+- The relay sends the JSON lines only. Thus the agent sees only the JSON-RPC lines on its standard input.
+
+The references of the table above are correct for version 0.18.1 (2026-12-04).
+
 ### 3.10 Skills (2 routes)
 
 | Method | Path | Auth | Tool | Function | Reference |
@@ -241,6 +306,38 @@ The `fetch`, `pull`, and `push` actions use the network and can take a long time
 | WebSocket | `/events` | First message | File change and port change messages | `main.py:724-744` |
 
 After authentication, the client must send a `subscribe` message in a maximum of 10 seconds (`open_terminal/utils/events.py:142-161`).
+
+The `subscribe` message (2026-12-04, open item O7 of `specs/01-end-to-end-test.md`, `open_terminal/utils/events.py:142-161`):
+
+- It is one JSON object with `"type"` = `"subscribe"`.
+- It can have `"path"`: a string with text, with a maximum of 4096 characters. With no `path`, the server watches no file.
+- It can have `"ports"`: a JSON boolean. The default is false.
+- A later `subscribe` message on the same WebSocket replaces the earlier subscription.
+
+The time limit and the close codes (`open_terminal/utils/events.py:137-138`, `:142-150`, `:163-168`):
+
+- The limit of 10 seconds applies only while no subscription is active.
+- A message that is not a `subscribe` object closes the WebSocket with 4000 and "Expected subscribe message".
+- A bad `path` or a bad `ports` value closes with 4000 and "Invalid subscription".
+- A timeout or bad JSON closes with 4000 and "Invalid watch request".
+- A path that the server cannot read (`HTTPException` or `PermissionError`) closes with 4003 and "Watch path unavailable".
+- A failure of the watcher closes with 1011.
+
+The messages of the server (`open_terminal/utils/events.py:50-53`, `:60-72`, `:93-108`, `:126-136`, `main.py:733-740`):
+
+- With a `path`, the server sends `{"type": "fs:ready"}` when the watcher is installed. Then it sends `{"type": "fs:change"}` after each change.
+- `fs:change` has no file name. The delay is 250 ms, and a maximum of one event waits.
+- With `ports` = true, the server sends `{"type": "ports:change", "ports": [...]}` each time the list of visible ports changes.
+
+What the watch covers (`open_terminal/utils/events.py:15-27`, `open_terminal/utils/git.py:16-18`, `:93-104`, `main.py:731-742`, `Dockerfile.openshift:24-28`):
+
+- The server resolves a relative path against the working directory of the session: the directory that it keeps for `X-Session-Id` (or for `chat_id` of the first message), or else the start directory (section 8.4.1).
+- The watch is recursive only inside a Git repository. Outside a repository, the server watches only the named directory, and not its subdirectories.
+- The `openshift` image installs `git` and `bash`.
+- Thus a test must change a file directly in the watched directory, for example `/home/user`, when that directory is not a Git repository.
+
+The Open WebUI 0.13.4 browser sends `{type: "subscribe", path: <directory>}` for the file view, and `{type: "subscribe", ports: true}` for the port view, as the message after the first message (`src/lib/apis/terminal/events.ts:14-17`, `:46-75` of Open WebUI). Its retry rule is in `protocol.md`, section 4.2.3.
+The references `main.py:724-744` and `open_terminal/utils/events.py:142-161` are correct for version 0.18.1.
 
 ### 3.13 MCP
 
@@ -358,7 +455,7 @@ The security policy of the project says that the caller gives `X-User-Id`, and t
 - `GET /health` is the only health route. It needs no authentication (`main.py:489-497`).
 - There is no readiness route.
 - Test result: a route that accepts only GET replies to HEAD with status 405. A probe must use GET.
-- The server does not listen before the setup script is complete (`cli.py:195-208`, `cli.py:222-225`). The time limit of a start-up probe must include this time.
+- The server does not listen before the setup script is complete (`cli.py:195-208`, `cli.py:222-225`). The time limit of a start-up probe must include this time. The script has no time limit (section 8.4.1).
 - A setup script failure does not stop the server. `GET /system/info` shows the failure (`main.py:530-532`).
 
 ## 7. Paths that need special care
@@ -398,6 +495,23 @@ Reference: `open_terminal/browser/router.py:142-147`, `:282-510`.
 - The CORS code examines the literal path prefix `/browser/view/` (`open_terminal/browser/router.py:64-69`). The path that the server gets must start at the root.
 - The end of the path selects the `/vnc` and `/audio` routes (`open_terminal/browser/router.py:502`, `open_terminal/desktop/router.py:654`).
 - The server removes a browser session that had no activity for 24 hours (`open_terminal/browser/router.py:74`).
+
+The `ws` relay (2026-12-04, open item O8 of `specs/01-end-to-end-test.md`, `open_terminal/browser/router.py:408-488`):
+
+- The path and the query do not name the remote target.
+- After the server accepts the WebSocket, the client must send one JSON text message in a maximum of 10 seconds: `{"url": "ws://host:port/path"}` or a `wss://` URL. The message can also have `"protocols"`: a list or a string (`open_terminal/browser/router.py:416-436`, `:474-481`).
+- Each other scheme, a timeout, or bad JSON closes the WebSocket with 1011.
+- The only check of the target is `valid_url` and `target_url`: after the change of `ws` to `http` and of `wss` to `https`, the scheme is `http` or `https`, the URL has a host name, it has no user and no password, and the port is valid (`open_terminal/browser/rewrite.py:30-48`).
+- The server blocks no host. Loopback addresses and cluster addresses are accepted.
+- A target that `target_url` refuses raises `HTTPException`. The list of the `except` clause does not have that error. Thus the client gets the default close code 1000, and not 1011.
+- An unknown `sid` or a bad token closes with 4004 before the server accepts the WebSocket (`open_terminal/browser/router.py:142-147`, `:408-414`).
+- The server connects from its own process to the original `ws` or `wss` URL with `websockets.connect(url, subprotocols=protocols, max_size=16 MiB)` (`open_terminal/browser/router.py:452-472`).
+- The only extra header is a cookie header. The cookies come from the cookie jar of the HTTP profile client of the owner (`profiles[owner]`). The owner key is `X-User-Id`, or `single`. All browser sessions of that owner use the same profile (`open_terminal/browser/router.py:118-119`, `:175-179`, `:202-205`).
+- Then the server sends `{"type": "open", "protocol": "<subprotocol, or empty>"}` to the client. After that, it relays text messages and binary messages in the two directions (`open_terminal/browser/router.py:423-450`, `:473-485`).
+- Thus a client must read and ignore the first message `{"type": "open", ...}`. Only after that message does an echo come back.
+- In Open Terminal, the script `runtime.js` puts the target in the first message. It replaces `window.WebSocket` in the page and opens `${scheme}://${location.host}${api}/ws` (`open_terminal/browser/runtime.js:74-101`). Its close listener gives the code, the text, and `wasClean` of the native close to the page (`open_terminal/browser/runtime.js:114`). The script has no retry of its own.
+- Open WebUI sends no first message of its own on this route, and it copies each message of the browser with no change (`protocol.md`, section 4.2.2). Thus a client of Open WebUI can name a target in the sandbox.
+- The reference `open_terminal/browser/router.py:408-488` is correct for version 0.18.1: the decorator is at line 408, and the handler ends at line 488.
 
 Results for warren:
 
@@ -481,6 +595,41 @@ Open Terminal uses two different directories that it calls "home":
 In the default configuration the server writes to no other path.
 
 Result for warren: the pod must mount the volume at `$HOME` (`/home/user`). The pod must also set the working directory to the same path.
+
+### 8.4.1 The start directory and the setup script
+
+Facts of 2026-12-04. They answer open item O23 of `specs/06-writable-templates.md`.
+
+Which component reads the variables (`env.py:232-243`, `cli.py:192-208`, `open_terminal/utils/setup.py:25-43`, `main.py:408-416`, `:1854`, `:2258-2261`):
+
+- `env.py` reads `OPEN_TERMINAL_START_DIR`, with no white space at the ends, and `OPEN_TERMINAL_SETUP_SCRIPT`. When a variable is absent, the TOML key `start_dir` or `setup_script` applies.
+- The command `run` of `cli.py` calls `run_setup(os.getcwd())` before uvicorn starts. It does this when multi-user mode is off, and `START_DIR` or `SETUP_SCRIPT` (with no white space at the ends) is not empty. The entry point of the image does not do it.
+- In multi-user mode, `run_setup` does not run. Then there is no setup script, and the server does not make the start directory.
+- `START_DIR` has an effect also in multi-user mode: the server uses `start_directory(fs.home)` for the home directory of each user. Thus the start directory is the default working directory when it exists.
+
+The setup script (`open_terminal/utils/setup.py:61-101`, `:104-119`, `main.py:524-532`):
+
+- There is no time limit. `subprocess.run` has no timeout, and the server does not listen until the script ends.
+- The command is `bash -l -e -c <script>`. With no `bash`, it is `/bin/sh -e -c <script>`.
+- The script runs in the start directory. Its environment is `sanitized_environ` with `HOME`. Thus it does not get the variables with the prefix `OPEN_TERMINAL_` (section 8.6). Its standard input is `/dev/null`.
+- Its output goes to `<home>/.open-terminal/setup.log`, and its status to `setup.json`.
+- A failure does not stop the server. `GET /system/info` gives the status under `setup`. On a failure, it also gives the end of the log.
+- Thus a slow script delays the readiness of the pod. Its time counts against the start limits of warren.
+
+The start directory (`open_terminal/utils/setup.py:25-43`, `:67-69`, `main.py:408-416`, `:1854`, `:2258-2261`):
+
+- The value can be `~`, `~/path`, a path relative to the home directory, or an absolute path inside the home directory.
+- The server ignores a value outside the home directory, and uses the home directory.
+- `run_setup` makes the directory at the start.
+- It is the default working directory for sessions, `/execute` commands, shells, `/files/cwd`, and `/events` when no working directory is stored for the session. While it does not exist, the home directory applies.
+
+The effect with the start command of warren (`cli.py:198`, `open_terminal/utils/fs.py:160-162`, `dependencies.py:34-46`, `open_terminal/__main__.py:1-3`, warren `internal/kube/objects.go:75`, `:80`, `:102`, `:406`, `:409`):
+
+- In single-user mode, the home directory of `run_setup` (`os.getcwd()`) and of `UserFS` (`home or os.getcwd()`) is the working directory of the process, and not `$HOME`.
+- Warren starts `/usr/bin/tini -- /usr/local/bin/python3 -I -u -m open_terminal run --host 0.0.0.0 --port 8000`, with the working directory `/home/user`.
+- `open_terminal/__main__.py` imports `cli.main` and calls it. Thus the command `run` and `run_setup` operate without the entry point of the image.
+- Result: the two variables have an effect with the start command of warren. If a template changes the working directory, the start directory and the setup log move with it.
+- Agent processes use `Path.home()` (`$HOME`) for the prefixes of their `PATH`, but `fs.home` for their working directory (section 3.9).
 
 ### 8.5 Results for the restricted Pod Security Standard
 

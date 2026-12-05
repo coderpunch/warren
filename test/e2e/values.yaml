@@ -1,0 +1,29 @@
+# The chart values of the end-to-end test (specification 01, section 4.6).
+# run.sh installs the release warren in the namespace warren-system with
+# this file. All other values have the default of the chart. Do not use these
+# values for a real installation.
+# - The image is the build of run.sh, which it loads into the node.
+# - run.sh writes the ConfigMap warren-e2e-policies and the Secret
+#   warren-key. Helm does not own them.
+# - The network policy of the chart stays on (the default). Only the Open
+#   WebUI pod can connect to port 8080. The model server is in the same
+#   namespace and must not connect (case E7).
+# - The idle time is longer than the full run. Only the policy short-idle
+#   stops a sandbox because of the idle time.
+# - alice has a maximum of 8 sandboxes at one time. The default of the
+#   binary is 5.
+image: {repository: warren, tag: dev}
+existingPolicyConfigMap: warren-e2e-policies
+connectionKey:
+  existingSecret:
+    name: warren-key
+openWebUI:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: openwebui
+  podSelector:
+    matchLabels:
+      app: open-webui
+limits:
+  idleTimeout: 2h
+  maxSandboxesPerUser: 10

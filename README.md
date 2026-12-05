@@ -7,8 +7,9 @@ Warren is an independent project with the Apache-2.0 license. It is not an Open 
 Status: in development. The code has the proxy, the authentication, the sandbox lifecycle, the storage, the file policies, and the isolation of a sandbox.
 A file policy is a policy that an administrator defines in the policy file.
 The repository has a Helm chart. The project has published no image and no chart at this time.
-This work is not complete: the release workflow, the end-to-end test with Open WebUI, and each function that [docs/feature-parity.md](docs/feature-parity.md) marks with the words "Not in the code at this time".
-The documents in [docs/specs/](docs/specs/README.md) describe this work. They are proposals.
+The release workflow `.github/workflows/release.yml` is in the repository. No release exists yet.
+This work is not complete: each function that [docs/feature-parity.md](docs/feature-parity.md) marks with the words "Not in the code at this time".
+The documents in [docs/specs/](docs/specs/README.md) describe this work. The status line of each document tells if the owner approved it, and which parts are implemented.
 
 ## Documents
 
@@ -28,6 +29,9 @@ The documents in [docs/specs/](docs/specs/README.md) describe this work. They ar
 ```bash
 go test -race ./...
 ```
+
+The cluster checks of [test/cluster/](test/cluster/README.md) test warren on a kind cluster. The end-to-end test of [test/e2e/](test/e2e/README.md) tests warren with a real Open WebUI.
+The workflow `e2e.yml` runs the two each night and on a manual start. No run of the end-to-end test exists yet.
 
 ## Contributions
 

@@ -171,9 +171,9 @@ Warren must show values in these forms.
 | If no key is set, the orchestrator makes one at each start and prints it. | Won't do | Warren does not start without a key from a Secret. |
 | The same key opens the administrator interface and the template API. | v1 | The paths that Open WebUI calls must accept the connection key. A second key is possible only for direct administrator calls. |
 | Connection access grants in Open WebUI: read and write, for users and groups. | Not applicable | Open WebUI applies them before it calls warren. |
-| A user can share one terminal with users and groups in Open WebUI. | Not applicable | Open WebUI keeps the grants. This is the primary method to give a policy to users or groups. No test proves this method for a file policy at this time. Open WebUI did not make such a template. Refer to `specs/01-end-to-end-test.md`, section 3, questions Q1 and Q2. |
+| A user can share one terminal with users and groups in Open WebUI. | Not applicable | Open WebUI keeps the grants. This is the primary method to give a policy to users or groups. Cases E3, E4, and E8 of the end-to-end test (`test/e2e/`) examine this method for a file policy. No run of that test exists yet. The source of Open WebUI 0.13.4 predicts: before a share, a user with only the Read permission on the connection does not see a file policy. An administrator can share it with users and groups, and a share sends only a read call to warren. A share for all users is not possible. Refer to `protocol.md`, section 9.5. |
 | A person with write access to the connection can open the files and the system data of each instance on it. | Not applicable | Open WebUI applies it. Warren gets only the ID of the instance owner, and not the ID of the manager. Refer to `protocol.md`, section 6.1. |
-| Selection of a policy by user or group in the orchestrator. The documentation describes none. | v1 | Open WebUI selects by user and group with its access grants. For a file policy, no test proves this at this time (`specs/01-end-to-end-test.md`, section 3, questions Q1 and Q2). Addition in warren: an optional list of permitted user IDs in a policy. |
+| Selection of a policy by user or group in the orchestrator. The documentation describes none. | v1 | Open WebUI selects by user and group with its access grants. For a file policy, cases E3, E4, and E8 of the end-to-end test examine this. No run of that test exists yet. The source of Open WebUI 0.13.4 predicts that the access grants operate for a file policy (`protocol.md`, section 9.5). Addition in warren: an optional list of permitted user IDs in a policy. |
 
 ## 13. Administrator interface and API
 
@@ -219,9 +219,12 @@ Warren must show values in these forms.
 The documentation says that the current orchestrator needs Open WebUI 0.13.4 or later.
 Warren v1 has the same minimum: Open WebUI 0.13.4.
 
-No test with a real Open WebUI exists at this time. The test of `specs/01-end-to-end-test.md` must prove this version.
-The documentation of 2026-11-28 has names that `protocol.md` does not have for version 0.13.4, for example `MACHINE_CONNECTIONS` and `AIOHTTP_CLIENT_TIMEOUT_MACHINE`.
-A later version of Open WebUI possibly has new names. That test must find the version and its effect on the protocol.
+The end-to-end test of `specs/01-end-to-end-test.md` is the proof of the minimum version. The minimum version is the version of the Open WebUI image in `test/e2e/manifests.yaml`. At this time it is 0.13.4.
+The workflow `e2e.yml` runs that test each night and on a manual start. The release workflow `release.yml` also calls it for the commit of each release tag (`specs/02-helm-chart-and-image.md`, section 6.2). No run of the end-to-end test exists yet. Thus no test proves the minimum version at this time.
+When a person approves a new version of that image, the minimum version in this section and in `protocol.md`, section 9.5, decision 1, moves with it (`specs/01-end-to-end-test.md`, section 6).
+
+The documentation of 2026-12-04 calls the setting names of `protocol.md` the older names of new names: `TERMINAL_SERVER_CONNECTIONS` (new: `MACHINE_CONNECTIONS`), `AIOHTTP_CLIENT_TIMEOUT_TERMINAL` (new: `AIOHTTP_CLIENT_TIMEOUT_MACHINE`), and `TERMINAL_PROXY_HEADERS` (new: `MACHINE_PROXY_HEADERS`). Fact P15 of `specs/01-end-to-end-test.md`, section 3.1, has the page.
+Version 0.13.4 has none of the new names (`protocol.md`, section 10). The documentation gives no version for the change. Open item O4 of `specs/01-end-to-end-test.md` applies.
 
 ## 18. Items that the documentation does not define
 

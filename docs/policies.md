@@ -490,6 +490,8 @@ users: ["8f14e45f-ceea-467f-a0e6-1f3a4b5c6d7e", "0cc175b9-c0f1-46a8-b1e2-4a8d9e3
 ```
 
 Open WebUI selects the users and groups of a terminal with its access grants. That is the primary control.
+For a file policy, no test proves this control at this time. Open WebUI did not make the template of a file policy, and it keeps the access grants in its own database.
+Cases E3, E4, and E8 of the end-to-end test examine the access grants of a file policy. No run of that test exists yet. The source of Open WebUI 0.13.4 predicts that an administrator can share a file policy with users and groups (`protocol.md`, section 9.5).
 The key `users` is a second control in warren. It is the list of the users who can have a sandbox of the policy.
 
 - A value is the ID of a user in Open WebUI, not the name or the e-mail address.

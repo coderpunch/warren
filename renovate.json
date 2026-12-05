@@ -22,11 +22,27 @@
     "**/__fixtures__/**"
   ],
   "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "kubernetes": {
+    "managerFilePatterns": ["/^test/e2e/manifests\\.yaml$/"]
+  },
   "packageRules": [
     {
       "description": "Automerge digest, patch and pin updates after CI passes. platformAutomerge is off: main has no required checks. Minor and major updates wait for a person",
       "matchUpdateTypes": ["digest", "patch", "pin"],
       "automerge": true
+    },
+    {
+      "description": "Open WebUI image of the end-to-end test (test/e2e/manifests.yaml). All update types. Never automerge: a new version can change the protocol, and ci.yml does not run the end-to-end test (specification 01, section 6)",
+      "matchPackageNames": ["ghcr.io/open-webui/open-webui"],
+      "automerge": false,
+      "prBodyNotes": [
+        "Do these steps before the merge (specification 01, section 6):",
+        "1. Start the workflow e2e.yml by hand for the branch of this update. Merge only after a green run.",
+        "2. Read the changes of the new Open WebUI version in the files that docs/protocol.md cites. These include the browser files of docs/protocol.md, section 4.2.3.",
+        "3. Update docs/protocol.md: the facts, the version of its section 1, and the minimum version of its section 9.5, decision 1.",
+        "4. Update the minimum version of docs/feature-parity.md, section 17. The new version of the image is then the minimum version.",
+        "5. If the new version has new names for the routes of docs/protocol.md, section 10, change test/e2e/openwebui.py in this pull request."
+      ]
     },
     {
       "description": "Docker Hub (golang, 1000+ tags), gcr.io and ghcr.io serve no tag timestamps, so under the default timestamp-required every image update would wait forever (renovatebot/renovate#46925)",
@@ -53,9 +69,24 @@
       "automerge": false
     },
     {
-      "description": "Helm of the workflows. Only Helm 4: the chart and its tests use Helm 4. Never automerge: change the checksum HELM_SHA256 next to HELM_VERSION by hand",
+      "description": "Helm of the workflows. Only Helm 4: the chart and its tests use Helm 4. Never automerge: change the checksum HELM_SHA256 next to HELM_VERSION by hand, in each workflow file, and HELM_SHA256_ARM64 in release.yml",
       "matchPackageNames": ["helm/helm"],
       "allowedVersions": "<5.0.0",
+      "automerge": false
+    },
+    {
+      "description": "kind of the workflows e2e.yml and release.yml. Never automerge: change the checksum KIND_SHA256 next to KIND_VERSION by hand, in each workflow file, and start e2e.yml by hand for the branch of the update",
+      "matchPackageNames": ["kubernetes-sigs/kind"],
+      "automerge": false
+    },
+    {
+      "description": "Calico of test/cluster/setup.sh. The release workflow runs that script. Never automerge: change the checksum CALICO_SHA256 next to CALICO_VERSION by hand, and start e2e.yml by hand for the branch of the update",
+      "matchPackageNames": ["projectcalico/calico"],
+      "automerge": false
+    },
+    {
+      "description": "Release tools of release.yml: cosign, Syft, and the BuildKit image. Never automerge: no pull request runs release.yml. Change the versions in docs/install.md, section 2, in the same pull request",
+      "matchPackageNames": ["sigstore/cosign", "anchore/syft", "moby/buildkit"],
       "automerge": false
     }
   ],
@@ -65,6 +96,13 @@
       "description": "Open Terminal image: the default of --sandbox-image (Go source) and the images of the cluster checks",
       "managerFilePatterns": ["/^cmd/warren/main\\.go$/", "/^test/cluster/run\\.sh$/", "/^test/cluster/isolation\\.py$/", "/^test/cluster/chart\\.py$/"],
       "matchStrings": ["(?<depName>ghcr\\.io/open-webui/open-terminal):(?<currentValue>\\d[\\w.-]*)"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Open Terminal image of the end-to-end test: the variable TERMINAL_PINNED, with its digest",
+      "managerFilePatterns": ["/^test/e2e/run\\.sh$/"],
+      "matchStrings": ["TERMINAL_PINNED=(?<depName>ghcr\\.io/open-webui/open-terminal):(?<currentValue>\\d[\\w.-]*)@(?<currentDigest>sha256:[0-9a-f]{64})"],
       "datasourceTemplate": "docker"
     },
     {
@@ -81,6 +119,37 @@
       "matchStrings": ["HELM_VERSION: \"?(?<currentValue>v\\d[^\"\\s]*)\"?"],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "helm/helm"
+    },
+    {
+      "customType": "regex",
+      "description": "kind of the workflows: the variable KIND_VERSION at the top of each workflow file that uses kind",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["KIND_VERSION: \"?(?<currentValue>v\\d[^\"\\s]*)\"?"],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "kubernetes-sigs/kind"
+    },
+    {
+      "customType": "regex",
+      "description": "cosign of the release workflow: the variable COSIGN_VERSION",
+      "managerFilePatterns": ["/^\\.github/workflows/release\\.yml$/"],
+      "matchStrings": ["COSIGN_VERSION: \"?(?<currentValue>v\\d[^\"\\s]*)\"?"],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "sigstore/cosign"
+    },
+    {
+      "customType": "regex",
+      "description": "Syft of the release workflow: the variable SYFT_VERSION",
+      "managerFilePatterns": ["/^\\.github/workflows/release\\.yml$/"],
+      "matchStrings": ["SYFT_VERSION: \"?(?<currentValue>v\\d[^\"\\s]*)\"?"],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "anchore/syft"
+    },
+    {
+      "customType": "regex",
+      "description": "BuildKit image of the release workflow: the variable BUILDKIT_IMAGE, with its digest",
+      "managerFilePatterns": ["/^\\.github/workflows/release\\.yml$/"],
+      "matchStrings": ["BUILDKIT_IMAGE: (?<depName>moby/buildkit):(?<currentValue>v[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"],
+      "datasourceTemplate": "docker"
     },
     {
       "customType": "regex",

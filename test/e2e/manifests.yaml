@@ -1,0 +1,130 @@
+# The objects of the namespace openwebui for the end-to-end test
+# (specification 01, sections 4.1 to 4.3 and 6). run.sh makes the namespace,
+# the Secret e2e-connections, and the ConfigMap e2e-model first.
+# Do not use these objects for a real installation.
+# - Open WebUI: one pod with the label app: open-webui. The database is a
+#   file in an emptyDir volume, thus it is new at each start of the pod, and
+#   Open WebUI reads each variable below from the environment.
+# - The Service open-webui has the node port 30300 for the test program.
+# - The model server: one pod with the label app: e2e-model, which starts
+#   model.py from the ConfigMap e2e-model. The Service model has port 8080.
+# - Each image has a tag and a digest. A person must approve a new version
+#   of the Open WebUI image (specification 01, section 6).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-webui
+  namespace: openwebui
+  labels: {app: open-webui}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: open-webui}
+  template:
+    metadata:
+      labels: {app: open-webui}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: open-webui
+          image: ghcr.io/open-webui/open-webui:v0.13.4-slim@sha256:0c4439e78c24c85e3e7a41936771d3b02f0df38daf28a086cd83ca74804f7676
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: TERMINAL_SERVER_CONNECTIONS
+              valueFrom:
+                secretKeyRef: {name: e2e-connections, key: connections}
+            - {name: ENABLE_TOOL_SERVERS, value: "true"}
+            - {name: OPENAI_API_BASE_URLS, value: "http://model.openwebui.svc:8080/v1"}
+            - {name: OPENAI_API_KEYS, value: "e2e"}
+            - {name: ENABLE_OLLAMA_API, value: "false"}
+            - {name: DEFAULT_USER_ROLE, value: "user"}
+            - {name: ENABLE_TITLE_GENERATION, value: "false"}
+            - {name: ENABLE_TAGS_GENERATION, value: "false"}
+            - {name: ENABLE_FOLLOW_UP_GENERATION, value: "false"}
+            - {name: OFFLINE_MODE, value: "true"}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          volumeMounts:
+            - {name: data, mountPath: /app/backend/data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: open-webui
+  namespace: openwebui
+  labels: {app: open-webui}
+spec:
+  type: NodePort
+  selector: {app: open-webui}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30300
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model
+  namespace: openwebui
+  labels: {app: e2e-model}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: e2e-model}
+  template:
+    metadata:
+      labels: {app: e2e-model}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: model
+          image: docker.io/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+          command: ["python3", "-I", "-B", "-u", "/model/model.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /v1/models, port: http}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: model, mountPath: /model, readOnly: true}
+      volumes:
+        - name: model
+          configMap: {name: e2e-model}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model
+  namespace: openwebui
+  labels: {app: e2e-model}
+spec:
+  selector: {app: e2e-model}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

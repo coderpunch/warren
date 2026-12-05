@@ -1,0 +1,154 @@
+name: E2E
+
+# The cluster checks of test/cluster and the end-to-end test of test/e2e
+# with a real Open WebUI (specification 01, section 7).
+# The test takes too long for each pull request. The owner decided on
+# 2026-11-28: it runs each night and on a manual start, and a release needs
+# a green run for the same commit.
+on:
+  # One time each night. GitHub uses the last commit of the default branch.
+  # GitHub can delay or drop a scheduled run. Thus a night with no run is not
+  # a green run, and the schedule is not the release gate.
+  schedule:
+    - cron: "23 2 * * *"
+  # A manual start for a branch or a tag. The Renovate procedure for a new
+  # Open WebUI image needs a green run for the branch of the update.
+  workflow_dispatch:
+  # The release gate (open item O6, option 1): release.yml calls this
+  # workflow for the commit of the tag, and publishes nothing when it fails.
+  # The workflow has no inputs. Each run does all cluster checks and all
+  # cases.
+  workflow_call:
+
+# The job only reads the repository. It uses no secret of the repository.
+permissions:
+  contents: read
+
+env:
+  # The exact Helm version, as in ci.yml. Renovate proposes a new version
+  # (renovate.json). With a new version, also change HELM_SHA256: it is the
+  # SHA-256 checksum of helm-<version>-linux-amd64.tar.gz, from the file
+  # helm-<version>-linux-amd64.tar.gz.sha256sum of the Helm release. Keep
+  # the two values the same as in ci.yml.
+  HELM_VERSION: v4.3.2
+  HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+  # The exact kind version for test/cluster/setup.sh. Renovate proposes a new
+  # version (renovate.json). With a new version, also change KIND_SHA256: it
+  # is the SHA-256 checksum of kind-linux-amd64, from the file
+  # kind-linux-amd64.sha256sum of the kind release.
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  e2e:
+    name: Cluster checks and end-to-end test
+    runs-on: ubuntu-latest
+    # Without a limit, a wait with no end holds a hosted runner for 6 hours.
+    # The time of a run, approximately:
+    #   - specifications 01 and 02 (all checks and cases): 60 minutes
+    #   - specification 04 (check lifetime and case E62): 10 minutes
+    #   - specification 05 (scheduled reset in the check storage): 10 minutes
+    # Total: approximately 80 minutes. A specification that adds a cluster
+    # check or a case adds its time here. If the total then comes near the
+    # limit, change the limit in the same work (specification 01, section 7).
+    timeout-minutes: 120
+    steps:
+      # Each action has a full commit ID. A tag can change, a commit cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the Python package
+        # The package websockets, with the hashes of requirements.txt. The
+        # end-to-end test and the cluster checks use it.
+        run: |
+          "$PYTHON" -m pip install --require-hashes -r test/e2e/requirements.txt
+          echo "PYTHON=$PYTHON" >> "$GITHUB_ENV"
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+      - name: Install Helm
+        # The job does not use the Helm program of the runner image. It
+        # installs one exact version and examines the checksum of the file.
+        run: |
+          dir="$RUNNER_TEMP/helm"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/helm.tar.gz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $dir/helm.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/helm.tar.gz" -C "$dir" --strip-components=1 linux-amd64/helm
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Helm version
+        run: |
+          got="$(helm version --template '{{.Version}}')"
+          if [ "$got" != "$HELM_VERSION" ]; then
+            echo "helm is version $got, not $HELM_VERSION"
+            exit 1
+          fi
+      - name: Install kind
+        # The job does not use the kind program of the runner image. It
+        # installs one exact version and examines the checksum of the file.
+        run: |
+          dir="$RUNNER_TEMP/kind"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  $dir/kind" | sha256sum -c -
+          chmod +x "$dir/kind"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: kind version
+        run: |
+          got="$(kind version)"
+          case "$got" in
+            "kind $KIND_VERSION "*) ;;
+            *) echo "kind is \"$got\", not $KIND_VERSION"; exit 1 ;;
+          esac
+      - name: Build the warren image
+        # One build for the two scripts. They use the image of WARREN_IMAGE.
+        run: |
+          docker build --build-arg VERSION="e2e-${GITHUB_SHA::12}" -t warren:e2e .
+          echo "WARREN_IMAGE=warren:e2e" >> "$GITHUB_ENV"
+      - id: cluster
+        name: Make the kind cluster
+        run: test/cluster/setup.sh
+      - id: checks
+        name: Cluster checks
+        # No argument: the script does each check of its default list.
+        run: test/cluster/run.sh
+      - id: e2e
+        name: End-to-end test
+        # This step also runs when a cluster check failed. Thus one run gives
+        # the results of the two scripts. The job is green only when the two
+        # scripts end with the status 0. A SKIP line does not fail the run.
+        if: ${{ !cancelled() && steps.cluster.outcome == 'success' }}
+        run: test/e2e/run.sh
+      - name: Collect the results
+        if: ${{ always() }}
+        run: |
+          out="$RUNNER_TEMP/e2e-results"
+          mkdir -p "$out/cluster" "$out/e2e" "$out/logs"
+          for f in test/cluster/*.out; do
+            if [ -f "$f" ]; then cp "$f" "$out/cluster/"; fi
+          done
+          for f in test/e2e/e2e.out test/e2e/warren-before-restart.log; do
+            if [ -f "$f" ]; then cp "$f" "$out/e2e/"; fi
+          done
+          # The last logs of warren, of Open WebUI, and of the model server.
+          # Each kubectl command runs in the node. A part that is absent
+          # gives only a line of text in its file.
+          K="docker exec warren-dev-control-plane kubectl"
+          $K -n warren-system logs deploy/warren --all-containers --timestamps > "$out/logs/warren.log" 2>&1 || true
+          $K -n openwebui logs deploy/open-webui --all-containers --timestamps > "$out/logs/open-webui.log" 2>&1 || true
+          $K -n openwebui logs deploy/model --all-containers --timestamps > "$out/logs/model.log" 2>&1 || true
+      - name: Keep the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # A new attempt of a failed job keeps its own artifact.
+          name: e2e-results-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-results
+          if-no-files-found: warn
