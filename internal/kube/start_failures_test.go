@@ -514,15 +514,17 @@ func TestStartOperationInTheWait(t *testing.T) {
 	}
 }
 
-// A restart operation in the wait, for a sandbox with a pod: Restart first
-// stops the pod with the reason api_restart, and startBy then returns
-// ErrStartFailed. Warren makes no new pod. This is option (a) of open item
-// O23 of docs/specs/07-kata-microvm.md, which is not decided.
-func TestRestartInTheWaitStopsThePod(t *testing.T) {
+// A restart operation in the wait, for a sandbox with a pod: Restart
+// examines the wait before it stops the pod. It returns ErrStartFailed, the
+// reply of startBy, and the pod continues. Warren makes no new pod. After
+// the wait, the restart stops the pod and starts a new one
+// (docs/specs/07-kata-microvm.md, section 5.3, item 10, and open item O23).
+func TestRestartInTheWaitKeepsThePod(t *testing.T) {
 	e, logs := failureEnv(t)
 	req := userRef("alice")
 	name := req.Ref.Name()
 	e.acquire(req).Release()
+	uid := e.m.pod(name).UID
 	// The lease removed the count. Two start failures after it give the
 	// wait.
 	e.m.startFailed(name, "personal", "", "", "failed")
@@ -531,25 +533,28 @@ func TestRestartInTheWaitStopsThePod(t *testing.T) {
 	if err := e.m.Restart(context.Background(), req); !errors.Is(err, backend.ErrStartFailed) {
 		t.Fatalf("Restart = %v, want ErrStartFailed", err)
 	}
-	if n := e.podDeletes(name); n != 1 {
-		t.Errorf("delete requests for the pod = %d, want 1", n)
+	if n := e.podDeletes(name); n != 0 {
+		t.Errorf("delete requests for the pod = %d, want 0", n)
 	}
-	if e.m.pod(name) != nil {
-		t.Errorf("the pod is in the cache after the restart")
+	if p := e.m.pod(name); p == nil || p.UID != uid || p.DeletionTimestamp != nil || stopDecided(p) {
+		t.Errorf("pod after the restart in the wait = %+v, want the same pod with no stop", p)
 	}
 	if n := e.creates() - before; n != 0 {
 		t.Errorf("pods made in the wait = %d, want 0", n)
 	}
-	found := false
-	for _, line := range strings.Split(logs.String(), "\n") {
-		if strings.Contains(line, `"msg":"sandbox deleted"`) && strings.Contains(line, `"reason":"api_restart"`) &&
-			strings.Contains(line, `"sandbox":"`+name+`"`) {
-			found = true
-		}
+	if strings.Contains(logs.String(), `"reason":"api_restart"`) {
+		t.Errorf("a record with the reason api_restart in the wait:\n%s", logs)
 	}
-	if !found {
-		t.Errorf("no audit record of the delete with the reason api_restart:\n%s", logs)
+
+	// The count 2 gives a wait of 5 seconds.
+	e.clock.Advance(backoff(2))
+	if err := e.m.Restart(context.Background(), req); err != nil {
+		t.Fatalf("Restart after the wait = %v", err)
 	}
+	if n := e.podDeletes(name); n != 1 {
+		t.Errorf("delete requests for the pod after the wait = %d, want 1", n)
+	}
+	waitFor(t, "new pod after the restart", func() bool { p := e.m.pod(name); return p != nil && p.UID != uid })
 }
 
 // After a pod that gave a lease, a failed pod does not add to the count. A

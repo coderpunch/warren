@@ -588,7 +588,7 @@ var profileName = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
 
 // allowedImage is the form of a pattern of templates.allowedImages: the
 // characters of an image reference, and "*". validImagePattern refuses a
-// "*" before the first "/".
+// "*" before the first "/", and a first part that is not a registry host.
 var allowedImage = regexp.MustCompile(`^[a-zA-Z0-9*][a-zA-Z0-9._/:@*-]*$`)
 
 // decodeTemplates reads the key "templates"
@@ -699,7 +699,12 @@ func decodeTemplates(templates, key *yaml.Node) (*templateKey, error) {
 // validImagePattern examines a pattern of templates.allowedImages. The
 // registry host of a pattern must be exact: a "*" before the first "/"
 // could permit the images of a different registry
-// (docs/specs/06-writable-templates.md, open item O22).
+// (docs/specs/06-writable-templates.md, open item O22). The first part
+// must also be a registry host: a name with a "." or a ":", or the name
+// "localhost". The container runtime reads a different first part as a
+// namespace on Docker Hub, and the owner of that namespace can publish
+// images there (open item O26). Warren adds no default registry, thus a
+// Docker Hub image needs the form docker.io/<namespace>/<name>.
 func validImagePattern(p string) error {
 	if len(p) > maxImage || !allowedImage.MatchString(p) {
 		return fmt.Errorf("%q is not an image reference with \"*\"", p)
@@ -710,6 +715,11 @@ func validImagePattern(p string) error {
 	}
 	if strings.Contains(host, "*") {
 		return fmt.Errorf("%q has a \"*\" before the first \"/\". The registry must be exact", p)
+	}
+	if !strings.ContainsAny(host, ".:") && host != "localhost" {
+		return fmt.Errorf("%q does not start with a registry host: the part before the first \"/\" must have a \".\" or a \":\", "+
+			"or be \"localhost\". The container runtime can read %q as a namespace on Docker Hub. "+
+			"For an image of Docker Hub, write the form docker.io/<namespace>/<name>", p, host)
 	}
 	return nil
 }

@@ -238,9 +238,10 @@ policies:
 	}
 
 	// The file policy has a different image, and the base policy has
-	// settings. The test pod of the class "no value" never gets the settings
-	// of the base policy: it gets none of the three settings, as before the
-	// runtime classes.
+	// settings. With no named class in the list, the test pod of the class
+	// "no value" does not get the settings of the base policy: it gets none
+	// of the three settings, as before the runtime classes (R6, open item
+	// O24).
 	const other = `
 templates:
   enabled: true
@@ -265,6 +266,97 @@ policies:
 	if len(pod.Spec.ImagePullSecrets) != 0 || pod.Spec.NodeSelector != nil || pod.Spec.Tolerations != nil {
 		t.Errorf("test pod of the class \"no value\": %v, %v, %v, want none of the three settings",
 			pod.Spec.ImagePullSecrets, pod.Spec.NodeSelector, pod.Spec.Tolerations)
+	}
+}
+
+// noValueBaseFile has the user templates on, no class in defaults and in
+// templates.base, the settings of the sandbox nodes in templates.base, and a
+// named class in each file policy. The class "no value" is in the list only
+// because of the base policy.
+const noValueBaseFile = `
+templates:
+  enabled: true
+  scopes: [user]
+  limits: {cpu: 2, memory: 4Gi, storage: 10Gi}
+  allowedImages: ["registry.example/terminals/*"]
+  networkProfiles:
+    internet: {}
+  base:
+    imagePullSecrets: [base-key]
+    nodeSelector: {pool: sandboxes}
+    tolerations:
+      - {key: sandboxes, operator: Exists, effect: NoSchedule}
+policies:
+  - {id: sandboxed, name: Sandboxed, scope: user, runtimeClassName: kata-sandbox, nodeSelector: {pool: kata}}
+`
+
+// With a named class in the list, the base policy is a source of the
+// settings of the test pod of the class "no value", with the rule of a
+// named class (docs/specs/07-kata-microvm.md, section 5.2.3, open item
+// O24).
+func TestTestPodWithNoClassUsesTheBaseWithANamedClass(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.Policies = sourceOf(t, noValueBaseFile) })
+	if got, want := e.m.classList(), []string{"", "kata-sandbox"}; !slices.Equal(got, want) {
+		t.Fatalf("classList = %q, want %q", got, want)
+	}
+	pod := e.m.buildCanary("warren-canary-00000000", "")
+	if got := pod.Spec.ImagePullSecrets; len(got) != 1 || got[0].Name != "base-key" {
+		t.Errorf("pull secrets = %v, want those of the base policy", got)
+	}
+	if pod.Spec.NodeSelector["pool"] != "sandboxes" || len(pod.Spec.NodeSelector) != 1 ||
+		len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != "sandboxes" {
+		t.Errorf("node selector = %v, tolerations = %v, want those of the base policy", pod.Spec.NodeSelector, pod.Spec.Tolerations)
+	}
+	if podClass(pod) != "" {
+		t.Errorf("class of the test pod = %q, want no class", podClass(pod))
+	}
+	if pod := e.m.buildCanary("warren-canary-00000000", "kata-sandbox"); pod.Spec.NodeSelector["pool"] != "kata" {
+		t.Errorf("node selector of the class kata-sandbox = %v, want that of the file policy", pod.Spec.NodeSelector)
+	}
+
+	// A file policy of the class "no value" with the image of the test pod:
+	// the base policy comes after it, and wins only with a node selector
+	// that has fewer entries.
+	cases := []struct {
+		name, selector, want string
+	}{
+		{"larger file selector", "{pool: file, zone: a}", "base-key"},
+		{"tie", "{pool: file}", "file-key"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			file := noValueBaseFile + "  - {id: zz-plain, name: Plain, scope: user, imagePullSecrets: [file-key], nodeSelector: " + c.selector + "}\n"
+			e := newTestEnv(t, func(cfg *Config) { cfg.Policies = sourceOf(t, file) })
+			pod := e.m.buildCanary("warren-canary-00000000", "")
+			if got := pod.Spec.ImagePullSecrets; len(got) != 1 || got[0].Name != c.want {
+				t.Errorf("pull secrets = %v, want %s", got, c.want)
+			}
+		})
+	}
+
+	// A named class that only a pod of the cache has is also a named class
+	// of the list. The file policy has no class and a larger node selector.
+	e = newTestEnv(t, func(c *Config) {
+		c.Policies = sourceOf(t, strings.Replace(noValueBaseFile, "runtimeClassName: kata-sandbox, nodeSelector: {pool: kata}",
+			"nodeSelector: {pool: kata, zone: a}", 1))
+	})
+	if pod := e.m.buildCanary("warren-canary-00000000", ""); pod.Spec.NodeSelector["pool"] != "kata" {
+		t.Fatalf("with no named class: node selector = %v, want that of the file policy", pod.Spec.NodeSelector)
+	}
+	class := "kata-sandbox"
+	old := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "wr-old", Namespace: testNamespace, Labels: map[string]string{LabelManagedBy: ManagedByValue}},
+		Spec:       corev1.PodSpec{RuntimeClassName: &class},
+	}
+	if _, err := e.client.CoreV1().Pods(testNamespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "pod in the cache", func() bool { return e.m.pod("wr-old") != nil })
+	if got := e.m.classList(); !slices.Equal(got, []string{"", "kata-sandbox"}) {
+		t.Fatalf("classList = %q", got)
+	}
+	if pod := e.m.buildCanary("warren-canary-00000000", ""); pod.Spec.NodeSelector["pool"] != "sandboxes" {
+		t.Errorf("with the class of a pod: node selector = %v, want that of the base policy", pod.Spec.NodeSelector)
 	}
 }
 

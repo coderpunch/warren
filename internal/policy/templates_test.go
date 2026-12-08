@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,9 @@ func TestTemplateRulesErrors(t *testing.T) {
 		"star before the first slash":   "templates:\n  allowedImages: [\"ghcr.io*/x\"]\n",
 		"star in the registry":          "templates:\n  allowedImages: [\"*/open-terminal:*\"]\n",
 		"pattern with no slash":         "templates:\n  allowedImages: [\"open-terminal:*\"]\n",
+		"first part not a host":         "templates:\n  allowedImages: [\"registry/terminals/*\"]\n",
+		"Docker Hub short form":         "templates:\n  allowedImages: [\"myorg/app:*\"]\n",
+		"second pattern not a host":     "templates:\n  allowedImages: [\"registry.example/a/*\", \"library/python:*\"]\n",
 		"pattern with a bad character":  "templates:\n  allowedImages: [\"registry.example/a b\"]\n",
 		"pattern with a question mark":  "templates:\n  allowedImages: [\"registry.example/a?\"]\n",
 		"long pattern":                  "templates:\n  allowedImages: [\"registry.example/" + strings.Repeat("a", 500) + "\"]\n",
@@ -254,11 +258,41 @@ func TestTemplateRulesErrors(t *testing.T) {
 	}
 }
 
+// A pattern whose first part is not a registry host gets an error text that
+// names the host and the full form of a Docker Hub image
+// (docs/specs/06-writable-templates.md, open item O26).
+func TestImagePatternNeedsARegistryHost(t *testing.T) {
+	for _, p := range []string{"registry/terminals/*", "myorg/app:*", "Localhost/x/*", "localhostx/x"} {
+		err := validImagePattern(p)
+		if err == nil {
+			t.Errorf("%q: no error", p)
+			continue
+		}
+		host, _, _ := strings.Cut(p, "/")
+		for _, want := range []string{"registry host", "docker.io/<namespace>/<name>", strconv.Quote(host)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%q: error %q does not contain %q", p, err, want)
+			}
+		}
+	}
+	_, err := Parse([]byte("templates:\n  allowedImages: [\"myorg/app:*\"]\n" + onePolicy))
+	if err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "docker.io/<namespace>/<name>") {
+		t.Errorf("Parse = %v, want an error of line 2 with the full form", err)
+	}
+	for _, p := range []string{"localhost/x/*", "registry:5000/x/*", "docker.io/org/*", "registry.example.com/t/*", "a.b/c"} {
+		if err := validImagePattern(p); err != nil {
+			t.Errorf("%q: %v", p, err)
+		}
+	}
+}
+
 func TestTemplateRulesAccepted(t *testing.T) {
 	cases := map[string]string{
-		"empty key":            "templates: {}\n",
-		"pattern with stars":   "templates:\n  allowedImages: [\"registry.example/*\", \"registry.example:5000/a/*:1.*\", \"registry.example/x@sha256:*\"]\n",
-		"exact pattern":        "templates:\n  allowedImages: [\"ghcr.io/open-webui/open-terminal:0.18.1-openshift\"]\n",
+		"empty key":          "templates: {}\n",
+		"pattern with stars": "templates:\n  allowedImages: [\"registry.example/*\", \"registry.example:5000/a/*:1.*\", \"registry.example/x@sha256:*\"]\n",
+		"exact pattern":      "templates:\n  allowedImages: [\"ghcr.io/open-webui/open-terminal:0.18.1-openshift\"]\n",
+		"registry hosts": "templates:\n  allowedImages: [\"localhost/x/*\", \"registry:5000/x/*\", \"docker.io/org/*\", " +
+			"\"registry.example.com/t/*\", \"localhost:5000/x:1\"]\n",
 		"locked name only":     "templates:\n  base: {lockedEnv: [OPEN_TERMINAL_SETUP_SCRIPT]}\n",
 		"reserved locked name": "templates:\n  base: {lockedEnv: [PATH]}\n",
 		"64 names in merge":    "defaults: {env: {A: a, B: b}}\ntemplates:\n  base: {env: {A: x, C: c}}\n",

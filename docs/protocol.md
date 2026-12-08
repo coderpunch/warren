@@ -295,6 +295,7 @@ Codes of the terminal server (2026-12-04, `routers/terminals.py:718-729`):
 Answer to question Q8 of `specs/01-end-to-end-test.md` from the source (2026-12-04): when warren closes with the code 1012 and a text, the client of Open WebUI gets the code 1012 with no text.
 Not known: the text that Starlette 1.3.1 and uvicorn 0.54.0 send for a close with no reason. These libraries are not a permitted source. Case E24 measures the code and the text.
 The result for the notice of `specs/04-maximum-lifetime.md` is its open item O10.
+The owner decided it on 2026-12-08: the code 1012 and the text stay (option (a)).
 
 Headers of the upgrade request (question Q4 of `specs/01-end-to-end-test.md`, the part of the source, 2026-12-04):
 
@@ -918,7 +919,7 @@ The owner of the project made these decisions on 2026-11-25. The rule for all de
 | 4 | Verification of a user token | Not in warren. The current protocol sends no user token on an orchestrator connection (section 9.1, item 9). |
 | 5 | Groups | Warren has no group data. An administrator gives a template to users and groups with the access grants of Open WebUI. |
 | 6 | Management API | Warren implements the template read calls, the status call, and the instance calls. Templates are read-only. An administrator defines them in the warren configuration. The owner changed this decision on 2026-11-28. Refer to the paragraph below the table. |
-| 7 | Notice before a stop | Decision of 2026-11-29. Before each stop that warren decides, warren closes the open WebSockets of the pod with the code 1012 and a text that gives the cause. An HTTP request in progress gets the status 503 with the same text, if warren sent no part of the response. Refer to `isolation.md`, section 7.2. The result of the code 1012 in Open WebUI is open item O3 of `specs/04-maximum-lifetime.md`. Source fact of 2026-12-04: Open WebUI passes the code 1012 to its client with no text (section 4.2.1), and most browser WebSockets connect again after it (section 4.2.3). The conflict with this decision is open item O10 of `specs/04-maximum-lifetime.md`. |
+| 7 | Notice before a stop | Decision of 2026-11-29. Before each stop that warren decides, warren closes the open WebSockets of the pod with the code 1012 and a text that gives the cause. An HTTP request in progress gets the status 503 with the same text, if warren sent no part of the response. Refer to `isolation.md`, section 7.2. The result of the code 1012 in Open WebUI is open item O3 of `specs/04-maximum-lifetime.md`. Source fact of 2026-12-04: Open WebUI passes the code 1012 to its client with no text (section 4.2.1), and most browser WebSockets connect again after it (section 4.2.3). The conflict with this decision is open item O10 of `specs/04-maximum-lifetime.md`. The owner decided it on 2026-12-08: the code 1012 and the text stay (option (a)). |
 
 Answers to questions Q1 and Q2 of `specs/01-end-to-end-test.md`, for decision 5: the access grants of a template that the warren configuration defines.
 Open WebUI keeps the access grants of a template in its own database (section 4.6), and Open WebUI did not make such a template.

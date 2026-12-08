@@ -2471,16 +2471,24 @@ func (m *Manager) waitGone(ctx context.Context, name string, uid types.UID) erro
 //
 // For a blocked template, Restart returns an error that wraps
 // backend.ErrTemplateRules, and the pod continues: the pod could not start
-// again.
+// again. In the wait after start failures, Restart returns
+// backend.ErrStartFailed, and the pod continues.
 func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
-	// The check of the runtime class comes before the delete of the pod: a
-	// restart must not stop a sandbox whose class has no proof. The wait
-	// after start failures comes after the stop, in startBy
-	// (docs/specs/07-kata-microvm.md, open item O23).
+	// The check of the runtime class and the check of the wait after start
+	// failures come before the delete of the pod: a restart must not stop a
+	// sandbox that cannot start again (docs/specs/07-kata-microvm.md,
+	// sections 5.2.5 and 5.3, open item O23). startBy examines the wait
+	// again before each start.
 	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
 		return err
 	}
 	name := req.Ref.Name()
+	m.mu.Lock()
+	failure := m.startFailures[name]
+	m.mu.Unlock()
+	if m.startWait(failure) {
+		return backend.ErrStartFailed
+	}
 	by := ""
 	if pod := m.pod(name); pod != nil {
 		// For the sandbox of a chat, a model, or a template, Open WebUI

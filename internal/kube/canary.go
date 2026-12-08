@@ -174,6 +174,14 @@ func (m *Manager) classList() []string {
 	return out
 }
 
+// namedClassInUse reports whether the list of the classes has a class with
+// a name. The class "no value" sorts first, thus a named class is the last
+// item when the list has one.
+func (m *Manager) namedClassInUse() bool {
+	list := m.classList()
+	return list[len(list)-1] != ""
+}
+
 // syncClasses makes the records of the classes agree with the list: a new
 // class gets a record whose test is due at the time now, and the record of
 // a class that is not in the list goes away. A class that comes back thus
@@ -422,12 +430,14 @@ func (m *Manager) buildCanary(name, class string) *corev1.Pod {
 	// pod: the policy with the smallest node selector, and of two such
 	// policies the first one in the order of the IDs. The test pod must not
 	// go to the nodes of one special policy when a different policy can use
-	// all nodes. For a named class, the base policy of the user templates
-	// is also a policy for this rule. It comes after each policy of List
+	// all nodes. The base policy of the user templates is also a policy
+	// for this rule. It comes after each policy of List
 	// (docs/specs/07-kata-microvm.md, section 5.2.3): it wins only with a
-	// node selector that has fewer entries. The test pod of the class "no
-	// value" never uses the base policy: it keeps the settings of this time
-	// (R6).
+	// node selector that has fewer entries. For the class "no value", the
+	// base policy is a policy for this rule only when the list of the
+	// classes also has a named class (open item O24). With no named class,
+	// the test pod keeps the settings of the time before the runtime
+	// classes (R6).
 	usable := func(pol *policy.Policy) bool {
 		return pol.RuntimeClassName == class && (pol.Image == "" || pol.Image == m.cfg.Image)
 	}
@@ -445,7 +455,7 @@ func (m *Manager) buildCanary(name, class string) *corev1.Pod {
 			source = pol
 		}
 	}
-	if class != "" {
+	if class != "" || m.namedClassInUse() {
 		if base, ok := m.cfg.Policies.(interface{ Base() (policy.Policy, bool) }); ok {
 			// The strict comparison keeps a policy of List on a tie.
 			if pol, on := base.Base(); on && usable(&pol) && (source == nil || len(pol.NodeSelector) < len(source.NodeSelector)) {

@@ -323,6 +323,7 @@ The optional key `templates` at the top of the file has the rules for user templ
 
 - The key `policies` stays necessary, with a minimum of one policy.
 - Warren examines the key `templates` also when `enabled` is `false`. An error in the key makes the file not valid.
+- The first part of each pattern of `templates.allowedImages` must be a registry host: a name with a `.` or a `:`, or the name `localhost`. A Docker Hub image needs the full form `docker.io/<namespace>/<name>`. A file with a pattern such as `myorg/app:*` is not valid ([templates.md](templates.md), section 3.5).
 - `templates.enabled` applies only at the start of warren (section 11).
 - With `templates.enabled: true`, the status call of the management API gives the limits of the key to Open WebUI: `limits`, `allowedImages`, and the names of `networkProfiles`.
 - With `templates.enabled: true`, the management API has three write calls: `POST` makes a user template, `PATCH` changes it, and `DELETE` deletes it ([specs/06-writable-templates.md](specs/06-writable-templates.md), sections 5.2 to 5.4). With `templates.enabled: false`, the make call gets the status 403.
@@ -575,7 +576,7 @@ A sandbox stays on the account of the user that started it first, also when a di
 If a manager starts a new sandbox of the scope `chat`, `model`, or `shared`, the sandbox is on the account of no user. It does not count for the limits of a user.
 A start or restart operation waits while warren deletes the volume of the sandbox.
 A start or restart operation needs the proof of the runtime class of the policy ([isolation.md](isolation.md), section 4.3). Without it, the operation gets the status 503, and warren deletes no pod. A restart thus does not stop a sandbox whose runtime class has no proof.
-A start or restart operation in the wait after 2 start failures gets the status 502 with the text `The sandbox did not start. Examine the log of warren.` Warren then makes no pod. A restart operation in the wait first stops the pod of the sandbox, and then gets the status 502 ([isolation.md](isolation.md), section 7.3). Open item O23 of [specs/07-kata-microvm.md](specs/07-kata-microvm.md) is about this sequence, and it is not decided.
+A start or restart operation in the wait after 2 start failures gets the status 502 with the text `The sandbox did not start. Examine the log of warren.` Warren then makes no pod. A restart operation examines the wait before it stops the pod: in the wait, warren stops no pod ([isolation.md](isolation.md), section 7.3). A restart thus does not stop a sandbox that cannot start again.
 A delete or reset operation waits while a scheduled reset of the sandbox is in progress, a maximum of 70 seconds (section 4.3.5). It then operates on the new volume of that reset.
 
 The stop, restart, delete, and reset operations give a notice to the open connections of the sandbox before warren deletes the pod ([isolation.md](isolation.md), section 7.2).
