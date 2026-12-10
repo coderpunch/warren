@@ -1,7 +1,7 @@
 # Build a static binary, then copy it into an image that has no shell and
 # no package manager.
 # Each base image has a digest. A tag can change, a digest cannot.
-FROM golang:1.27@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
+FROM golang:1.27@sha256:a9a48511c94092783cd3f8021dc1588e1a8c38c7a1a1365dc14014785c9da7bc AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
