@@ -7,6 +7,14 @@
   ],
   "commitMessagePrefix": "chore(deps):",
   "minimumReleaseAge": "1 day",
+  "timezone": "Etc/UTC",
+  "schedule": ["* 7-11 * * *"],
+  "updateNotScheduled": false,
+  "prConcurrentLimit": 0,
+  "prHourlyLimit": 0,
+  "rebaseWhen": "conflicted",
+  "internalChecksFilter": "strict",
+  "automerge": false,
   "platformAutomerge": false,
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
@@ -21,11 +29,11 @@
     "**/tests/**",
     "**/__fixtures__/**"
   ],
-  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths", "helmUpdateSubChartArchives"],
   "packageRules": [
     {
-      "description": "Automerge digest, patch and pin updates after CI passes. platformAutomerge is off: main has no required checks. Minor and major updates wait for a person",
-      "matchUpdateTypes": ["digest", "patch", "pin"],
+      "description": "Merge eligible patch and minor updates after required checks pass.",
+      "matchUpdateTypes": ["patch", "minor", "pin", "pinDigest"],
       "automerge": true
     },
     {
@@ -51,6 +59,18 @@
       "matchPackageNames": ["ghcr.io/open-webui/open-terminal"],
       "groupName": "Open Terminal",
       "automerge": false
+    },
+    {
+      "description": "The owner reviews major updates.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "addLabels": ["major"]
+    },
+    {
+      "description": "The owner reviews a new digest on the same tag.",
+      "matchUpdateTypes": ["digest"],
+      "automerge": false,
+      "addLabels": ["digest-only"]
     }
   ],
   "customManagers": [
