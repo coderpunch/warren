@@ -15,7 +15,7 @@
   "rebaseWhen": "conflicted",
   "internalChecksFilter": "strict",
   "automerge": false,
-  "platformAutomerge": false,
+  "platformAutomerge": true,
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
     "labels": ["security"]
