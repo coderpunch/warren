@@ -150,6 +150,11 @@ var errWait = errors.New("the sandbox cannot start at this time")
 // errBadKey means that a sandbox refused the key that warren has for it.
 var errBadKey = errors.New("the sandbox refused its key")
 
+// errSecretRead means that warren cannot read the Secret with the key of a
+// sandbox. Warren then made no key check, thus the error shows nothing about
+// the pod.
+var errSecretRead = errors.New("cannot read the Secret of the sandbox")
+
 // state is the data that warren keeps in memory for one sandbox.
 type state struct {
 	// leases has the open requests and WebSockets. The number of leases is
@@ -198,6 +203,9 @@ type state struct {
 	unreachable      types.UID
 	unreachableSince time.Time
 	unreachableLast  time.Time
+	// secretWarned is the time of the last log record about a failed read
+	// of the Secret of the pod.
+	secretWarned time.Time
 	// nodeBlocked is the UID of the pod for which warren made sure that its
 	// network policy does not permit the addresses of its node.
 	nodeBlocked types.UID
@@ -337,6 +345,10 @@ type badKey struct {
 // unreachableLimit is the time after which warren stops a ready pod that it
 // cannot connect to.
 const unreachableLimit = 60 * time.Second
+
+// secretWarnInterval is the minimum time between two log records about a
+// failed read of the Secret of one sandbox.
+const secretWarnInterval = time.Minute
 
 // maxBadKeys is the number of pods in sequence that can refuse their key
 // before warren reports an error to the caller and waits before the next
@@ -1003,6 +1015,23 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		if ctx.Err() != nil {
 			// The request ended in the middle of the check. That shows
 			// nothing about the sandbox.
+			return nil, nil
+		}
+		if errors.Is(err, errSecretRead) {
+			// The cause is the Kubernetes API, and not the pod. A new pod
+			// would not help, and the files of the pod could be lost.
+			m.mu.Lock()
+			st := m.stateLocked(name)
+			now := m.now()
+			warn := now.Sub(st.secretWarned) >= secretWarnInterval
+			if warn {
+				st.secretWarned = now
+			}
+			m.mu.Unlock()
+			if warn {
+				m.cfg.Logger.Warn("warren cannot read the Secret with the key of a sandbox. The sandbox continues, but its requests must wait. "+
+					"Examine the Role of warren and the Kubernetes API.", "sandbox", name, "error", err.Error())
+			}
 			return nil, nil
 		}
 		// The pod is ready for Kubernetes, but warren cannot use it. The
@@ -1865,7 +1894,7 @@ func (m *Manager) target(ctx context.Context, pod *corev1.Pod) (backend.Target, 
 			return backend.Target{}, errBadKey
 		}
 		if err != nil {
-			return backend.Target{}, err
+			return backend.Target{}, fmt.Errorf("%w: %w", errSecretRead, err)
 		}
 		for _, o := range secret.OwnerReferences {
 			if o.Kind == "Pod" && o.UID != pod.UID {
