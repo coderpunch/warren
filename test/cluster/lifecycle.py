@@ -34,8 +34,8 @@ check("cold start: tool list comes immediately and is complete", s == 200 and dt
 # (internal/proxy). The client waits longer, thus the reply comes from
 # warren. A cold start with Kata and a new volume can take more than 10
 # seconds.
-s, _, b = call("GET", "/files/cwd", timeout=common.seconds(60))
-check("cold start: short-deadline call gives 200 or 503 with Retry-After", s in (200, 503), s)
+s, h, b = call("GET", "/files/cwd", timeout=common.seconds(60))
+check("cold start: short-deadline call gives 200 or 503 with Retry-After", s == 200 or (s == 503 and "Retry-After" in h), s)
 t1 = time.time()
 s, out = run("echo cold-$((6*7))")
 cold = time.time() - t0
