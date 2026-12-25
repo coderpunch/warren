@@ -1117,6 +1117,29 @@ func TestRT13PolicyFile(t *testing.T) {
 			t.Errorf("%s with the names in quotation marks: policy.Parse: %v", place, err)
 		}
 	}
+	// The same applies to the other maps whose names the administrator
+	// selects. A change of the name of a network profile can also replace a
+	// different profile.
+	for _, tc := range []struct{ want, format, name, quoted string }{
+		{"The networkProfiles map of policies.templates has a profile with the name", "policies: {templates: {enabled: true, networkProfiles: {internet: {egress: internet}, %s: {egress: none}}}, policies: [{id: a, name: A, scope: user}]}", `off`, `"off"`},
+		{"The nodeSelector map of policies.defaults has a label with the name", "policies: {defaults: {nodeSelector: {%s: \"1\"}}, policies: [{id: a, name: A, scope: user}]}", `on`, `"on"`},
+		{"The nodeSelector map of the policy a has a label with the name", "policies: {policies: [{id: a, name: A, scope: user, nodeSelector: {%s: \"1\"}}]}", `on`, `"on"`},
+		{"The podLabels map of the policy a has a label with the name", "policies: {policies: [{id: a, name: A, scope: user, network: {egress: none, allow: [{namespace: b, podLabels: {%s: \"1\"}}]}}]}", `y`, `"y"`},
+		{"The podLabels map of the network profile c has a label with the name", "policies: {templates: {enabled: true, networkProfiles: {internet: {egress: internet}, c: {egress: none, allow: [{namespace: b, podLabels: {%s: \"1\"}}]}}}, policies: [{id: a, name: A, scope: user}]}", `y`, `"y"`},
+	} {
+		_, errText, ok := render(t, chartDir, args(file(minimal), values(t, fmt.Sprintf(tc.format, tc.name)))...)
+		if ok || !strings.Contains(errText, tc.want) || !strings.Contains(errText, "quotation marks") {
+			t.Errorf("the name %s: rendered = %v, error text %q, want the text %q", tc.name, ok, errText, tc.want)
+		}
+		docs := mustRender(t, args(file(minimal), values(t, fmt.Sprintf(tc.format, tc.quoted)))...)
+		content := object[corev1.ConfigMap](t, docs, "ConfigMap", "warren-policies").Data["policies.yaml"]
+		if !strings.Contains(content, tc.quoted+":") {
+			t.Errorf("the name %s in quotation marks is not in the policy file:\n%s", tc.quoted, content)
+		}
+		if _, err := policy.Parse([]byte(content)); err != nil {
+			t.Errorf("the name %s in quotation marks: policy.Parse: %v", tc.quoted, err)
+		}
+	}
 	// The chart does not use the value policies with a ConfigMap of the
 	// administrator.
 	mustRender(t, args(file(minimal), values(t, "policies: {defaults: {env: "+names+"}}\nexistingPolicyConfigMap: own"))...)
