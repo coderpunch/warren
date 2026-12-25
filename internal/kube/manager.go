@@ -475,7 +475,14 @@ func New(cfg Config) (*Manager, error) {
 	m.informer = m.factory.Core().V1().Pods().Informer()
 	if _, err := m.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) { m.podChanged(obj, false) },
-		UpdateFunc: func(_, obj any) {
+		UpdateFunc: func(old, obj any) {
+			// After a gap in the watch, one event can replace a pod with
+			// a new pod of the same name. No delete event comes for the
+			// old pod.
+			before, ok := old.(*corev1.Pod)
+			if after, isPod := obj.(*corev1.Pod); ok && isPod && before.UID != after.UID {
+				m.podChanged(old, true)
+			}
 			m.podChanged(obj, false)
 			m.nodeChanged(obj)
 		},

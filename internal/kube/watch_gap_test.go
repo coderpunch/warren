@@ -129,3 +129,43 @@ func TestPodThatWarrenNeverSaw(t *testing.T) {
 		t.Errorf("the volume of the first chat stays after its retention time: %v", v.Annotations)
 	}
 }
+
+// After a gap in the pod watch, one event can replace a pod with a new pod
+// of the same name. The leases on the old pod must get the notice, and the
+// records of the old pod must go away.
+func TestReplacedPodGivesTheNotice(t *testing.T) {
+	e := newTestEnv(t, nil)
+	g := newWatchGap(e, e.m.cfg)
+	req := userRef("alice")
+	name := req.Ref.Name()
+	res := e.acquireAsync(context.Background(), g.m, req)
+	waitFor(t, "pod in the cache", func() bool { return e.m.pod(name) != nil })
+	e.makeReady(name)
+	r := <-res
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	defer r.lease.Release()
+	old := g.m.pod(name).UID
+
+	g.begin()
+	pods := e.client.CoreV1().Pods(testNamespace)
+	if err := pods.Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := e.m.buildPod(name, name+"-00000000", req, e.policy(req))
+	if _, err := pods.Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if isDone(r.lease) {
+		t.Fatal("the lease got the notice before the new list")
+	}
+	g.end()
+	waitFor(t, "new pod in the cache", func() bool { p := g.m.pod(name); return p != nil && p.UID != old })
+	waitDone(t, r.lease, causeDefault)
+	g.m.mu.Lock()
+	defer g.m.mu.Unlock()
+	if st := g.m.sandboxes[name]; st == nil || st.keyUID == old || st.verified == old || st.deleting == old {
+		t.Errorf("state = %+v, want no record of the old pod", st)
+	}
+}
