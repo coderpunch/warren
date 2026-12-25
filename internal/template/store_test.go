@@ -15,10 +15,13 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
@@ -656,6 +659,86 @@ func TestStoreMarkDeleting(t *testing.T) {
 	}
 	if err := e.store.MarkDeleting(ctx, idOther); !errors.Is(err, ErrNotFound) {
 		t.Errorf("MarkDeleting of an ID with no ConfigMap: %v, want ErrNotFound", err)
+	}
+}
+
+// contextClient is a client whose reads of a ConfigMap fail when the context
+// of the call ended. The simulated cluster of client-go ignores the context.
+type contextClient struct{ kubernetes.Interface }
+
+type contextCore struct{ typedcorev1.CoreV1Interface }
+
+type contextConfigMaps struct {
+	typedcorev1.ConfigMapInterface
+}
+
+func (c contextClient) CoreV1() typedcorev1.CoreV1Interface {
+	return contextCore{c.Interface.CoreV1()}
+}
+
+func (c contextCore) ConfigMaps(namespace string) typedcorev1.ConfigMapInterface {
+	return contextConfigMaps{c.CoreV1Interface.ConfigMaps(namespace)}
+}
+
+func (c contextConfigMaps) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.ConfigMap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.ConfigMapInterface.Get(ctx, name, o)
+}
+
+// The API server stores the annotation, but the reply is an error. The store
+// reads the ConfigMap again. Only the annotation of this call is a success.
+// The read does not depend on the context of the request.
+func TestStoreMarkDeletingAfterALostReply(t *testing.T) {
+	const other = "2025-12-31T10:00:00Z"
+	lost := apierrors.NewTimeoutError("the reply is lost", 1)
+	for name, c := range map[string]struct {
+		// write changes the stored object. Nil stores nothing.
+		write  func(stored, sent *corev1.ConfigMap)
+		want   error
+		status policy.Status
+	}{
+		"stored":     {func(stored, sent *corev1.ConfigMap) { stored.Annotations = sent.Annotations }, nil, policy.StatusDeleting},
+		"not stored": {nil, lost, policy.StatusUsable},
+		"a different call wrote the annotation": {func(stored, _ *corev1.ConfigMap) {
+			stored.Annotations = map[string]string{AnnotationDeleting: other}
+		}, ErrDeleting, policy.StatusUsable},
+		"a new object with the same name": {func(stored, sent *corev1.ConfigMap) {
+			stored.UID, stored.Annotations = "uid-new", sent.Annotations
+		}, lost, policy.StatusUsable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newStoreEnv(t, rulesOf(t, testRules))
+			e.store.client = contextClient{e.client}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if _, err := e.store.Create(ctx, testID, valid()); err != nil {
+				t.Fatal(err)
+			}
+			e.client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if c.write != nil {
+					cm := e.stored(testID)
+					c.write(cm, action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap))
+					if err := e.server.Store(cm); err != nil {
+						t.Error(err)
+					}
+				}
+				// The client went away: the request has no more time.
+				cancel()
+				return true, nil, lost
+			})
+			if err := e.store.MarkDeleting(ctx, testID); !errors.Is(err, c.want) {
+				t.Errorf("MarkDeleting: %v, want %v", err, c.want)
+			}
+			got, _ := e.store.Get(testID)
+			if got.Status != c.status {
+				t.Errorf("status %d, want %d", got.Status, c.status)
+			}
+			if _, ok := e.store.Deleting()[testID]; ok != (c.status == policy.StatusDeleting) {
+				t.Errorf("Deleting has the template: %t", ok)
+			}
+		})
 	}
 }
 

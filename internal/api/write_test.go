@@ -715,6 +715,27 @@ func TestDeleteTemplateThatKubernetesRefuses(t *testing.T) {
 	}
 }
 
+// Kubernetes stores the annotation of a delete call, but the reply is an
+// error. The delete starts, thus the reply must not tell the person that
+// nothing changed, and the log must have the audit record.
+func TestDeleteTemplateAfterALostReply(t *testing.T) {
+	e := newWriteEnv(t, "10", true)
+	e.client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		if err := e.server.Store(cm); err != nil {
+			t.Error(err)
+		}
+		return true, nil, apierrors.NewTimeoutError("the reply is lost", 1)
+	})
+	rec, out := e.call("DELETE", templatesPath+"/"+idUsable, "")
+	if rec.Code != 200 || out["deleted"] != true {
+		t.Errorf("delete: %d %s, want 200", rec.Code, rec.Body)
+	}
+	if n := len(e.records("template delete started")); n != 1 {
+		t.Errorf("%d records template delete started, want 1", n)
+	}
+}
+
 // Two delete calls for the same template at the same time: the two read
 // the cache before the annotation, and only the call that writes the
 // annotation writes the record "template delete started"

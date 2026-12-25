@@ -44,6 +44,10 @@ const maxErrorText = 256
 // in the list shown.
 const maxShown = 16
 
+// checkTimeout is the maximum time of the read that examines whether a
+// failed write of the annotation AnnotationDeleting is in Kubernetes.
+const checkTimeout = 5 * time.Second
+
 // StoreConfig configures a Store.
 type StoreConfig struct {
 	Client kubernetes.Interface
@@ -527,7 +531,8 @@ func (s *Store) update(ctx context.Context, id string, cm *corev1.ConfigMap) (En
 // this call (step 1 of section 5.4). For a template that has the
 // annotation, it writes nothing and returns ErrDeleting. For a conflict of
 // the resource version, it reads the ConfigMap from Kubernetes again and
-// tries one more time.
+// tries one more time. For a different error of the write, it examines
+// whether Kubernetes stored the annotation.
 func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 	cm := s.current(id)
 	if cm == nil {
@@ -542,6 +547,9 @@ func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 		}
 		cm.Annotations[AnnotationDeleting] = s.now().UTC().Format(time.RFC3339)
 		_, err := s.update(ctx, id, cm)
+		if err != nil && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrNotFound) {
+			return s.examineMark(ctx, id, cm, err)
+		}
 		if !errors.Is(err, ErrConflict) || attempt > 0 {
 			return err
 		}
@@ -552,6 +560,30 @@ func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 			return err
 		}
 	}
+}
+
+// examineMark examines a write of the annotation AnnotationDeleting that
+// returned the error cause. Kubernetes can store a write and answer with an
+// error, for example a timeout. The delete then starts, thus the caller
+// must not report that nothing changed. sent is the object of the write.
+// The read does not depend on the context of the request: a request that
+// ended can be the cause of the error.
+func (s *Store) examineMark(ctx context.Context, id string, sent *corev1.ConfigMap, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkTimeout)
+	defer cancel()
+	cm, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(ctx, sent.Name, metav1.GetOptions{})
+	if err != nil || cm.UID != sent.UID {
+		return cause
+	}
+	switch mark, ok := cm.Annotations[AnnotationDeleting]; {
+	case !ok:
+		return cause
+	case mark != sent.Annotations[AnnotationDeleting]:
+		// A different call wrote the annotation.
+		return ErrDeleting
+	}
+	s.wrote(id, sent.ResourceVersion, cm)
+	return nil
 }
 
 // Remove deletes the ConfigMap of an ID, with the UID of the object in the

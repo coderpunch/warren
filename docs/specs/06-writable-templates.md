@@ -352,6 +352,7 @@ Warren examines the conditions in the sequence of the table.
 | No template has the ID | 404 |
 | Kubernetes reports in step 1 that the ConfigMap does not exist: at the write, or at the second read after a conflict of the resource version. It went away after warren read the cache. | 404, with the text "Template not found" |
 | Kubernetes refuses the write of step 1 for a different cause | 502, with a fixed text. For a conflict of the resource version, warren reads the ConfigMap again from the API server, and not from the cache: the cache can have the old version. Then it tries one more time. If that read finds the annotation, warren writes nothing, and the call continues as a second delete call. A second conflict gets the status 502. |
+| The write of step 1 gives an error, but Kubernetes stored the annotation, for example after a timeout. Warren reads the ConfigMap again to examine this (`MarkDeleting`, section 7.2). | The call continues with step 2. |
 | Step 2 is complete in 60 seconds: no pod and no volume has the label, and no start is in progress | 200 with `{"id": ..., "deleted": true}` |
 | Step 2 is not complete after 60 seconds | 200 with `{"id": ..., "deleted": false, "pending": true}` |
 
@@ -720,14 +721,14 @@ Methods of `Store`:
 | `Get(id) (Entry, bool)`, `List() []Entry` | Read the cache. `List` gives each entry, in each status, in the order of the IDs. |
 | `Create(ctx, id, d Data) (Entry, error)` | Makes the ConfigMap. The error `ErrExists` means that Kubernetes has a ConfigMap with the name. |
 | `Update(ctx, id, version string, d Data) (Entry, error)` | Writes new data with the resource version that the caller read. The error `ErrConflict` means that the object changed. The error `ErrNotFound` means that the cache or Kubernetes has no ConfigMap for the ID. |
-| `MarkDeleting(ctx, id) error` | Writes the annotation of step 1 of section 5.4. For a template that has the annotation, it writes nothing and returns the error `ErrDeleting`. The handler then writes no record `template delete started` (section 7.7). For a conflict of the resource version, it reads the ConfigMap from the API server again, and tries one more time. The cache can have the old version for the time of one watch event. The ConfigMap of the second read can have the annotation: then the store writes nothing and returns `ErrDeleting`. The error `ErrNotFound` means that the cache or Kubernetes has no ConfigMap for the ID. |
+| `MarkDeleting(ctx, id) error` | Writes the annotation of step 1 of section 5.4. For a template that has the annotation, it writes nothing and returns the error `ErrDeleting`. The handler then writes no record `template delete started` (section 7.7). For a conflict of the resource version, it reads the ConfigMap from the API server again, and tries one more time. The cache can have the old version for the time of one watch event. The ConfigMap of the second read can have the annotation: then the store writes nothing and returns `ErrDeleting`. For a different error of the write, Kubernetes can have the annotation. The store then reads the ConfigMap from the API server for a maximum of 5 seconds, also when the request ended. With the same UID and the annotation of this call, the write is a success. With the annotation of a different call, the store returns `ErrDeleting`. If not, it returns the error of the write. The error `ErrNotFound` means that the cache or Kubernetes has no ConfigMap for the ID. |
 | `Deleting() map[string]time.Time` | The IDs of the templates in deletion. The value is the time of section 7.1 for the ID. |
 | `Remove(ctx, id) error` | Deletes the ConfigMap, with the UID of the object in the cache. The status "not found" is a success. For a different UID, it returns `ErrConflict`. The reaper then writes a warning and tries again at the next run. |
 | `SetRules(r Rules)` | Gives the store new template rules. The store makes each entry again. |
 
 Rules for the store:
 
-- `Get`, `List`, and `Deleting` read only the cache (R8). The second read of `MarkDeleting` after a conflict is a read from the API server, and not from the cache. It is a part of a write call, and not a read call (R8).
+- `Get`, `List`, and `Deleting` read only the cache (R8). The second read of `MarkDeleting` after a conflict or a different error is a read from the API server, and not from the cache. It is a part of a write call, and not a read call (R8).
 - The store keeps the result of `Rules.Policy` in the entry. It makes the result again when the informer gives a changed object, and when `SetRules` gets new rules. Thus a lookup for a request or for the reaper is a read of memory.
 - `watchPolicies` in `cmd/warren/main.go` calls `Source.SetRules` after each read of a changed file, unless the switch is different (section 4.1). `Source.SetRules` calls `Store.SetRules` (section 7.3).
 - This is how a template becomes blocked after an administrator made a limit smaller (R5).
