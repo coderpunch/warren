@@ -228,7 +228,7 @@ func TestShortLifetimeWarningForTemplateBase(t *testing.T) {
 }
 
 // noObjects is the sandbox data of a cluster with no object. The make call
-// and the change call use only Synced and TemplateObjects. A call of a
+// and the change call use only Synced, TemplateObjects, and ObjectsWithID. A call of a
 // different method fails the test with a panic.
 type noObjects struct{ instances }
 
@@ -238,6 +238,7 @@ type instances = api.Instances
 
 func (noObjects) Synced() bool                           { return true }
 func (noObjects) TemplateObjects(string) (int, int, int) { return 0, 0, 0 }
+func (noObjects) ObjectsWithID(string) (int, int, int)   { return 0, 0, 0 }
 
 // conflictID is a template ID that a file policy can also have.
 const conflictID = "0b0e2f4c-3a59-4c1e-9a3e-1c2d3e4f5a6b"

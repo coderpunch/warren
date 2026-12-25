@@ -14,6 +14,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/policy"
 )
 
 // watchGap controls the pod watch of one manager.
@@ -176,29 +177,31 @@ func TestReplacedPodGivesTheNotice(t *testing.T) {
 // same request again and again with no pause.
 func TestStopOfAGonePodHasAPause(t *testing.T) {
 	const wait = 2500 * time.Millisecond
-	request := chatKeptRef("alice", "c1")
-	name := request.Ref.Name()
+	request, ofTemplate := chatKeptRef("alice", "c1"), templateRef("tpl-gap", "alice")
 	for _, tc := range []struct {
 		name    string
+		request backend.Request
 		prepare func(e *testEnv)
 		operate func(ctx context.Context, m *Manager)
 	}{
-		{"stop", nil, func(ctx context.Context, m *Manager) { _ = m.Stop(ctx, request.Ref) }},
-		{"restart", nil, func(ctx context.Context, m *Manager) { _ = m.Restart(ctx, request) }},
-		{"reset", nil, func(ctx context.Context, m *Manager) { _ = m.Reset(ctx, request.Ref) }},
-		{"request for a failed pod", func(e *testEnv) { e.failPod(name) },
+		{"stop", request, nil, func(ctx context.Context, m *Manager) { _ = m.Stop(ctx, request.Ref) }},
+		{"restart", request, nil, func(ctx context.Context, m *Manager) { _ = m.Restart(ctx, request) }},
+		{"reset", request, nil, func(ctx context.Context, m *Manager) { _ = m.Reset(ctx, request.Ref) }},
+		{"request for a failed pod", request, func(e *testEnv) { e.failPod(request.Ref.Name()) },
 			func(ctx context.Context, m *Manager) { _, _ = m.Acquire(ctx, request) }},
-		{"delete of a template", nil, func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "chat-kept") }},
+		{"delete of a template", ofTemplate, nil, func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "tpl-gap") }},
 		// The pod has the annotation, thus the delete request gets the status
 		// "not found".
-		{"delete of a template with a decided stop", func(e *testEnv) { e.markPod(e.m, name, "template_deleted") },
-			func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "chat-kept") }},
+		{"delete of a template with a decided stop", ofTemplate, func(e *testEnv) { e.markPod(e.m, ofTemplate.Ref.Name(), "template_deleted") },
+			func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "tpl-gap") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			e := newTestEnv(t, nil)
+			e, tp := templateEnv(t, nil)
+			tp.set("tpl-gap", userTemplate(t, "{id: x, name: X, scope: user}"), policy.StatusUsable)
 			g := newWatchGap(e, e.m.cfg)
-			e.acquire(request).Release()
+			name := tc.request.Ref.Name()
+			e.acquire(tc.request).Release()
 			if tc.prepare != nil {
 				tc.prepare(e)
 			}

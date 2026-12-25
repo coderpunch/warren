@@ -446,6 +446,37 @@ func TestCreateTemplateAfterTheObjectsAreGone(t *testing.T) {
 	}
 }
 
+// The objects of a file policy that has or had the ID: the make call counts
+// them, and the change of the scope does not (section 7.3).
+func TestObjectsOfAFilePolicyWithTheID(t *testing.T) {
+	e := newWriteEnv(t, "10", true)
+	e.inst.fileObjects = map[string][3]int{idNew: {0, 1, 0}, idUsable: {1, 1, 0}}
+	rec, out := e.call("POST", templatesPath, makeBody(idNew, validData))
+	expect(t, "make", rec, out, 409, "", template.TextObjects)
+	if e.stored(idNew) != nil {
+		t.Error("the refused call made a ConfigMap")
+	}
+	if rec, _ := e.call("PATCH", templatesPath+"/"+idUsable, `{"scope": "chat"}`); rec.Code != 200 {
+		t.Errorf("change of the scope: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// The management API gives the source of the policy to the backend.
+func TestOperationsHaveTheSource(t *testing.T) {
+	e := newWriteEnv(t, "10", true)
+	for i, c := range []struct {
+		id   string
+		want bool
+	}{{idUsable, true}, {idFile, false}, {"personal", false}} {
+		if rec, _ := e.call("POST", templatesPath+"/"+c.id+"/reset", `{"user_id": "alice"}`); rec.Code != 200 {
+			t.Fatalf("%s: reset = %d %s", c.id, rec.Code, rec.Body)
+		}
+		if got := e.inst.requests[i].Ref; got.TemplateID != c.id || got.UserTemplate != c.want {
+			t.Errorf("%s: ref %+v, want UserTemplate %v", c.id, got, c.want)
+		}
+	}
+}
+
 // Each row of the table of the change call (section 5.3).
 func TestChangeTemplateRefusals(t *testing.T) {
 	big := `{"env": {"A": "` + strings.Repeat("a", maxTemplateBody) + `"}}`

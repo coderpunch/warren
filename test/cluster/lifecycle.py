@@ -46,7 +46,7 @@ p = pods()
 check("one pod for alice", len(p) == 1, len(p))
 pod = p[0]
 labels, ann = pod["metadata"]["labels"], pod["metadata"]["annotations"]
-check("pod labels", labels.get("app.kubernetes.io/managed-by") == "warren" and labels.get("warren.coderpunch.io/template") == "personal" and labels.get("warren.coderpunch.io/scope") == "user", labels)
+check("pod labels", labels.get("app.kubernetes.io/managed-by") == "warren" and labels.get("warren.coderpunch.io/template") == "personal" and labels.get("warren.coderpunch.io/source") == "file" and labels.get("warren.coderpunch.io/scope") == "user", labels)
 check("pod annotations", ann.get("warren.coderpunch.io/context-id") == "user:alice" and ann.get("warren.coderpunch.io/created-by") == "alice", ann)
 check("no service account token in the pod", pod["spec"].get("automountServiceAccountToken") is False)
 secname = [e for e in pod["spec"]["containers"][0]["env"] if e["name"] == "OPEN_TERMINAL_API_KEY"][0]["valueFrom"]["secretKeyRef"]["name"]

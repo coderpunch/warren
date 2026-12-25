@@ -24,6 +24,7 @@ import (
 	"github.com/coderpunch/warren/internal/kubetest"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
+	"github.com/coderpunch/warren/internal/template"
 )
 
 const testNamespace = "sandboxes"
@@ -263,9 +264,24 @@ func (e *testEnv) policy(req backend.Request) policy.Policy {
 	return p
 }
 
+// userTemplateID reports whether an ID is the ID of a user template in the
+// tests: it starts with "tpl", or it has the form of a UUID. Refer to fileRef
+// for a file policy with such an ID.
+func userTemplateID(id string) bool {
+	return strings.HasPrefix(id, "tpl") || template.ValidID(id)
+}
+
 // templateRef returns a request for a user-scope template.
-func templateRef(template, user string) backend.Request {
-	return backend.Request{Ref: scope.Ref{TemplateID: template, Kind: scope.KindUser, Value: user}, UserID: user}
+func templateRef(id, user string) backend.Request {
+	return backend.Request{Ref: scope.Ref{TemplateID: id, Kind: scope.KindUser, Value: user,
+		UserTemplate: userTemplateID(id)}, UserID: user}
+}
+
+// fileRef is templateRef for a file policy, with each ID.
+func fileRef(id, user string) backend.Request {
+	req := templateRef(id, user)
+	req.Ref.UserTemplate = false
+	return req
 }
 
 func userRef(user string) backend.Request {
@@ -390,7 +406,7 @@ func TestAcquireStartsASandbox(t *testing.T) {
 	}
 	pod := pods[0]
 	wantLabels := map[string]string{
-		LabelManagedBy: "warren", LabelTemplate: "personal", LabelScope: "user", LabelOwner: ownerDigest("alice"),
+		LabelManagedBy: "warren", LabelTemplate: "personal", LabelSource: SourceFile, LabelScope: "user", LabelOwner: ownerDigest("alice"),
 	}
 	for k, v := range wantLabels {
 		if pod.Labels[k] != v {

@@ -82,7 +82,7 @@ func logRecords(t *testing.T, logs *syncBuffer, msg string) []map[string]any {
 // test makes directly.
 func templateObject(name, template, scope string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: map[string]string{
-		LabelManagedBy: ManagedByValue, LabelTemplate: template, LabelScope: scope,
+		LabelManagedBy: ManagedByValue, LabelTemplate: template, LabelSource: SourceTemplate, LabelScope: scope,
 	}}
 }
 
@@ -140,10 +140,12 @@ func (e *testEnv) templateObjectNames(id string) []string {
 	return templateLabelled(id, pods, volumes)
 }
 
-// TemplateObjects counts the pods and the volumes with the template label,
-// also in deletion and with the label of a different scope, and the starts
+// TemplateObjects counts the pods and the volumes with the template label and
+// the source of a user template, also in deletion and with the label of a different scope, and the starts
 // in progress. A start whose pod did not come for createStale does not
-// count (docs/specs/06-writable-templates.md, section 7.7).
+// count (docs/specs/06-writable-templates.md, section 7.7). ObjectsWithID also
+// counts the objects of a file policy. An object with no source label, or with
+// a value that warren does not know, is an object of a file policy.
 func TestTemplateObjects(t *testing.T) {
 	e, _ := templateEnv(t, nil)
 	e.makeTemplatePod("p1", "tpl-x", "user", false)
@@ -153,12 +155,28 @@ func TestTemplateObjects(t *testing.T) {
 	e.makeTemplateVolume("v2", "tpl-other", "user")
 	e.m.mu.Lock()
 	st := e.m.stateLocked("s1")
-	st.template, st.starting = "tpl-x", true
+	st.template, st.userTemplate, st.starting = "tpl-x", true, true
 	stale := e.m.stateLocked("s2")
-	stale.template, stale.creating, stale.createStart = "tpl-x", true, e.clock.Now().Add(-createStale)
+	stale.template, stale.userTemplate, stale.creating, stale.createStart = "tpl-x", true, true, e.clock.Now().Add(-createStale)
 	other := e.m.stateLocked("s3")
-	other.template, other.starting = "tpl-other", true
+	other.template, other.userTemplate, other.starting = "tpl-other", true, true
+	file := e.m.stateLocked("s4")
+	file.template, file.starting = "tpl-x", true
 	e.m.mu.Unlock()
+	for name, source := range map[string]string{"f1": SourceFile, "f2": "", "f3": "Template"} {
+		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: templateObject(name, "tpl-x", "user")}
+		pvc.Labels[LabelSource] = source
+		if source == "" {
+			delete(pvc.Labels, LabelSource)
+		}
+		if _, err := e.client.CoreV1().PersistentVolumeClaims(testNamespace).Create(context.Background(), pvc, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "volume "+name+" in the cache", func() bool { return e.m.volume(name) != nil })
+	}
+	if pods, volumes, starts := e.m.ObjectsWithID("tpl-x"); pods != 2 || volumes != 4 || starts != 2 {
+		t.Errorf("ObjectsWithID = %d, %d, %d; want 2, 4, 2", pods, volumes, starts)
+	}
 	if pods, volumes, starts := e.m.TemplateObjects("tpl-x"); pods != 2 || volumes != 1 || starts != 1 {
 		t.Errorf("TemplateObjects = %d, %d, %d; want 2, 1, 1", pods, volumes, starts)
 	}
@@ -166,7 +184,7 @@ func TestTemplateObjects(t *testing.T) {
 		t.Errorf("TemplateObjects of the empty ID = %d, %d, %d", pods, volumes, starts)
 	}
 	e.m.mu.Lock()
-	st.starting, other.starting, stale.creating = false, false, false
+	st.starting, other.starting, file.starting, stale.creating = false, false, false, false
 	e.m.mu.Unlock()
 }
 
@@ -303,7 +321,7 @@ func TestReaperDeletesTheConfigMapAfterTheHoldTime(t *testing.T) {
 	var hidden atomic.Bool
 	hidden.Store(true)
 	e.client.PrependReactor("list", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		if !hidden.Load() || a.(k8stesting.ListAction).GetListRestrictions().Labels.String() != LabelTemplate+"=tpl-d" {
+		if !hidden.Load() || a.(k8stesting.ListAction).GetListRestrictions().Labels.String() != LabelSource+"="+SourceTemplate+","+LabelTemplate+"=tpl-d" {
 			return false, nil, nil
 		}
 		return true, &corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{{ObjectMeta: templateObject("hidden", "tpl-d", "user")}}}, nil
@@ -475,9 +493,7 @@ func TestTemplateDeleteOfAFilePolicyID(t *testing.T) {
 	if got := ft.removals(); len(got) != 0 {
 		t.Errorf("removals = %v", got)
 	}
-	const text = "a user template in deletion has the ID of a policy of the file. Warren does not delete the sandboxes and the volumes of the policy. " +
-		"Change the ID of the policy, or delete the ConfigMap of the user template."
-	if r := logRecords(t, logs, text); len(r) != 1 || r[0]["template"] != "kept-forever" || r[0]["level"] != "ERROR" {
+	if r := logRecords(t, logs, deleteConflictRecord); len(r) != 1 || r[0]["template"] != "kept-forever" || r[0]["level"] != "ERROR" {
 		t.Errorf("records: %v", r)
 	}
 }

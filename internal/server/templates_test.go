@@ -168,6 +168,23 @@ func TestBlockedTemplateThroughTheProxy(t *testing.T) {
 	}
 }
 
+// The proxy gives the source of the policy to the backend
+// (docs/specs/06-writable-templates.md, section 7.3).
+func TestProxyGivesTheSource(t *testing.T) {
+	e, _, _ := templateEnv(t)
+	templateRequest(e, "/files/cwd", "bob", tplBlocked)
+	templateRequest(e, "/files/cwd", "alice", "personal")
+	e.resolver.mu.Lock()
+	defer e.resolver.mu.Unlock()
+	got := map[string]bool{}
+	for _, req := range e.resolver.calls {
+		got[req.Ref.TemplateID] = req.Ref.UserTemplate
+	}
+	if len(got) != 2 || !got[tplBlocked] || got["personal"] {
+		t.Errorf("UserTemplate of the requests = %v", got)
+	}
+}
+
 // The states of section 7.3 of the specification in the proxy: a held
 // template and a template cache that is not complete give the status 503
 // and the close code 1013, with the texts of section 5.6. A template in

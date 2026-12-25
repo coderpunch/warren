@@ -130,6 +130,13 @@ type Ref struct {
 	// Value is the user ID, chat ID, or model ID. It is empty for the
 	// shared scope.
 	Value string
+	// UserTemplate is true when a user template gives the sandbox, and
+	// false when a file policy gives it. The value comes from the policy
+	// that permitted the request. It is not a part of the name: a user
+	// template can get the ID of a file policy that is gone, and it must
+	// then not use the objects of that policy
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	UserTemplate bool
 }
 
 // ContextID returns the context ID in the form that Open WebUI reads:

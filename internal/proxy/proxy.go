@@ -268,6 +268,8 @@ func (p *Proxy) resolveRoute(id scope.Identity, sessionID string) (route, *route
 	default:
 		return route{}, &routeError{status: http.StatusBadRequest, close: closeBad, detail: capitalize(err.Error())}
 	}
+	// The backend compares the source with the policy at the start.
+	ref.UserTemplate = pol.UserTemplate
 	// Open WebUI selects the users of a terminal with its access grants. A
 	// policy can also have a list of users. This is a second protection.
 	if !pol.Allows(id.UserID) {

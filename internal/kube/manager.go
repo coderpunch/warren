@@ -220,8 +220,10 @@ type state struct {
 	// counts for the volume limit of the user (refer to unbounded).
 	volumePending bool
 	volumeCounts  bool
-	// template is the template ID of the last start request.
-	template string
+	// template is the template ID of the last start request. userTemplate is
+	// true when a user template gave the policy of that start.
+	template     string
+	userTemplate bool
 	// unschedulable is the UID of the pod for which warren wrote a log
 	// record, because Kubernetes found no node for it. stuck is the UID of
 	// the pod for which warren wrote a log record, because the pod stays
@@ -272,6 +274,11 @@ type Manager struct {
 	// the sandbox (docs/specs/07-kata-microvm.md, section 5.3). It is not in
 	// the state, because the state goes away with a pod.
 	startFailures map[string]startFailure
+	// fileObjects has, for each sandbox name, the time of the last log
+	// record about a request of a user template for a sandbox of a file
+	// policy (refer to refuseFileObject). It is not in the state, because a
+	// refused request keeps no state.
+	fileObjects map[string]time.Time
 	// volumesReported is the policy time for which warren wrote the log
 	// record about the volumes.
 	volumesReported time.Time
@@ -459,6 +466,7 @@ func New(cfg Config) (*Manager, error) {
 		wake:          make(chan struct{}),
 		badKeys:       map[string]badKey{},
 		startFailures: map[string]startFailure{},
+		fileObjects:   map[string]time.Time{},
 		kick:          make(chan struct{}, 1),
 		resetQueued:   map[string]bool{},
 		resetWake:     make(chan struct{}, 1),
@@ -987,6 +995,9 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// The cache has only the pods of warren. This check is a second
 		// protection.
 		return nil, fmt.Errorf("a pod with the name %s exists, and warren did not make it", name)
+	case templateMade(pod.Labels) != req.Ref.UserTemplate:
+		// This case comes before each case that uses or stops the pod.
+		return nil, m.otherPod(ctx, pod, req.Ref)
 	case pod.DeletionTimestamp != nil || deleting || stopDecided(pod):
 		// A pod that a warren process decided to stop gets no new lease.
 		// The caller waits, as for a pod in deletion.
@@ -1285,8 +1296,8 @@ const createStale = 20 * time.Second
 func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) error {
 	name := req.Ref.Name()
 	owner := ownerDigest(req.UserID)
-	pol, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
-	if err := refusal(req.Ref.TemplateID, pol, status); err != nil {
+	pol, err := m.requestPolicy(req.Ref)
+	if err != nil {
 		m.countRefusal(err)
 		return err
 	}
@@ -1295,6 +1306,12 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	// needs the proof of the runtime class of the policy.
 	if !m.readyFor(pol.RuntimeClassName) {
 		return backend.ErrNotReady
+	}
+	// This check comes before the limits: the user cannot correct the cause
+	// with the end of a different sandbox. ensureVolume examines the volume
+	// of the API server.
+	if err := m.refuseFileVolume(req.Ref); err != nil {
+		return err
 	}
 
 	m.mu.Lock()
@@ -1375,7 +1392,7 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	}
 	st.volumePending = newVolume
 	st.volumeCounts = unbounded(req.Ref.Kind, pol.UserTemplate)
-	st.template = req.Ref.TemplateID
+	st.template, st.userTemplate = req.Ref.TemplateID, pol.UserTemplate
 	st.starting = true
 	st.creating = true
 	st.createStart = m.now()
@@ -1419,6 +1436,12 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 			// The second read of the policy in createObjects refused
 			// the start.
 			m.cfg.Metrics.Create("rules")
+			done <- err
+			return
+		case errors.Is(err, backend.ErrStartFailed):
+			// The volume is of a file policy, and the start is of a user
+			// template. refuseFileObject wrote the log record.
+			m.cfg.Metrics.Create("error")
 			done <- err
 			return
 		case err != nil:
@@ -1516,11 +1539,16 @@ func (m *Manager) countRefusal(err error) {
 // with Lookup. It returns backend.ErrNotReady when warren is not ready for
 // the runtime class of that policy (docs/specs/07-kata-microvm.md, section
 // 5.2.5). For a template ID with no policy, the check is Ready, as before
-// the runtime classes. Then it returns the error of a start for a blocked
-// template, and counts the refusal: a pod that operates continues, and no
-// start is possible.
-func (m *Manager) operationRefusal(id string) error {
+// the runtime classes. It also returns backend.ErrNotReady when the source
+// of the policy changed (refer to requestPolicy). Then it returns the error
+// of a start for a blocked template, and counts the refusal: a pod that
+// operates continues, and no start is possible.
+func (m *Manager) operationRefusal(ref scope.Ref) error {
+	id := ref.TemplateID
 	pol, status := m.cfg.Policies.Lookup(id)
+	if sourceChanged(ref, pol, status) {
+		return backend.ErrNotReady
+	}
 	switch status {
 	case policy.StatusUsable, policy.StatusBlocked, policy.StatusHeld:
 		if !m.readyFor(pol.RuntimeClassName) {
@@ -1551,14 +1579,14 @@ func unbounded(kind scope.Kind, userTemplate bool) bool {
 
 // orphan reports whether an object has no policy at this time: its policy
 // is not in the file, or the policy has a different scope. A sandbox name
-// includes the scope, thus no request can get to such an object.
+// includes the scope, thus no request can get to such an object. pol and
+// status are the result of podPolicy or volumePolicy for the object.
 //
 // An object of a held template, of a template in deletion, or of a template
 // that the template cache does not know at this time is not an orphan: its
 // policy can come back with no change of the object
 // (docs/specs/06-writable-templates.md, section 7.3).
-func (m *Manager) orphan(labels map[string]string) bool {
-	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+func orphan(pol policy.Policy, status policy.Status, labels map[string]string) bool {
 	switch status {
 	case policy.StatusUsable, policy.StatusBlocked:
 		return string(pol.Scope) != labels[LabelScope]
@@ -1568,12 +1596,24 @@ func (m *Manager) orphan(labels map[string]string) bool {
 	return false
 }
 
+// orphanPod is orphan for a pod.
+func (m *Manager) orphanPod(labels map[string]string) bool {
+	pol, status := m.podPolicy(labels)
+	return orphan(pol, status, labels)
+}
+
+// orphanVolume is orphan for a volume.
+func (m *Manager) orphanVolume(labels map[string]string) bool {
+	pol, status := m.volumePolicy(labels)
+	return orphan(pol, status, labels)
+}
+
 // countsForOwner reports whether a volume with these labels counts for the
 // volume limit of its owner. The volume must have a usable or a blocked
 // policy with its scope, and the scope must be unbounded. A volume of a held
 // template or of a template in deletion counts only for the total.
 func (m *Manager) countsForOwner(labels map[string]string) bool {
-	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+	pol, status := m.volumePolicy(labels)
 	if status != policy.StatusUsable && status != policy.StatusBlocked {
 		return false
 	}
@@ -1620,7 +1660,9 @@ func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 
 // ensureVolume makes the volume of a sandbox, if it does not exist. It
 // reports false if the volume is in deletion. The caller must then try
-// again later. If it made the volume, it returns the UID of the volume.
+// again later. If it made the volume, it returns the UID of the volume. For
+// a start of a user template, a volume of a file policy gives
+// backend.ErrStartFailed.
 func (m *Manager) ensureVolume(ctx context.Context, name string, req backend.Request, pol policy.Policy) (bool, types.UID, error) {
 	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	// Read the volume from the API server. The cache can be late, and a
@@ -1649,6 +1691,10 @@ func (m *Manager) ensureVolume(ctx context.Context, name string, req backend.Req
 	}
 	if cur.DeletionTimestamp != nil {
 		return false, "", nil
+	}
+	// This check comes before each write to the volume.
+	if mustRefuse(req.Ref, cur.Labels) {
+		return false, "", m.refuseFileObject(req.Ref, backend.ErrStartFailed)
 	}
 	if cur.Spec.VolumeName == "" && !volumeMatches(cur, pol) {
 		// The volume never got storage, thus it has no data, and Kubernetes
@@ -1781,8 +1827,8 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 	}
 	// readAgain reads the policy of the request again.
 	readAgain := func() error {
-		p, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
-		if err := refusal(req.Ref.TemplateID, p, status); err != nil {
+		p, err := m.requestPolicy(req.Ref)
+		if err != nil {
 			return err
 		}
 		if p.Scope != req.Ref.Kind {
@@ -1815,13 +1861,25 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 			return
 		}
 		pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
-		err := pvcs.Delete(c, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &newVolume}})
+		deleted := false
+		var err error
+		if req.Ref.UserTemplate {
+			// A start of a file policy in a different process can take the
+			// volume at the same time (adoptVolume). It then stays.
+			var cur *corev1.PersistentVolumeClaim
+			if cur, err = pvcs.Get(c, name, metav1.GetOptions{}); err == nil && cur.UID == newVolume && templateMade(cur.Labels) {
+				deleted, err = m.deleteTemplateVolume(c, cur)
+			}
+		} else {
+			err = pvcs.Delete(c, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &newVolume}})
+			deleted = err == nil
+		}
 		switch {
-		case err == nil:
+		case deleted:
 			m.cfg.Metrics.VolumeDelete("start_failed")
 			m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", name, "reason", "start_failed",
 				"user", req.UserID, "template", req.Ref.TemplateID, "context", req.Ref.ContextID())
-		case !apierrors.IsNotFound(err):
+		case err != nil && !apierrors.IsNotFound(err):
 			m.cfg.Logger.Warn("cannot delete the empty volume of a start that failed", "sandbox", name, "error", err.Error())
 		}
 	}
@@ -1870,6 +1928,20 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		return false, fmt.Errorf("make the network policy: %w", err)
 	}
 	policyUID = madePolicy.UID
+
+	// The change of the source of the volume is the last step before the pod.
+	// A start that fails before this step changes no volume of a user
+	// template. A volume that this start made has the correct source.
+	if pol.Persistent() && newVolume == "" && !req.Ref.UserTemplate {
+		ok, err := m.adoptVolume(ctx, name, req, readAgain)
+		if err == nil && !ok {
+			err = errWait
+		}
+		if err != nil {
+			removeStartObjects()
+			return false, err
+		}
+	}
 
 	pod, err := pods.Create(ctx, podSpec, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
@@ -2345,9 +2417,14 @@ func podStatus(pod *corev1.Pod) string {
 	return StatusStarting
 }
 
-// InstanceStatus returns the status of one sandbox.
+// InstanceStatus returns the status of one sandbox. A pod of the other
+// source is not a pod of the sandbox: refer to ownPolicy.
 func (m *Manager) InstanceStatus(ref scope.Ref) string {
-	return podStatus(m.pod(ref.Name()))
+	pod := m.pod(ref.Name())
+	if pod != nil && templateMade(pod.Labels) != ref.UserTemplate {
+		return StatusStopped
+	}
+	return podStatus(pod)
 }
 
 // Instances returns the sandboxes of one template. A sandbox that has a
@@ -2357,7 +2434,7 @@ func (m *Manager) Instances(templateID string) []Instance {
 	seen := map[string]bool{}
 	for _, obj := range m.informer.GetStore().List() {
 		pod := obj.(*corev1.Pod)
-		if pod.Labels[LabelTemplate] != templateID || pod.DeletionTimestamp != nil || m.orphan(pod.Labels) {
+		if pod.Labels[LabelTemplate] != templateID || pod.DeletionTimestamp != nil || m.orphanPod(pod.Labels) {
 			continue
 		}
 		seen[pod.Name] = true
@@ -2372,7 +2449,7 @@ func (m *Manager) Instances(templateID string) []Instance {
 		pvc := obj.(*corev1.PersistentVolumeClaim)
 		// An object of a previous scope of the policy is not in the list.
 		// Open WebUI would send an operation for it to a different sandbox.
-		if pvc.Labels[LabelTemplate] != templateID || pvc.DeletionTimestamp != nil || seen[pvc.Name] || m.orphan(pvc.Labels) {
+		if pvc.Labels[LabelTemplate] != templateID || pvc.DeletionTimestamp != nil || seen[pvc.Name] || m.orphanVolume(pvc.Labels) {
 			continue
 		}
 		out = append(out, Instance{
@@ -2401,15 +2478,26 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 	// blocked template starts no sandbox. Without this check, the start
 	// operation for a pod that operates would be successful
 	// (docs/specs/06-writable-templates.md, section 7.5).
-	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
+	if err := m.operationRefusal(req.Ref); err != nil {
+		return err
+	}
+	// The checks of the source come before each use of the pod and of the
+	// volume, also before the read of their user.
+	if err := m.refuseFileVolume(req.Ref); err != nil {
 		return err
 	}
 	name := req.Ref.Name()
 	pod := m.pod(name)
+	other := pod != nil && templateMade(pod.Labels) != req.Ref.UserTemplate
+	if other && req.Ref.UserTemplate {
+		// The policy of the pod is gone. The next run of the reaper stops
+		// the pod.
+		return backend.ErrNotReady
+	}
 	// A pod that warren decided to stop is a pod in deletion. The caller
 	// that decided the stop sends the delete request.
 	stopping := pod != nil && m.stopping(pod)
-	if pod != nil && !stopping && !podTerminal(pod) {
+	if pod != nil && !stopping && !podTerminal(pod) && !other {
 		return nil
 	}
 	// The sandbox stays on the account of the user that started it first.
@@ -2443,13 +2531,18 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 			if gone, err = m.waitStopped(ctx, name, pod.UID); err != nil {
 				return err
 			}
-			if !gone && !podTerminal(pod) {
+			if !gone && !podTerminal(pod) && !other {
 				// The stop ended with no delete request. The pod operates.
 				return nil
 			}
 		}
 		if !gone {
-			if err := m.deletePod(ctx, pod, "failed", false); err != nil {
+			reason := "failed"
+			if other {
+				// A file policy got the ID of a user template.
+				reason = "no_policy"
+			}
+			if err := m.deletePod(ctx, pod, reason, false); err != nil {
 				return fmt.Errorf("stop sandbox: %w", err)
 			}
 			if err := m.waitGone(ctx, name, pod.UID); err != nil {
@@ -2493,7 +2586,8 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 
 // Stop deletes the pod of a sandbox. The data of the sandbox stays. If a
 // different stop of the pod is in progress, Stop waits until that stop sends
-// its delete request. If a start is in progress, Stop waits for its pod.
+// its delete request. If a start is in progress, Stop waits for its pod. For a
+// user template, it returns errFileObject for a pod of a file policy.
 func (m *Manager) Stop(ctx context.Context, ref scope.Ref) error {
 	// A stop needs the cache only. When the cluster applies no network
 	// policies, an administrator must be able to stop the sandboxes.
@@ -2510,6 +2604,9 @@ func (m *Manager) Stop(ctx context.Context, ref scope.Ref) error {
 		starting := st != nil && (st.starting || (st.creating && m.now().Sub(st.createStart) < createStale))
 		m.mu.Unlock()
 		if pod := m.pod(name); pod != nil {
+			if mustRefuse(ref, pod.Labels) {
+				return m.refuseFileObject(ref, errFileObject)
+			}
 			return m.stopFor(ctx, pod, "api", false)
 		}
 		if !starting {
@@ -2658,7 +2755,10 @@ func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 	// sections 5.2.5 and 5.3, open item O23). The same applies to the
 	// checks of restartRefusal. startBy and start examine all conditions
 	// again: they can change after the stop.
-	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
+	if err := m.operationRefusal(req.Ref); err != nil {
+		return err
+	}
+	if err := m.refuseFileVolume(req.Ref); err != nil {
 		return err
 	}
 	name := req.Ref.Name()
@@ -2670,6 +2770,10 @@ func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 	}
 	by := ""
 	if pod := m.pod(name); pod != nil {
+		if mustRefuse(req.Ref, pod.Labels) {
+			// The reaper stops the pod: refer to startBy.
+			return backend.ErrNotReady
+		}
 		// For the sandbox of a chat, a model, or a template, Open WebUI
 		// sends the ID of the manager (docs/protocol.md, section 4.6).
 		by = pod.Annotations[AnnotationCreatedBy]
@@ -2744,6 +2848,9 @@ type clearOptions struct {
 // clear removes the pod and the volume of a sandbox. With keep, it then
 // makes a new volume for a sandbox that had one.
 //
+// A user template never clears a pod or a volume of a file policy: clear
+// then returns errFileObject.
+//
 // With the entry of a scheduled reset, clear returns errNotDue when the
 // sandbox is not due at this time, and an error that wraps errAfterDelete
 // when a failure comes after the delete request of the volume.
@@ -2752,6 +2859,12 @@ func (m *Manager) clear(ctx context.Context, ref scope.Ref, opt clearOptions) er
 		return backend.ErrNotReady
 	}
 	name := ref.Name()
+	// The conditions C1 to C7 examine the source for a scheduled reset.
+	if opt.item == nil {
+		if err := m.refuseFileSandbox(ref); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	st := m.stateLocked(name)
 	// A scheduled reset does not wait for a different operation on the
@@ -2792,7 +2905,7 @@ func (m *Manager) clear(ctx context.Context, ref scope.Ref, opt clearOptions) er
 	st.resetting = true
 	m.mu.Unlock()
 
-	old, hadPod, deadline, err := m.remove(ctx, name, opt)
+	old, hadPod, deadline, err := m.remove(ctx, ref, opt)
 	if err == nil && opt.keep && old != nil {
 		reason, unusedSince := "reset", ""
 		if opt.item != nil {
@@ -2844,8 +2957,12 @@ func (e afterDeleteError) Unwrap() []error { return []error{e.err, errAfterDelet
 func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error {
 	// A blocked template keeps files, thus it gets the volume. A held
 	// template and a template in deletion get none
-	// (docs/specs/06-writable-templates.md, section 7.3).
-	pol, status := m.cfg.Policies.Lookup(ref.TemplateID)
+	// (docs/specs/06-writable-templates.md, section 7.3). The labels of the
+	// old volume give the policy: a user template must not get the sandbox
+	// of a file policy that went away in the time of the reset. The new
+	// volume keeps the source of the old volume.
+	pol, status := m.volumePolicy(old.Labels)
+	ref.UserTemplate = templateMade(old.Labels)
 	if (status != policy.StatusUsable && status != policy.StatusBlocked) || !pol.Persistent() || pol.Scope != ref.Kind {
 		return nil
 	}
@@ -2913,12 +3030,17 @@ func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.Pe
 // function then does not stop at the end of ctx after the delete request of
 // the volume, and the sandbox keeps its place in the volume limits.
 //
+// For a request of a user template, remove examines the source of each pod
+// before the first delete request of the volume, and of the volume after each
+// read. A different process can make them, or change the source of the
+// volume, at each time.
+//
 // With the entry of a scheduled reset, remove examines the sandbox again
 // before the first stop of a pod and before the delete request of the volume
 // (docs/specs/05-scheduled-reset.md, section 4.3.2). It returns errNotDue
 // when the sandbox is not due. After the delete request, it continues for
 // Config.ResetVolumeWait, also when ctx ends.
-func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (old *corev1.PersistentVolumeClaim, hadPod bool, deadline time.Time, err error) {
+func (m *Manager) remove(ctx context.Context, ref scope.Ref, opt clearOptions) (old *corev1.PersistentVolumeClaim, hadPod bool, deadline time.Time, err error) {
 	wait := func(wake <-chan struct{}) error {
 		timer := time.NewTimer(pollInterval)
 		defer timer.Stop()
@@ -2930,6 +3052,7 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 		}
 		return nil
 	}
+	name := ref.Name()
 	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	if opt.item != nil {
 		// Time went by since the run of the reaper. A client, a different
@@ -2980,6 +3103,9 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 		if pod == nil && !starting {
 			break
 		}
+		if pod != nil && opt.item == nil && mustRefuse(ref, pod.Labels) {
+			return nil, hadPod, time.Time{}, m.refuseFileObject(ref, errFileObject)
+		}
 		if pod != nil && usesVolume(pod) {
 			hadPod = true
 		}
@@ -3015,6 +3141,8 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 	// API tries for resetWait from the first error in sequence: its ctx can
 	// have no end while its client waits.
 	var failed time.Time
+	// detached is true after a reset of the management API replaced ctx.
+	detached := false
 	again := func() bool {
 		if gone == "" || !opt.keep {
 			return false
@@ -3087,11 +3215,15 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 		if gone != "" && cur.UID != gone {
 			return nil, hadPod, deadline, nil
 		}
+		if gone == "" && opt.item == nil && mustRefuse(ref, cur.Labels) {
+			return nil, hadPod, deadline, m.refuseFileObject(ref, errFileObject)
+		}
 		if opt.keep && old == nil {
 			m.mu.Lock()
 			m.stateLocked(name).kept = cur.Labels
 			m.mu.Unlock()
-			if opt.item == nil {
+			if opt.item == nil && !detached {
+				detached = true
 				// From here the files go away. If the client goes away, the
 				// reset must still make the new volume. If not, the result
 				// is a delete.
@@ -3136,7 +3268,18 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 				"template", cur.Labels[LabelTemplate], "context", cur.Annotations[AnnotationContext],
 				"schedule_time", d.UTC().Format(timeFormat))
 		case opt.item == nil:
-			err := pvcs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cur.UID}})
+			conditions := &metav1.Preconditions{UID: &cur.UID}
+			if ref.UserTemplate {
+				// A file policy can start on the volume after the read above,
+				// in a different process, and change its source. The request
+				// then gets a conflict, and the next pass reads the volume
+				// again.
+				conditions.ResourceVersion = &cur.ResourceVersion
+			}
+			err := pvcs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: conditions})
+			if ref.UserTemplate && apierrors.IsConflict(err) {
+				continue
+			}
 			if err != nil && !apierrors.IsNotFound(err) {
 				// The context of the request can be at its end. That is a
 				// possible cause of the error.
@@ -3393,7 +3536,7 @@ func (m *Manager) scheduledReset(ctx context.Context, item resetItem) error {
 	if err != nil {
 		return errors.New("the annotation context-id of the volume is not valid")
 	}
-	ref := scope.Ref{TemplateID: v.Labels[LabelTemplate], Kind: kind, Value: value}
+	ref := scope.Ref{TemplateID: v.Labels[LabelTemplate], Kind: kind, Value: value, UserTemplate: templateMade(v.Labels)}
 	if ref.Name() != v.Name || string(ref.Kind) != v.Labels[LabelScope] {
 		return errors.New("the volume does not agree with its labels and its annotation context-id")
 	}
@@ -3407,7 +3550,12 @@ func (m *Manager) resetDue(item resetItem, obj metav1.Object, now time.Time) (d 
 	labels := obj.GetLabels()
 	// Read the policy before the policy time. A change of the file writes
 	// the time first, thus a policy of the new file comes with a new time.
-	pol, found := m.cfg.Policies.Get(labels[LabelTemplate])
+	policyOf := m.podPolicy
+	if item.volume {
+		policyOf = m.volumePolicy
+	}
+	pol, status := policyOf(labels)
+	found := status == policy.StatusUsable || status == policy.StatusBlocked
 	since := m.policiesSince()
 	m.mu.Lock()
 	draining := m.draining
@@ -3503,28 +3651,42 @@ func (m *Manager) WaitReady(ctx context.Context, ref scope.Ref) {
 
 // TemplateObjects returns the objects of a user template
 // (docs/specs/06-writable-templates.md, sections 5.3 and 7.7): the pods and
-// the volumes in the caches that have the template label with the ID, also
-// in deletion, and the starts in progress for the template. The scope label
-// has no effect. It reads only the caches, and it changes nothing. The
-// caller makes sure that the caches are complete.
+// the volumes in the caches that have the template label with the ID and the
+// source SourceTemplate, also in deletion, and the starts in progress for the
+// template. The scope label has no effect. An object of a file policy with
+// the ID does not count. It reads only the caches, and it changes nothing.
+// The caller makes sure that the caches are complete.
 func (m *Manager) TemplateObjects(id string) (pods, volumes, starts int) {
+	return m.countObjects(id, false)
+}
+
+// ObjectsWithID is TemplateObjects for the objects of the two sources: of a
+// user template and of a file policy with the ID.
+func (m *Manager) ObjectsWithID(id string) (pods, volumes, starts int) {
+	return m.countObjects(id, true)
+}
+
+// countObjects counts the objects with the template ID. With all, it counts
+// the objects of the two sources. If not, it counts only the objects of the
+// user template.
+func (m *Manager) countObjects(id string, all bool) (pods, volumes, starts int) {
 	if id == "" {
 		return 0, 0, 0
 	}
 	for _, obj := range m.informer.GetStore().List() {
-		if obj.(*corev1.Pod).Labels[LabelTemplate] == id {
+		if l := obj.(*corev1.Pod).Labels; l[LabelTemplate] == id && (all || templateMade(l)) {
 			pods++
 		}
 	}
 	for _, obj := range m.volumes.GetStore().List() {
-		if obj.(*corev1.PersistentVolumeClaim).Labels[LabelTemplate] == id {
+		if l := obj.(*corev1.PersistentVolumeClaim).Labels; l[LabelTemplate] == id && (all || templateMade(l)) {
 			volumes++
 		}
 	}
 	now := m.now()
 	m.mu.Lock()
 	for _, st := range m.sandboxes {
-		if st.template == id && (st.starting || (st.creating && now.Sub(st.createStart) < createStale)) {
+		if st.template == id && (all || st.userTemplate) && (st.starting || (st.creating && now.Sub(st.createStart) < createStale)) {
 			starts++
 		}
 	}
@@ -3535,7 +3697,8 @@ func (m *Manager) TemplateObjects(id string) (pods, volumes, starts int) {
 // deleteTemplatePass does one pass of step 2 of the delete of a user
 // template (docs/specs/06-writable-templates.md, section 7.7). It stops each
 // pod of the template with the reason template_deleted, and it sends the
-// delete request of each volume of the template. It never waits for the end
+// delete request of each volume of the template. It does not change an object
+// of a file policy with the same ID. It never waits for the end
 // of an object. It returns the objects that stay (TemplateObjects), and
 // whether a delete request of a pod failed.
 //
@@ -3548,7 +3711,7 @@ func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volu
 	var stops []*podStop
 	for _, obj := range m.informer.GetStore().List() {
 		pod := obj.(*corev1.Pod)
-		if pod.Labels[LabelTemplate] != id || pod.DeletionTimestamp != nil {
+		if pod.Labels[LabelTemplate] != id || !templateMade(pod.Labels) || pod.DeletionTimestamp != nil {
 			continue
 		}
 		if s := m.beginStop(ctx, pod, "template_deleted", false); s != nil {
@@ -3582,7 +3745,7 @@ func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volu
 func (m *Manager) deleteTemplateVolumes(ctx context.Context, id string) {
 	for _, obj := range m.volumes.GetStore().List() {
 		pvc := obj.(*corev1.PersistentVolumeClaim)
-		if pvc.Labels[LabelTemplate] != id || pvc.DeletionTimestamp != nil {
+		if pvc.Labels[LabelTemplate] != id || !templateMade(pvc.Labels) || pvc.DeletionTimestamp != nil {
 			continue
 		}
 		deleted, err := m.deleteTemplateVolume(ctx, pvc)
@@ -3602,7 +3765,8 @@ func (m *Manager) deleteTemplateVolumes(ctx context.Context, id string) {
 // template, with the UID and the resource version of the cache. It reports
 // whether the request deleted the volume. A volume that is gone, in
 // deletion, or replaced is not an error: a reset, the reaper, or a
-// different warren process works on the same volume.
+// different warren process works on the same volume. A volume that a file
+// policy took after the read of the cache (adoptVolume) stays.
 func (m *Manager) deleteTemplateVolume(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (bool, error) {
 	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	uid, version := pvc.UID, pvc.ResourceVersion
@@ -3629,7 +3793,7 @@ func (m *Manager) deleteTemplateVolume(ctx context.Context, pvc *corev1.Persiste
 			return false, nil
 		case err != nil:
 			return false, err
-		case cur.UID != uid || cur.DeletionTimestamp != nil || cur.Labels[LabelTemplate] != pvc.Labels[LabelTemplate]:
+		case cur.UID != uid || cur.DeletionTimestamp != nil || cur.Labels[LabelTemplate] != pvc.Labels[LabelTemplate] || !templateMade(cur.Labels):
 			return false, nil
 		}
 		version = cur.ResourceVersion
@@ -3657,6 +3821,8 @@ func errorText(err error) string {
 // context ends. Between two passes it waits for an event of a pod or a
 // volume, or for pollInterval. After a delete request of a pod that failed,
 // it always waits for pollInterval. It returns the numbers of the last pass.
+// When a file policy gets the ID, it does no more pass: the volumes are then
+// volumes of the file policy (refer to ownPolicy).
 //
 // It needs complete caches. If not, it returns backend.ErrNotReady.
 func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
@@ -3667,6 +3833,10 @@ func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes,
 		// Get the channel before the pass: an event in the pass must wake
 		// the wait.
 		wake := m.waiter()
+		if m.filePolicy(id) {
+			pods, volumes, starts = m.TemplateObjects(id)
+			return pods, volumes, starts, nil
+		}
 		var failed bool
 		pods, volumes, starts, failed = m.deleteTemplatePass(ctx, id)
 		if pods+volumes+starts == 0 {

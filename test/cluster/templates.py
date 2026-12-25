@@ -179,6 +179,8 @@ check("step 5: one pod has the label with the template ID", len(p) == 1, len(p))
 if len(p) != 1:
     print("FAILED:", fails); sys.exit(1)
 UID = p[0]["metadata"]["uid"]
+source = p[0]["metadata"]["labels"].get("warren.coderpunch.io/source")
+check("step 5: the source label of the pod is template", source == "template", source)
 limits = p[0]["spec"]["containers"][0]["resources"]["limits"]
 check("step 5: the memory limit of the pod is 512Mi", limits.get("memory") == "512Mi", limits)
 s, names = home_names()

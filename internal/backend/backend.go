@@ -70,7 +70,10 @@ var (
 	// ErrStartFailed means that the pods of the sandbox did not start in
 	// sequence, and the backend waits before the next start
 	// (docs/specs/07-kata-microvm.md, section 5.3). The user cannot correct
-	// this. An administrator finds the cause in the log of warren.
+	// this. An administrator finds the cause in the log of warren. It is also
+	// the error of a start of a user template whose sandbox name has a
+	// volume of a file policy (docs/specs/06-writable-templates.md, section
+	// 7.3).
 	ErrStartFailed = errors.New("the sandbox did not start")
 )
 

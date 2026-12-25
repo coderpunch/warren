@@ -316,7 +316,7 @@ func (m *Manager) buildNetworkPolicy(start string, podLabels map[string]string, 
 	}
 
 	labels := map[string]string{LabelManagedBy: ManagedByValue}
-	for _, key := range []string{LabelTemplate, LabelScope, LabelOwner, LabelSandbox} {
+	for _, key := range []string{LabelTemplate, LabelSource, LabelScope, LabelOwner, LabelSandbox} {
 		if v, ok := podLabels[key]; ok {
 			labels[key] = v
 		}
@@ -511,10 +511,10 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 			continue
 		}
 		cur := have[start]
-		pol, status := m.cfg.Policies.Lookup(pod.Labels[LabelTemplate])
+		pol, status := m.podPolicy(pod.Labels)
 		switch status {
 		case policy.StatusUsable, policy.StatusBlocked:
-			if m.orphan(pod.Labels) {
+			if string(pol.Scope) != pod.Labels[LabelScope] {
 				// The pod has no policy at this time. Its network policy
 				// stays as it is until the reaper stops the pod.
 				continue
@@ -748,7 +748,9 @@ func (m *Manager) blockNode(ctx context.Context, pod *corev1.Pod) error {
 	// before the pod of this sandbox was in the pods of that run.
 	own := m.podHosts(pod)
 	hosts := m.policyHosts(own...)
-	if pol, ok := m.cfg.Policies.Get(pod.Labels[LabelTemplate]); ok && len(hosts) > 0 && start != "" && pol.Network.Egress == policy.EgressInternet {
+	pol, status := m.podPolicy(pod.Labels)
+	usable := status == policy.StatusUsable || status == policy.StatusBlocked
+	if usable && len(hosts) > 0 && start != "" && pol.Network.Egress == policy.EgressInternet {
 		policies := m.cfg.Client.NetworkingV1().NetworkPolicies(m.cfg.Namespace)
 		cur, err := policies.Get(ctx, start, metav1.GetOptions{})
 		if err != nil {

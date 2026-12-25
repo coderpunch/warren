@@ -677,7 +677,7 @@ func TestScheduledResetOfASandboxWithAPod(t *testing.T) {
 	e.m.mu.Lock()
 	e.m.stateLocked(name).resetting = true
 	e.m.mu.Unlock()
-	old, hadPod, deadline, err := e.m.remove(context.Background(), name, clearOptions{reason: "api"})
+	old, hadPod, deadline, err := e.m.remove(context.Background(), req.Ref, clearOptions{reason: "api"})
 	e.m.mu.Lock()
 	e.m.stateLocked(name).resetting = false
 	e.m.mu.Unlock()

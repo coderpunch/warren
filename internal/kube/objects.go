@@ -26,6 +26,12 @@ const (
 	ManagedByValue = "warren"
 	// LabelTemplate is the policy ID.
 	LabelTemplate = prefix + "/template"
+	// LabelSource tells what made the object: SourceFile for a file policy,
+	// and SourceTemplate for a user template. The two can have the same ID,
+	// one after the other or at the same time. Refer to templateMade.
+	LabelSource    = prefix + "/source"
+	SourceFile     = "file"
+	SourceTemplate = "template"
 	// LabelScope is user, chat, model, or shared.
 	LabelScope = prefix + "/scope"
 	// LabelOwner is a digest of the ID of the user that started the
@@ -120,12 +126,25 @@ func newKey() (string, error) {
 }
 
 func labels(req backend.Request) map[string]string {
+	source := SourceFile
+	if req.Ref.UserTemplate {
+		source = SourceTemplate
+	}
 	return map[string]string{
 		LabelManagedBy: ManagedByValue,
 		LabelTemplate:  req.Ref.TemplateID,
+		LabelSource:    source,
 		LabelScope:     string(req.Ref.Kind),
 		LabelOwner:     ownerDigest(req.UserID),
 	}
+}
+
+// templateMade reports whether an object with these labels is an object of a
+// user template. An object with no source label, or with a value that warren
+// does not know, is an object of a file policy: a user template then never
+// gets it, and the delete of a user template never deletes it.
+func templateMade(labels map[string]string) bool {
+	return labels[LabelSource] == SourceTemplate
 }
 
 // newSecretName makes the name of the Secret for one start of a sandbox.

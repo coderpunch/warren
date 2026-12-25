@@ -32,9 +32,12 @@ type fakeInstances struct {
 	// objects gives the pods, the volumes, and the starts in progress of
 	// each template ID. remains gives the objects that DeleteTemplate
 	// returns, and deleteErr its error.
-	objects   map[string][3]int
-	remains   map[string][3]int
-	deleteErr error
+	objects map[string][3]int
+	// fileObjects gives the same numbers for the objects of a file policy
+	// with the ID.
+	fileObjects map[string][3]int
+	remains     map[string][3]int
+	deleteErr   error
 	// deadline is true when the context of the last DeleteTemplate had a
 	// deadline.
 	deadline bool
@@ -69,6 +72,10 @@ func (f *fakeInstances) Synced() bool                         { return f.ready }
 func (f *fakeInstances) TemplateObjects(id string) (pods, volumes, starts int) {
 	o := f.objects[id]
 	return o[0], o[1], o[2]
+}
+func (f *fakeInstances) ObjectsWithID(id string) (pods, volumes, starts int) {
+	o, file := f.objects[id], f.fileObjects[id]
+	return o[0] + file[0], o[1] + file[1], o[2] + file[2]
 }
 func (f *fakeInstances) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
 	f.calls, f.requests = append(f.calls, "delete-template"), append(f.requests, backend.Request{Ref: scope.Ref{TemplateID: id}})

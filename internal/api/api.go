@@ -94,9 +94,13 @@ type Instances interface {
 	// start.
 	Synced() bool
 	// TemplateObjects gives the pods, the volumes, and the starts in
-	// progress of a template (docs/specs/06-writable-templates.md, section
-	// 7.7). It changes nothing.
+	// progress of a user template (docs/specs/06-writable-templates.md,
+	// section 7.7). It does not count the objects of a file policy with the
+	// ID. It changes nothing.
 	TemplateObjects(id string) (pods, volumes, starts int)
+	// ObjectsWithID is TemplateObjects with the objects of a file policy
+	// that has or had the ID.
+	ObjectsWithID(id string) (pods, volumes, starts int)
 	// DeleteTemplate stops the pods and deletes the volumes of a template
 	// until no object stays, or until the context ends. It returns the
 	// objects that stay. It returns backend.ErrNotReady when the data
@@ -535,6 +539,8 @@ func (h *Handler) instanceRef(w http.ResponseWriter, p policy.Policy, userID, ch
 		httpx.Error(w, http.StatusConflict, "The context of the terminal is not complete: "+err.Error())
 		return scope.Ref{}, false
 	}
+	// A user template must not use a sandbox of a file policy with its ID.
+	ref.UserTemplate = p.UserTemplate
 	return ref, true
 }
 
@@ -804,9 +810,11 @@ func (h *Handler) createTemplate(w http.ResponseWriter, r *http.Request) {
 		c.refuse(http.StatusConflict, "", template.TextExists)
 		return
 	}
-	// The pods and the volumes of a previous template with the ID. Without
-	// this check, the users of the new template would get those files.
-	if pods, volumes, starts := h.Instances.TemplateObjects(id); pods+volumes+starts > 0 {
+	// The pods and the volumes of a previous template or of a previous file
+	// policy with the ID. Without this check, the users of the new template
+	// would get the files of the previous template. For a volume of a file
+	// policy, the start of the new template would fail.
+	if pods, volumes, starts := h.Instances.ObjectsWithID(id); pods+volumes+starts > 0 {
 		c.refuse(http.StatusConflict, "", template.TextObjects)
 		return
 	}
@@ -877,7 +885,8 @@ func (h *Handler) changeTemplate(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 	// The names and the labels of the sandboxes depend on the scope. An
-	// object of a previous scope counts, also in deletion.
+	// object of a previous scope counts, also in deletion. An object of a
+	// file policy with the ID does not count: the person cannot delete it.
 	if scopeName(e.Data.Scope) != scopeName(d.Scope) {
 		if pods, volumes, starts := h.Instances.TemplateObjects(id); pods+volumes+starts > 0 {
 			c.refuse(http.StatusConflict, "", template.TextScopeChange)

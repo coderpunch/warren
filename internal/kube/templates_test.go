@@ -164,8 +164,8 @@ func heldPolicy(t *testing.T, times string) policy.Policy {
 }
 
 // sharedRef returns a request for the shared sandbox of a template.
-func sharedRef(template, user string) backend.Request {
-	return backend.Request{Ref: scope.Ref{TemplateID: template, Kind: scope.KindShared}, UserID: user}
+func sharedRef(id, user string) backend.Request {
+	return backend.Request{Ref: scope.Ref{TemplateID: id, Kind: scope.KindShared, UserTemplate: userTemplateID(id)}, UserID: user}
 }
 
 // The start of a blocked template returns an error that wraps
@@ -404,7 +404,7 @@ func TestTemplateTimes(t *testing.T) {
 	tp.set("held", heldPolicy(t, ", idleTimeout: 9m, maxLifetime: 5h"), policy.StatusHeld)
 	tp.set("deleting", times, policy.StatusDeleting)
 	pod := func(id, annotation string) *corev1.Pod {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelTemplate: id}, Annotations: map[string]string{}}}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{LabelTemplate: id, LabelSource: SourceTemplate}, Annotations: map[string]string{}}}
 		if annotation != "" {
 			p.Annotations[AnnotationIdleTimeout] = annotation
 		}
@@ -460,7 +460,7 @@ func TestRunWaitsForTheTemplateCache(t *testing.T) {
 	if got, want := e.m.NotReadyReason(), "the cache of the user templates is not ready"; got != want {
 		t.Errorf("NotReadyReason = %q, want %q", got, want)
 	}
-	if e.m.orphan(e.m.pod(alice.Ref.Name()).Labels) {
+	if e.m.orphanPod(e.m.pod(alice.Ref.Name()).Labels) {
 		t.Error("a pod of a template that the cache does not know is an orphan")
 	}
 	before := e.reaps()

@@ -218,7 +218,7 @@ func TestChatTemplateMakesNoVolume(t *testing.T) {
 		t.Fatalf("violation %+v", v)
 	}
 	tp.set(chatTemplateID, p, policy.StatusUsable)
-	req := backend.Request{Ref: scope.Ref{TemplateID: chatTemplateID, Kind: scope.KindChat, Value: "c1"}, UserID: templateUserAlice}
+	req := backend.Request{Ref: scope.Ref{TemplateID: chatTemplateID, Kind: scope.KindChat, Value: "c1", UserTemplate: true}, UserID: templateUserAlice}
 	e.acquire(req).Release()
 	pod := e.podOfTemplate(chatTemplateID)
 	if pod.Labels[LabelScope] != string(scope.KindChat) {
