@@ -231,6 +231,9 @@ assert new != text and "id: team" not in new
 common.patch_policies(new)
 print("INFO wait until Kubernetes and warren read the new policy file (up to 3 minutes)", flush=True)
 def bob_ok():
+    # Each call uses the sandbox of the policy team. Thus its idle time (90 s)
+    # does not stop it before warren reads the new policy file.
+    call("GET", "/files/cwd", template="team", timeout=10)
     s, _, _ = call("GET", "/openapi.json", user="bob", template="tuned", timeout=10)
     return s == 200
 check("the new user list is in use with no restart", wait("reload", bob_ok, 200))
@@ -240,6 +243,8 @@ check("the removed policy is not a template", s == 404, s)
 s, _, b = call("GET", "/files/cwd", template="team")
 check("a request for the removed policy gets 404", s == 404, (s, b))
 check("warren stops the pod of the removed policy", wait("no_policy", lambda: not [x for x in items("pods") if ctx(x) == "default"], 90))
+# The idle time also stops a sandbox. Only the audit record shows the cause.
+check("the audit record of the stop has the cause no_policy", wait("record", lambda: any(r.get("template") == "team" and r.get("reason") == "no_policy" for r in common.records("sandbox deleted")), 30))
 check("warren keeps the volume of the removed policy", len(find(pvcs(), "default", "team")) == 1)
 kubectl("-n", SBX, "delete", "pvc", find(pvcs(), "default", "team")[0]["metadata"]["name"])
 

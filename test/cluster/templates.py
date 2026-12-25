@@ -243,6 +243,8 @@ check("step 8: the pod has the same UID (R12)", [x["metadata"]["uid"] for x in p
 s, b = mgmt("POST", f"/{TID}/stop", body=instance_body())
 check("step 9: the stop operation gets the status 200", s == 200, (s, b[:200]))
 check("step 9: the pod stops", wait(lambda: not objects("pods", TID), 120))
+# The idle time (90 s) also stops a sandbox. Only the audit record shows the cause.
+check("step 9: the audit record of the stop has the reason api", wait(lambda: any(r.get("reason") == "api" for r in audit("sandbox deleted", TID)), 30))
 s, b = call("GET", "/files/cwd")
 check("step 9: the request of frank gets the status 409 with the user text", s == 409 and detail(b) == BLOCKED_TEXT, (s, b[:300]))
 time.sleep(10)
