@@ -283,7 +283,7 @@ Objects that exist with the ID (R16):
 - The name of a sandbox and of its volume comes from the template ID and the context (`internal/scope`). A new template with an old ID finds the old volumes.
 - Such volumes can exist after a person removed a ConfigMap with `kubectl`, or after an administrator removed a file policy with that ID (`policies.md`, section 11.1).
 - Without the check, the users of the new template get the files of a previous user template, and the delete of the new template deletes them. For the volumes of a file policy, the source label prevents that (section 7.3.1), but the sandboxes with such a volume cannot start.
-- Thus warren refuses the make call. An administrator does the cleanup procedure of section 4.1 first, or Open WebUI sends a new ID.
+- Thus warren refuses the make call. An administrator does the procedure of `docs/templates.md`, section 8.3, first, or Open WebUI sends a new ID. That procedure deletes the objects of the two sources. The cleanup of section 4.1 deletes only the volumes of the user template.
 - The check reads the caches of this process. A different warren process can make an object in the same moment. The check is a protection against an old ID, and not against that sequence.
 
 ### 5.3 Change a template
@@ -601,7 +601,7 @@ One ConfigMap for each user template, in the sandbox namespace.
 - A ConfigMap can have the ID of a file policy, after an error of an administrator. The file policy is in use (section 7.3). The store keeps the entry, and it counts for `maxTemplates`.
 - The new method `Source.Conflicts() []string` gives the IDs that a file policy and a ConfigMap have.
 - `cmd/warren/main.go` writes one log record with the level error for each such ID. It does this when the template cache becomes complete, and after each read of a changed policy file.
-- The record has the ID. It tells the administrator to delete the ConfigMap first, and then to change the ID of the policy if that is necessary. With a new ID, the sandboxes of the policy start with new, empty volumes.
+- The record has the ID. The make call refuses the ID of a file policy (section 5.2), thus the user template is usually older than the ID of the policy. If the user template is necessary, the record tells the administrator to change the ID of the policy and to keep the ConfigMap. If not, it tells the administrator to delete the ConfigMap. With a new ID, the sandboxes of the policy start with new, empty volumes.
 - The reaper does not continue a delete for such an ID (section 7.7). Thus an annotation on that ConfigMap cannot delete the volumes of a file policy.
 - The ConfigMap does not have the labels `template`, `scope`, and `owner` of a sandbox object (`policies.md`, section 12).
 - `internal/template` has the constants for the name, the labels, and the annotation.
@@ -877,11 +877,11 @@ The policy that `Lookup` returns:
 | In deletion, not known, absent | The zero value. |
 
 For a usable template, the code of this time is correct: the template is a policy.
-For the other states, the code needs a change. Each place that reads a policy must use `Lookup`, with the result of this table:
+For the other states, the code needs a change. Each place that reads the policy of a request must use `Lookup`. Each place that reads the policy of an object that exists must use `podPolicy` or `volumePolicy` (section 7.3.1), and not `Lookup`. This table gives the results:
 
 | Place | Usable | Blocked | Held | In deletion | Not known | Absent |
 |---|---|---|---|---|---|---|
-| `Manager.orphan` (pods, volumes, instance list, volume counts) | Compares the scope | Compares the scope | `false` | `false` | `false` | `true` |
+| `orphan`, with `orphanPod` and `orphanVolume` (pods, volumes, instance list, volume counts) | Compares the scope | Compares the scope | `false` | `false` | `false` | `true` |
 | `Reap`, the pod of the template | The rules of this time | The rules of this time. The pod continues (R12). | The pod continues (R12). | Stop with the reason `template_deleted` (section 7.7) | No stop for this cause | Stop with the reason `no_policy` |
 | `idleTimeout(pod)` | The policy | The policy | The policy of `Rules.Base` | Not applicable | The annotation of the pod, then the flag | The annotation of the pod, then the flag |
 | `maxLifetime(pod)` of specification 04 | The policy | The policy | The policy of `Rules.Base` | Not applicable | `0` | `0` |
@@ -950,8 +950,10 @@ The source of a request:
 
 - `scope.Ref` has the field `UserTemplate`. The proxy and the API set it from the policy that permitted the request. It is not a part of the sandbox name.
 - If the ID has a policy with a different source at the time of the start, the start returns `backend.ErrNotReady`. The next request gets the rules of the new policy, for example its user list. `createObjects` examines this also at its second reads (section 7.5).
-- For a request of a user template and a volume with the source `file`, a start and a restart return `backend.ErrStartFailed`, before they stop a pod or write an object. Stop, reset, and delete return an error, and change nothing. The API gives the status 502.
+- For a request of a user template and a volume with the source `file`, a start and a restart return `backend.ErrStartFailed`, before they stop a pod or write an object. Reset and delete return an error, and change nothing. The API gives the status 502.
+- A stop returns that error only for a pod with the source `file`. With no pod and no start, a stop is successful, as for each stopped sandbox.
 - For a pod with the source `file` and no volume, a start returns `backend.ErrNotReady` until the reaper stopped the pod.
+- `createObjects` reads the volume again from the API server after it made the pod of a user template (`volumeStaysWithTemplate`). In a rollout, a second process with a different policy file can take the volume, use it, and stop its pod after the first read. If the source is `file`, or the read fails, the start deletes its pod with the grace period 0, and removes the other objects that it made. After this read, the name of the pod prevents a pod of the file policy on the volume.
 - Warren writes one warning in 10 minutes for each sandbox name (`fileObjectWarnInterval`). It has the sandbox name and the ID, and it refers to `docs/templates.md`, section 8.5.
 
 A file policy that uses a volume with the source `template`:
@@ -959,10 +961,11 @@ A file policy that uses a volume with the source `template`:
 - `createObjects` calls `adoptVolume` as the last step before it makes the pod. The function changes the label to `file`, with a patch that has the UID and the resource version of the volume. If the patch fails, the start makes no pod.
 - Thus the volume has the source `file` before a user of the file policy can write a file. A later delete of the user template does not delete the volume.
 - A delete of the user template in a different process has the resource version in its delete request. One of the two requests gets a conflict, and then reads the volume again.
+- A start of a user template that fails deletes its new volume in the same manner (`removeNewVolume`). Kubernetes can write a new volume some times. Thus the start tries again, for a maximum of 10 seconds. If the volume stays, warren writes a warning.
 - A volume that no sandbox of the file policy used keeps the source `template`. If the file policy goes away, it is a volume of the user template again.
 - If Kubernetes refuses the pod after the patch, the volume keeps the source `file`. It then has only the files of the user template, and the user template cannot use it. An administrator can correct the label (`docs/templates.md`, section 8.5). A patch back to `template` could be wrong: a different process can make a pod at the same time.
 - A reset makes the new volume with the source of the old volume, and with the policy of that source.
-- The cost is one read of the volume at each start of a file policy with a volume that exists, and one patch for each volume with the source `template`.
+- The cost is one read of the volume at each start of a file policy with a volume that exists, one read at each start of a user template with a volume, and one patch for each volume with the source `template`.
 
 ### 7.4 Limits and accounts
 
@@ -1047,7 +1050,7 @@ Before that time, each user template looks absent. Without a rule, the first run
 - A new second case examines `Policies.Synced`. Its text is "the cache of the user templates is not ready".
 - Thus `Acquire` returns `backend.ErrNotReady` in that time. A request gets the status 503 with `Retry-After`, and a WebSocket gets the close code 1013. These are the results of this time for a warren that is not ready.
 - The address `/readyz` gives the status 503 with the text of `NotReadyReason`. Its handler `readyzHandler` in `cmd/warren/main.go` writes the one line of `Manager.Readiness` for this case (specification 07, section 5.2.6).
-- `Manager.orphan` returns `false` for the status "not known". This is a second protection for a call path that does not examine `Synced`.
+- `orphan` returns `false` for the status "not known". This is a second protection for a call path that does not examine `Synced`.
 
 If the informer cannot get its first list, warren stays not ready, and the reaper does not run.
 The pod cache and the volume cache give the same result at this time. The informer writes each failure to the log with the level error.
@@ -1097,7 +1100,7 @@ One pass:
 - A start is in progress when the state of a sandbox has the template ID and the mark `starting`, or the mark `creating` for less than `createStale`.
 - A pass does not set the marks `resetting` and `volumeBusy`. These marks protect a sandbox that continues. A sandbox of a template in deletion does not continue.
 - A reset or the reaper can work on the same volume. A status "not found" or a conflict is then not an error.
-- A reset in progress makes no new volume: `emptyVolume` reads the policy with `Lookup`, and it makes no volume for a template in deletion (section 7.3).
+- A reset in progress makes no new volume: `emptyVolume` reads the policy with `volumePolicy`, and it makes no volume for a template in deletion (section 7.3).
 - A delete request that Kubernetes refuses for a different cause gives a log record. The next pass tries again.
 
 The API call:
@@ -1148,14 +1151,17 @@ Results that stay possible:
 | `internal/policy/decode.go` | The key `templates` with the rules of section 4. The key `base` uses the fields of `defaults` and refuses the keys of section 4. The checks of `base` and of the merge of `defaults` and `base`. The rules for the names of the profiles, for the patterns, for `lockedEnv`, and for `defaultNetworkProfile`. |
 | `internal/policy/policy.go` | `TemplateRules` and `Set.TemplateRules()`. The type `Status`. The fields `UserTemplate` and `Blocked` of `Policy`. Export `complete` as `Policy.Complete`. Export `Spec.clone` and `Spec.overlay` as `Spec.Clone` and `Spec.Overlay`: `Rules.Policy` uses them for the sequence `defaults`, `base`, template. Export the list of the reserved names and the limits of `OPEN_TERMINAL_EXECUTE_TIMEOUT` as functions that return no text. `validateEnv` gets the maximum number of variables as a parameter: 128 for a policy with `UserTemplate`, and 64 for each other policy (section 6). `Store.Lookup` and `Store.Synced`. The package comment says that a policy is a file policy or a user template. |
 | `internal/backend/backend.go` | The error `ErrTemplateRules` and the type `RulesError` (section 7.5). |
-| `internal/api/api.go` | The three write calls with the tables of sections 5.2 to 5.4, and the constant `maxTemplateBody`. The status call (section 5.1). The reply for a user template from `Entry.Data`, with the two output fields (section 5.5). The interface `Policies` gets `Lookup` and `Synced`. The new interface `Templates` and the field `Templates` of `Handler` (section 7.3): `Rules`, `Entry`, `Entries`, `Create`, `Update`, and `MarkDeleting`. The interface `Instances` gets `DeleteTemplate` and `TemplateObjects`, with the results of section 7.7. The status 409 for `ErrTemplateRules`. The 503 replies of section 7.3. The field `Logger` of `Handler` and the audit records of section 5.7. The package comment does not say "Templates are read-only". |
-| `internal/api/api_test.go` | The test double `fakeInstances` gets the two new methods. |
+| `internal/api/api.go` | The three write calls with the tables of sections 5.2 to 5.4, and the constant `maxTemplateBody`. The status call (section 5.1). The reply for a user template from `Entry.Data`, with the two output fields (section 5.5). The interface `Policies` gets `Lookup` and `Synced`. The new interface `Templates` and the field `Templates` of `Handler` (section 7.3): `Rules`, `Entry`, `Entries`, `Create`, `Update`, and `MarkDeleting`. The interface `Instances` gets `DeleteTemplate`, `TemplateObjects`, and `ObjectsWithID`, with the results of section 7.7. The status 409 for `ErrTemplateRules`. The 503 replies of section 7.3. The field `Logger` of `Handler` and the audit records of section 5.7. The package comment does not say "Templates are read-only". |
+| `internal/api/api_test.go` | The test double `fakeInstances` gets the three new methods. |
 | `internal/server/server_test.go` | The test of the status 403 for `POST`, `PATCH`, and `DELETE` stays. It operates with the function off, and it uses a file policy. |
 | `internal/kubetest/` | A new package for tests. It has the reactors of `strictVolumes` (`internal/kube/apiserver_test.go`) in a general form, for one resource name: a new resource version at each write, and the status 409 for an old version or a wrong UID. The tests of `internal/kube` and of `internal/template` use it. |
 | `internal/proxy/proxy.go`, `ws.go` | `resolveRoute` uses `Lookup` (section 7.3). The status 409 and the close code 4003 for `ErrTemplateRules`, with the kind `rules` (section 7.5). |
-| `internal/kube/manager.go` | The interface `Policies` gets `Lookup` and `Synced`. `Synced`, `NotReadyReason`, and `Run` (section 7.6). `orphan` and `emptyVolume` (section 7.3). `start`, `startBy`, `Restart`, the second read in `createObjects`, and the field `template` of the state (section 7.5). `unbounded` and `volumeCountLocked` (section 7.4). `Config.Templates`, `deleteTemplatePass`, `DeleteTemplate`, and `TemplateObjects` (section 7.7). |
-| `internal/kube/reaper.go` | `idleTimeout`, `maxLifetime` of specification 04, and `expired` use `Lookup` (section 7.3). The case for a template in deletion in `Reap`. The function `continueTemplateDeletes` with the hold time. The warning for a delete of more than 10 minutes (section 7.7). The rule of specification 05, section 4.4, for the policies with `UserTemplate`: `reapSchedules` writes one record for all user templates, with the key `templates.base`. |
-| `internal/kube/network.go` | `MissingPermissions` and `RequiredPermissions` get the parameter `templates bool` (section 7.1). `reconcileNetworkPolicies` uses `Lookup`, and the new function `recordedNetwork` for a held template (section 7.3). |
+| `internal/kube/manager.go` | The interface `Policies` gets `Lookup` and `Synced`. `Synced`, `NotReadyReason`, and `Run` (section 7.6). `orphan`, `orphanPod`, `orphanVolume`, and `emptyVolume` (section 7.3). `start`, `startBy`, `Restart`, the second read in `createObjects`, and the field `template` of the state (section 7.5). `unbounded` and `volumeCountLocked` (section 7.4). `Config.Templates`, `deleteTemplatePass`, `DeleteTemplate`, `TemplateObjects`, and `ObjectsWithID` (section 7.7). The field `userTemplate` of the state, and the steps for the source in the starts and in the operations (section 7.3.1). |
+| `internal/kube/source.go` | New. The rules for the source of an object: `ownPolicy`, `podPolicy`, `volumePolicy`, `requestPolicy`, `adoptVolume`, `volumeStaysWithTemplate`, and the refusals (section 7.3.1). |
+| `internal/kube/objects.go` | The label `LabelSource` with its two values, and `templateMade` (section 7.3.1). |
+| `internal/scope/scope.go` | The field `UserTemplate` of `Ref` (section 7.3.1). |
+| `internal/kube/reaper.go` | `idleTimeout` and `maxLifetime` of specification 04 use `podPolicy`, and `expired` uses `volumePolicy` (sections 7.3 and 7.3.1). The case for a template in deletion in `Reap`. The function `continueTemplateDeletes` with the hold time. The warning for a delete of more than 10 minutes (section 7.7). The rule of specification 05, section 4.4, for the policies with `UserTemplate`: `reapSchedules` writes one record for all user templates, with the key `templates.base`. |
+| `internal/kube/network.go` | `MissingPermissions` and `RequiredPermissions` get the parameter `templates bool` (section 7.1). `reconcileNetworkPolicies` uses `podPolicy`, and the new function `recordedNetwork` for a held template (section 7.3). |
 | `internal/metrics` | No new metric. New label values: the reason `template_deleted` in `warren_sandbox_reaps_total` and `warren_volume_deletes_total`, the kind `rules` in `warren_proxy_errors_total`, and the result `rules` in `warren_sandbox_creates_total`. |
 | `cmd/warren/main.go` | Read the switch at the start. Make the store and the source. Give the source to the API, the proxy, and the manager. Start `Store.Run` before `Manager.Run`. Call `Source.SetRules` at the start with the function on. `watchPolicies` compares the switch and calls `Source.SetRules` (sections 4.1, 7.2, and 7.3). Give the source to the field `Templates` of `api.Handler`. The parameter of `MissingPermissions`. The warnings for `--max-volumes` and for the development mode. The warnings of specifications 04 and 07 for the policy of `Rules.Base` (section 4). The log record of `Source.Conflicts` (section 7.1). |
 | `deploy/helm/warren` | The design is specification 02, section 4.9: the value `templates.rbac`, the rule for `configmaps` in the Role, the pod annotation `warren.coderpunch.io/user-templates`, the render case RT12, and one step of the check `chart`. The pull request of phase 2 of this work makes these changes. |
@@ -1285,6 +1291,9 @@ Update `threat-model.md` with these rows:
 | Each request and each operation of a user template for the sandbox of a previous file policy gets its error. The pod and the volume do not change. The log has one warning in 10 minutes. | `internal/kube` | Section 7.3.1 |
 | A file policy starts on a volume of a user template: the source is `file` before the pod exists, and a later delete of the template keeps the volume. A volume that the file policy did not use goes away. | `internal/kube` | Section 7.3.1 |
 | The patch of the source gets a conflict, or fails. A delete request of the user template gets a conflict with that patch. The policy changes its source in the middle of a start or of a reset. | `internal/kube` | Section 7.3.1 |
+| The volume cache is late, or a second process with a different policy file uses the volume in the middle of a start: the user template gets no lease on a volume with the source `file`. | `internal/kube` | Section 7.3.1 |
+| A start of a user template fails while Kubernetes writes its new volume: the volume goes away. | `internal/kube` | Section 7.3.1 |
+| The delete call of a template does not stop a pod with the source `file`. | `internal/kube` | Sections 7.3.1 and 7.7 |
 | The make call counts the objects of a file policy with the ID. The change of the scope does not. The API and the proxy give the source of the policy to the backend. | `internal/api`, `internal/server` | Sections 5.2, 5.3, and 7.3.1 |
 | A ConfigMap with the label and a name that gives no valid ID: the store ignores it and writes one log record. An annotation `deleting` with a value that is not a time puts the template in deletion. | `internal/template` | Section 7.1 |
 | Each write call writes its audit record of section 5.7. No record has the name of the template, the text of the image, or a value of a variable. | `internal/api`, `internal/kube` | R15 |
@@ -1396,7 +1405,7 @@ Each pull request changes the documents of section 12 that describe its part.
 - `docs/templates.md` also has these procedures: the switch needs a new start of warren (section 4.1), the cleanup after the function is off (section 4.1), and the repair of a held template.
 - The repair of a held template has two methods: correct the key `template.json` with `kubectl edit`, or write the annotation `warren.coderpunch.io/deleting` with `kubectl annotate`. The reaper then does steps 2 and 3 of section 5.4 (section 7.7). With the text of sections 5.4 and 5.5, Open WebUI 0.13.4 cannot send the delete call for a held template. Thus the procedure gives the delete with `kubectl` (open item O25).
 - `docs/templates.md` also has the procedure for the 409 reply of R16: an administrator deletes the pods and the volumes that have the label with the ID.
-- `docs/templates.md` also has the procedures for a file policy and a user template with the same ID, and the command that adds the source label to the volumes of a development version (section 7.3.1).
+- `docs/templates.md` also has the procedures for a file policy and a user template with the same ID (one for a template that is necessary, and one for a template that is not), and the command that adds the source label to the volumes of a development version (section 7.3.1).
 - `docs/templates.md` tells the administrator these rules: the times and the schedule of `defaults` and `base` (section 4, open item O15), and the readers of the variables (section 7.1).
 - `docs/templates.md` has the list of the names that a user template cannot set, with the cause for each name (section 6). It names the variables that the public documentation recommends and that warren refuses.
 - `docs/templates.md` has the facts about the setup script (section 6). The script operates at each start, before the sandbox is ready. A long script can cause a start that fails.

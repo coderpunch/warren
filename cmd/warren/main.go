@@ -598,7 +598,8 @@ func logConflicts(source *template.Source, logger *slog.Logger) {
 
 // conflictRecord is the text of the record of logConflicts.
 const conflictRecord = "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. " +
-	"First delete the ConfigMap. Then change the ID of the policy if that is necessary: with a new ID, its sandboxes start with new, empty volumes (docs/templates.md, section 8.4)."
+	"If the user template is necessary, change the ID of the policy, and keep the ConfigMap. If it is not necessary, delete the ConfigMap. " +
+	"With a new ID of the policy, its sandboxes start with new, empty volumes (docs/templates.md, section 8.4)."
 
 // reportConflicts waits until the template cache is complete, then writes
 // the records of logConflicts. It returns when the context ends.

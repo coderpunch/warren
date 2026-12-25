@@ -374,7 +374,7 @@ The delete of a user template deletes only the objects of the user template. If 
 
 ### 8.4 A file policy and a ConfigMap with the same ID
 
-Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of a changed policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. First delete the ConfigMap. Then change the ID of the policy if that is necessary: with a new ID, its sandboxes start with new, empty volumes (docs/templates.md, section 8.4)."
+Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of a changed policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. If the user template is necessary, change the ID of the policy, and keep the ConfigMap. If it is not necessary, delete the ConfigMap. With a new ID of the policy, its sandboxes start with new, empty volumes (docs/templates.md, section 8.4)."
 
 While the file policy has the ID:
 
@@ -382,11 +382,21 @@ While the file policy has the ID:
 - The volumes of the user template are volumes of the file policy. When a user of the file policy starts a sandbox that has such a volume, warren changes the label `warren.coderpunch.io/source` of the volume to `file`. The volume then stays when a person deletes the user template. That user gets the files of the volume. A volume that no such user starts keeps the value `template`.
 - The reaper does not continue a delete of the user template. It deletes nothing, and writes one error record.
 
-Do these steps in this sequence:
+Warren refuses a make call with the ID of a file policy. Thus the user template is usually older than the ID of the policy: an administrator added a policy, or changed its ID, and persons already used the template.
 
-1. Delete the ConfigMap:
+**The user template is necessary.** Change the ID of the policy to a text that is not a UUID, and keep the ConfigMap:
+
+- The user template is in use again, with the volumes that have the source `template`. If the template is in deletion, its delete continues, and deletes these volumes.
+- The sandboxes of the policy start with new, empty volumes. The volumes that the policy used keep the old ID and the source `file`. The user template cannot use them. Section 8.5 applies to them.
+
+Do not delete the ConfigMap in this case. A template that a person makes again in Open WebUI gets a new ID, and its users do not find their volumes.
+
+**The user template is not necessary.** Do these steps in this sequence:
+
+1. Save the ConfigMap, then delete it. The image, the variables, and the setup script of the template are only in the ConfigMap:
 
    ```bash
+   kubectl -n <sandbox namespace> get configmap warren-template-<template id> -o yaml > warren-template-<template id>.yaml
    kubectl -n <sandbox namespace> delete configmap warren-template-<template id>
    ```
 
@@ -398,8 +408,6 @@ Do these steps in this sequence:
 
 3. If it is necessary, change the ID of the policy to a text that is not a UUID. The sandboxes of the policy then start with new, empty volumes. The old volumes keep the old ID ([policies.md](policies.md), section 11.1).
 
-If you change the ID of the policy before step 1, the user template is in use again, or its delete continues. The volumes of the file policy stay in the two cases. Section 8.5 applies to them.
-
 ### 8.5 A user template with the ID of a previous file policy
 
 Each pod and each volume has the label `warren.coderpunch.io/source`. The value is `file` for an object of a file policy, and `template` for an object of a user template. Warren reads an object with no such label, or with a different value, as an object of a file policy.
@@ -408,12 +416,12 @@ When the file policy goes away, or gets a new ID, a user template with the same 
 
 - Warren stops the pods of the file policy with the reason `no_policy`. It keeps the volumes with no time limit, as for each removed policy ([policies.md](policies.md), section 11.1).
 - The delete, the retention time, and the reset schedule of the user template do not apply to these volumes.
-- A user whose sandbox has such a volume cannot start the sandbox of the user template. The request gets the status 502 with the text `The terminal cannot start. Tell an administrator.` The stop, reset, and delete operations of the management API get the status 502. They change nothing.
+- A user whose sandbox has such a volume cannot start the sandbox of the user template. The request gets the status 502 with the text `The terminal cannot start. Tell an administrator.` The reset and delete operations of the management API get the status 502. The stop operation gets it only while the pod of the file policy exists. With no pod, the stop operation is successful. These operations change nothing.
 - Warren writes this warning, one time in 10 minutes for each sandbox: "a user template has the ID of a previous file policy, and a sandbox of that policy has this name. Warren refuses the request, and changes no object." The field `sandbox` has the name of the volume, and the field `template` has the ID.
 
 Do one of these procedures:
 
-- Put the policy back into the file with its ID. Its users then find their files. Then do the steps of section 8.4.
+- Put the policy back into the file with its ID. Its users then find their files. Then do the procedure of section 8.4 for a user template that is not necessary.
 - Make a new template in Open WebUI. It gets a new ID. Then delete the old template. The volumes of the file policy stay.
 - If the files are not necessary, delete the volume: `kubectl -n <sandbox namespace> delete pvc <sandbox>`. The next request makes a new, empty volume.
 - If the files are files of the user template, give the volume back to it: `kubectl -n <sandbox namespace> label --overwrite pvc <sandbox> warren.coderpunch.io/source=template`. An example is a file policy that had the ID for a short time and whose pod did not start (section 8.4). Do this only if you are sure that no user of the file policy wrote a file: the users of the template get the files, and the delete of the template deletes them.
