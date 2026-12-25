@@ -38,7 +38,7 @@ func (e *testEnv) reaps() int {
 // the end of the test.
 func (e *testEnv) run() {
 	e.t.Helper()
-	e.m.enforcement.Store(enforcementUnknown)
+	e.m.setEnforcement(enforcementUnknown)
 	e.m.otherPolicies.Store(-1)
 	e.m.networkReady.Store(false)
 	if e.m.cfg.CanaryRetry == time.Minute {
@@ -106,13 +106,16 @@ func TestRunIsNotReadyBeforeTheNetworkTest(t *testing.T) {
 		}
 		return errTimeout
 	})
+	// With a second runtime class, warren is ready when that class has the
+	// proof: a set with one class.
+	e.usePolicies(oneClass)
 	e.m.cfg.ReapInterval = 10 * time.Millisecond
 	if err := e.client.NetworkingV1().NetworkPolicies(testNamespace).Delete(context.Background(), defaultDenyName, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	e.run()
 	waitFor(t, "result of the test on a cluster that ignores network policies", func() bool {
-		return e.m.enforcement.Load() == enforcementAbsent
+		return e.m.enforcementOf("") == enforcementAbsent
 	})
 	if _, ok := e.networkPolicies()[defaultDenyName]; !ok {
 		t.Error("Run did the test before it made the policy of the namespace")
@@ -157,7 +160,7 @@ func TestRunWaitsForTheNamespacePolicy(t *testing.T) {
 	if e.m.Ready() || !strings.Contains(e.m.NotReadyReason(), "forbidden") {
 		t.Errorf("ready = %v, reason = %q, want not ready with the cause", e.m.Ready(), e.m.NotReadyReason())
 	}
-	if n := len(e.canaries()); n != 0 || e.m.enforcement.Load() != enforcementUnknown {
+	if n := len(e.canaries()); n != 0 || e.m.enforcementOf("") != enforcementUnknown {
 		t.Errorf("warren did the network test with no policy for the namespace: test pods = %d", n)
 	}
 	refused.Store(false)
@@ -179,7 +182,7 @@ func TestRunRepeatsTheNetworkTest(t *testing.T) {
 	waitFor(t, "ready", e.m.Ready)
 	// The network plugin stops while warren operates.
 	ignores.Store(true)
-	waitFor(t, "not ready after a later test", func() bool { return e.m.enforcement.Load() == enforcementAbsent })
+	waitFor(t, "not ready after a later test", func() bool { return e.m.enforcementOf("") == enforcementAbsent })
 	if e.m.Ready() {
 		t.Error("the manager is ready after a test that shows no network policies")
 	}
@@ -199,7 +202,7 @@ policies:
   - {id: other, name: Other image, scope: user, image: registry.example/other:1, imagePullSecrets: [other-key], nodeSelector: {pool: other}}
   - {id: personal, name: Personal, scope: user}
 `)
-	pod := e.m.buildCanary("warren-canary-00000000")
+	pod := e.m.buildCanary("warren-canary-00000000", "")
 	if got := pod.Spec.ImagePullSecrets; len(got) != 1 || got[0].Name != "registry-key" {
 		t.Errorf("pull secrets of the test pod = %v, want those of the policy with the default image", got)
 	}
@@ -464,8 +467,8 @@ func TestNetworkTestWhoseTestPodGoesAway(t *testing.T) {
 			}
 			return errTimeout
 		})
-		e.m.examineEnforcement(ctx)
-		if e.m.enforcement.Load() != enforcementUnknown || e.m.Ready() {
+		e.m.examineEnforcement(ctx, "")
+		if e.m.enforcementOf("") != enforcementUnknown || e.m.Ready() {
 			t.Fatalf("%s: a connection error to a test pod that is gone was the proof that the cluster applies network policies", way)
 		}
 		if reason := e.m.NotReadyReason(); !strings.Contains(reason, "test pod") {
@@ -482,11 +485,11 @@ func TestNetworkTestWhoseTestPodGoesAway(t *testing.T) {
 func TestNetworkTestKeepsTheTestPodOfASecondProcess(t *testing.T) {
 	e, _ := canaryEnv(t, func(int32) error { return errTimeout })
 	ctx := context.Background()
-	other := e.m.buildCanary("warren-canary-11111111")
+	other := e.m.buildCanary("warren-canary-11111111", "")
 	if _, err := e.client.CoreV1().Pods(testNamespace).Create(ctx, other, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	e.m.examineEnforcement(ctx)
+	e.m.examineEnforcement(ctx, "")
 	if !e.m.Ready() {
 		t.Fatalf("not ready: %s", e.m.NotReadyReason())
 	}
@@ -502,7 +505,7 @@ func TestStopAndDeleteWhenTheClusterIgnoresNetworkPolicies(t *testing.T) {
 	alice, bob := userRef("alice"), templateRef("kept", "bob")
 	e.acquire(alice).Release()
 	e.acquire(bob).Release()
-	e.m.enforcement.Store(enforcementAbsent)
+	e.m.setEnforcement(enforcementAbsent)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if !e.m.Synced() || e.m.Ready() {
@@ -680,23 +683,23 @@ func TestTwoProcessesOnAClusterThatIgnoresNetworkPolicies(t *testing.T) {
 		return false, nil, nil
 	})
 	first := e.m
-	first.enforcement.Store(enforcementUnknown)
+	first.setEnforcement(enforcementUnknown)
 	cfg := first.cfg
 	second := e.newManager(cfg)
-	second.enforcement.Store(enforcementUnknown)
+	second.setEnforcement(enforcementUnknown)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		first.examineEnforcement(ctx)
+		first.examineEnforcement(ctx, "")
 	}()
 	// The first process is in the last step of its test: its connections are
 	// successful. Now the second process starts its test.
 	waitFor(t, "last step of the first test", func() bool { return dials.Load() >= 3 })
-	second.examineEnforcement(ctx)
+	second.examineEnforcement(ctx, "")
 	<-done
-	if first.enforcement.Load() == enforcementProven || second.enforcement.Load() == enforcementProven {
-		t.Errorf("results = %d and %d: a process found that the cluster applies network policies", first.enforcement.Load(), second.enforcement.Load())
+	if first.enforcementOf("") == enforcementProven || second.enforcementOf("") == enforcementProven {
+		t.Errorf("results = %d and %d: a process found that the cluster applies network policies", first.enforcementOf(""), second.enforcementOf(""))
 	}
 	if first.Ready() || second.Ready() {
 		t.Error("a process is ready on a cluster that ignores network policies")
@@ -794,7 +797,7 @@ func TestSandboxOfAPreviousVersionOnAClusterThatIgnoresNetworkPolicies(t *testin
 
 	e.run()
 	waitFor(t, "result of the test on a cluster that ignores network policies", func() bool {
-		return e.m.enforcement.Load() == enforcementAbsent
+		return e.m.enforcementOf("") == enforcementAbsent
 	})
 	before := e.reaps()
 	waitFor(t, "three runs of the reaper after the test", func() bool { return e.reaps() >= before+3 })
@@ -811,7 +814,7 @@ func TestSandboxOfAPreviousVersionOnAClusterThatIgnoresNetworkPolicies(t *testin
 	// namespace now refuses all connections of the old pod.
 	ignores.Store(false)
 	waitFor(t, "stop of the sandbox of the previous version", func() bool { return e.podDeletes(name) > 0 })
-	if e.m.enforcement.Load() != enforcementProven {
+	if e.m.enforcementOf("") != enforcementProven {
 		t.Error("warren stopped the sandbox of the previous version before the proof that the cluster applies network policies")
 	}
 	waitFor(t, "ready", e.m.Ready)
@@ -855,8 +858,8 @@ func TestReaperRulesForASandboxOfAPreviousVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"the network test has no result":       func(_ *testing.T, e *testEnv) { e.m.enforcement.Store(enforcementUnknown) },
-		"the cluster ignores network policies": func(_ *testing.T, e *testEnv) { e.m.enforcement.Store(enforcementAbsent) },
+		"the network test has no result":       func(_ *testing.T, e *testEnv) { e.m.setEnforcement(enforcementUnknown) },
+		"the cluster ignores network policies": func(_ *testing.T, e *testEnv) { e.m.setEnforcement(enforcementAbsent) },
 	}
 	for state, prepare := range states {
 		t.Run(state, func(t *testing.T) {
@@ -944,7 +947,7 @@ func TestReadinessReportHasTheCauseOfItsCondition(t *testing.T) {
 	e.refuseCanary(&full, "exceeded quota")
 	e.m.Reap(ctx)
 	// A network test ends after the reaper found the problem.
-	e.m.examineEnforcement(ctx)
+	e.m.examineEnforcement(ctx, "")
 	reason := e.m.NotReadyReason()
 	if !strings.Contains(reason, "has no network policy") || !strings.Contains(reason, "admission webhook") {
 		t.Fatalf("reason = %q, want the policy of the namespace and its cause", reason)
@@ -1019,6 +1022,8 @@ func TestConflictAtTheRepairOfTheNamespacePolicy(t *testing.T) {
 // time of a warren that is not ready (docs/isolation.md, section 4).
 func TestNextTestAfterATestThatIsNotPossible(t *testing.T) {
 	e, _ := canaryEnv(t, func(int32) error { return errTimeout })
+	// The test counts test pods: a set with one runtime class.
+	e.usePolicies(oneClass)
 	e.m.cfg.ReapInterval = 10 * time.Millisecond
 	e.m.cfg.CanaryInterval = 500 * time.Millisecond
 	e.m.cfg.CanaryRetry = 5 * time.Millisecond
@@ -1052,7 +1057,7 @@ func TestNotReadyRefusesEachNewRequest(t *testing.T) {
 	req := userRef("alice")
 	open := e.acquire(req)
 	defer open.Release()
-	e.m.enforcement.Store(enforcementAbsent)
+	e.m.setEnforcement(enforcementAbsent)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if _, err := e.m.Acquire(ctx, req); !errors.Is(err, backend.ErrNotReady) {
@@ -1072,7 +1077,7 @@ func TestNotReadyRefusesEachNewRequest(t *testing.T) {
 var notReadyStates = map[string]func(m *Manager){
 	// A test of the network plugin showed that the cluster does not apply
 	// network policies.
-	"the cluster ignores network policies": func(m *Manager) { m.enforcement.Store(enforcementAbsent) },
+	"the cluster ignores network policies": func(m *Manager) { m.setEnforcement(enforcementAbsent) },
 	// The reaper could not repair the policy of the namespace.
 	"the namespace has no policy": func(m *Manager) { m.networkReady.Store(false) },
 }

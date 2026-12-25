@@ -1,8 +1,12 @@
 // Package policy reads the named sandbox policies.
 //
-// An administrator defines policies in a YAML file. Warren shows each policy
-// to Open WebUI as one read-only template (docs/protocol.md, section 4.6).
-// docs/policies.md describes the file.
+// A policy is a file policy or a user template. An administrator defines
+// the file policies in a YAML file. Warren shows each file policy to Open
+// WebUI as one read-only template (docs/protocol.md, section 4.6).
+// docs/policies.md describes the file. A user template is a template that
+// Open WebUI makes with the management API, inside the template rules of
+// the file (the key "templates", docs/specs/06-writable-templates.md).
+// Package internal/template makes the policy of a user template.
 package policy
 
 import (
@@ -14,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/coderpunch/warren/internal/schedule"
 	"github.com/coderpunch/warren/internal/scope"
 )
 
@@ -38,7 +44,24 @@ type Policy struct {
 	Users []string
 	// Spec has the settings of the sandbox.
 	Spec
+	// UserTemplate is true for the policy of a user template.
+	UserTemplate bool
+	// Blocked has the text of the violation of a blocked user template
+	// (StatusBlocked). It is empty for each other policy.
+	Blocked string
 }
+
+// Status is the state of a template ID in the source of policies.
+type Status int
+
+const (
+	StatusAbsent   Status = iota // No file policy and no user template has the ID.
+	StatusUsable                 // A sandbox can start.
+	StatusBlocked                // The stored data violates the template rules.
+	StatusHeld                   // The ConfigMap exists, and warren cannot read it.
+	StatusDeleting               // A delete of the template is in progress.
+	StatusUnknown                // The template cache is not complete.
+)
 
 // Spec has the settings that a policy and the defaults of the file can set.
 // A zero value means "not set".
@@ -56,7 +79,10 @@ type Spec struct {
 	Env map[string]string
 	// IdleTimeout is the time after which warren stops a sandbox that had
 	// no use. Nil means the default of warren. Zero means never.
-	IdleTimeout  *time.Duration
+	IdleTimeout *time.Duration
+	// MaxLifetime is the maximum age of a pod. Warren then stops the pod,
+	// also during use. Nil means the default of warren. Zero means never.
+	MaxLifetime  *time.Duration
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
 	// Network has the network connections that the sandbox can open.
@@ -71,6 +97,11 @@ type Spec struct {
 	// of the sandbox are then different user IDs on the node, and different
 	// for each sandbox. The cluster must support it. Nil means no.
 	UserNamespace *bool
+	// Reset is the schedule of the scheduled reset
+	// (docs/specs/05-scheduled-reset.md). Nil means that the file sets no
+	// key "reset". A policy with a nil schedule, or with the value "none",
+	// has no schedule.
+	Reset *schedule.Schedule
 }
 
 // EgressMode says which connections a sandbox can open by default.
@@ -165,15 +196,35 @@ type Storage struct {
 // Persistent reports whether the home directory stays when the sandbox stops.
 func (p Policy) Persistent() bool { return p.Storage.Type == StoragePersistent }
 
+// ClassWarningText is the text of the warning for a policy with
+// userNamespace: true and a runtime class (docs/specs/07-kata-microvm.md,
+// section 5.4).
+const ClassWarningText = "The policy has userNamespace: true and a runtime class. The cluster checks of warren do not prove this combination. " +
+	"With a runtime that uses virtual machines, the user IDs in the sandbox show nothing about the user IDs on the node."
+
+// ClassWarning returns ClassWarningText when the policy has
+// userNamespace: true and a runtime class, and an empty text if not. The
+// Kubernetes documentation does not define the user namespace for a runtime
+// that uses virtual machines. Warren does not refuse the combination: a
+// different runtime class can support it.
+func (p Policy) ClassWarning() string {
+	if p.UserNamespace != nil && *p.UserNamespace && p.RuntimeClassName != "" {
+		return ClassWarningText
+	}
+	return ""
+}
+
 // Allows reports whether a user can use the policy.
 func (p Policy) Allows(userID string) bool {
 	return len(p.Users) == 0 || slices.Contains(p.Users, userID)
 }
 
-// Set is a group of policies with unique IDs.
+// Set is a group of policies with unique IDs, and the template rules of
+// the file.
 type Set struct {
-	byID  map[string]Policy
-	order []string
+	byID      map[string]Policy
+	order     []string
+	templates TemplateRules
 }
 
 var idPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -195,16 +246,21 @@ func Load(path string) (*Set, error) {
 // unknown key, a duplicate key, a second YAML document, or a value of the
 // wrong type is an error.
 func Parse(data []byte) (*Set, error) {
-	defaults, policies, lines, err := decodeFile(data)
+	defaults, policies, lines, templates, err := decodeFile(data)
 	if err != nil {
 		return nil, err
 	}
 	for i := range policies {
-		spec := defaults.clone()
-		spec.overlay(policies[i].Spec)
+		spec := defaults.Clone()
+		spec.Overlay(policies[i].Spec)
 		policies[i].Spec = spec
 	}
-	return newSet(policies, lines)
+	set, err := newSet(policies, lines)
+	if err != nil {
+		return nil, err
+	}
+	set.templates = templates
+	return set, nil
 }
 
 // NewSet makes a set from a list of policies. It gives the built-in default
@@ -223,10 +279,10 @@ func newSet(policies []Policy, lines []int) (*Set, error) {
 		}
 		return fmt.Sprintf("line %d: policy %d", lines[i], i+1)
 	}
-	s := &Set{byID: make(map[string]Policy, len(policies))}
+	s := &Set{byID: make(map[string]Policy, len(policies)), templates: DefaultTemplateRules(Spec{})}
 	for i, p := range policies {
-		p.Spec = p.Spec.clone()
-		p.complete()
+		p.Spec = p.Spec.Clone()
+		p.Complete()
 		if err := p.Validate(); err != nil {
 			return nil, fmt.Errorf("%s (%q): %w", where(i), p.ID, err)
 		}
@@ -239,6 +295,111 @@ func newSet(policies []Policy, lines []int) (*Set, error) {
 	sort.Strings(s.order)
 	return s, nil
 }
+
+// TemplateRules has the values of the key "templates" of the policy file
+// after the parser examined them, and the defaults of the file
+// (docs/specs/06-writable-templates.md, section 4). Package
+// internal/template makes the rules for the user templates from it.
+type TemplateRules struct {
+	// Enabled turns the user templates on. Warren reads it only at its
+	// start.
+	Enabled bool
+	// MaxTemplates is the maximum number of user templates.
+	MaxTemplates int
+	// Scopes has the scopes that a user template can have.
+	Scopes []scope.Kind
+	// Limits has the maximums for a user template.
+	Limits TemplateLimits
+	// AllowedImages has the patterns for the images that a user template
+	// can set. Empty means that a user template cannot set an image.
+	AllowedImages []string
+	// NetworkProfiles has the network setting of each profile name. Each
+	// setting has an egress mode.
+	NetworkProfiles map[string]Network
+	// DefaultNetworkProfile is the profile of a user template that sets
+	// none. It is a name of NetworkProfiles.
+	DefaultNetworkProfile string
+	// Base has the settings that each user template gets. It sets no
+	// image, no network, no limit, and no storage type.
+	Base Spec
+	// LockedEnv has more names of variables that a user template cannot
+	// set. Each name of Base.Env is also locked.
+	LockedEnv []string
+	// Defaults has the defaults of the file.
+	Defaults Spec
+}
+
+// TemplateLimits has the maximum of the CPU limit, of the memory limit, and
+// of the storage size of a user template.
+type TemplateLimits struct {
+	CPU, Memory, Storage resource.Quantity
+}
+
+// Default values of the key "templates".
+const (
+	defaultMaxTemplates = 100
+	// defaultNetworkProfile is the default of templates.defaultNetworkProfile.
+	defaultNetworkProfile = "internet"
+	maxNetworkProfiles    = 32
+	maxLockedEnv          = 64
+)
+
+// DefaultTemplateRules returns the template rules of a file with no key
+// "templates" and with the given defaults.
+func DefaultTemplateRules(defaults Spec) TemplateRules {
+	return TemplateRules{
+		MaxTemplates: defaultMaxTemplates,
+		Scopes:       []scope.Kind{scope.KindUser, scope.KindChat, scope.KindShared},
+		Limits: TemplateLimits{
+			CPU:     defaultLimits[corev1.ResourceCPU].DeepCopy(),
+			Memory:  defaultLimits[corev1.ResourceMemory].DeepCopy(),
+			Storage: defaultStorageSize.DeepCopy(),
+		},
+		NetworkProfiles: map[string]Network{
+			string(EgressInternet): {Egress: EgressInternet},
+			string(EgressNone):     {Egress: EgressNone},
+		},
+		DefaultNetworkProfile: defaultNetworkProfile,
+		Defaults:              defaults.Clone(),
+	}
+}
+
+// Clone returns a copy that shares no map and no list with t.
+func (t TemplateRules) Clone() TemplateRules {
+	out := t
+	out.Scopes = slices.Clone(t.Scopes)
+	out.Limits = TemplateLimits{CPU: t.Limits.CPU.DeepCopy(), Memory: t.Limits.Memory.DeepCopy(), Storage: t.Limits.Storage.DeepCopy()}
+	out.AllowedImages = slices.Clone(t.AllowedImages)
+	if t.NetworkProfiles != nil {
+		out.NetworkProfiles = make(map[string]Network, len(t.NetworkProfiles))
+		for name, n := range t.NetworkProfiles {
+			out.NetworkProfiles[name] = Spec{Network: n}.Clone().Network
+		}
+	}
+	out.Base = t.Base.Clone()
+	out.LockedEnv = slices.Clone(t.LockedEnv)
+	out.Defaults = t.Defaults.Clone()
+	return out
+}
+
+// ProfileNames returns the names of the network profiles, sorted.
+func (t TemplateRules) ProfileNames() []string {
+	out := make([]string, 0, len(t.NetworkProfiles))
+	for name := range t.NetworkProfiles {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TemplateRules returns the template rules of the file. A set that does not
+// come from a file has the default rules. The result is a copy.
+//
+// The rules of the set are not always the rules in use: warren keeps its
+// rules when the switch "enabled" of a new file is different
+// (docs/specs/06-writable-templates.md, section 4.1). The holder of the
+// rules in use is template.Source.
+func (s *Set) TemplateRules() TemplateRules { return s.templates.Clone() }
 
 // Built-in defaults. A sandbox with no limits can use all resources of its
 // node, thus each sandbox gets limits unless the file sets other values.
@@ -256,8 +417,8 @@ var (
 	defaultStorageSize = resource.MustParse("1Gi")
 )
 
-// complete gives the built-in default to each setting that has no value.
-func (p *Policy) complete() {
+// Complete gives the built-in default to each setting that has no value.
+func (p *Policy) Complete() {
 	if p.Storage.Type == "" {
 		if unboundedScope(p.Scope) {
 			p.Storage.Type = StorageEphemeral
@@ -303,8 +464,8 @@ func unboundedScope(k scope.Kind) bool {
 	return k == scope.KindChat || k == scope.KindModel
 }
 
-// clone returns a copy that shares no map and no list with s.
-func (s Spec) clone() Spec {
+// Clone returns a copy that shares no map and no list with s.
+func (s Spec) Clone() Spec {
 	out := s
 	out.ImagePullSecrets = slices.Clone(s.ImagePullSecrets)
 	out.Resources = *s.Resources.DeepCopy()
@@ -320,6 +481,10 @@ func (s Spec) clone() Spec {
 	if s.IdleTimeout != nil {
 		d := *s.IdleTimeout
 		out.IdleTimeout = &d
+	}
+	if s.MaxLifetime != nil {
+		d := *s.MaxLifetime
+		out.MaxLifetime = &d
 	}
 	out.NodeSelector = cloneMap(s.NodeSelector)
 	if s.Network.DNS != nil {
@@ -341,6 +506,10 @@ func (s Spec) clone() Spec {
 		b := *s.UserNamespace
 		out.UserNamespace = &b
 	}
+	if s.Reset != nil {
+		r := *s.Reset
+		out.Reset = &r
+	}
 	if s.Tolerations != nil {
 		out.Tolerations = make([]corev1.Toleration, len(s.Tolerations))
 		for i := range s.Tolerations {
@@ -361,12 +530,12 @@ func cloneMap(m map[string]string) map[string]string {
 	return out
 }
 
-// overlay puts each setting of src that has a value into s. The environment
+// Overlay puts each setting of src that has a value into s. The environment
 // variables and the resources get the keys of src. Each other list or
 // mapping of src replaces the value of s: a node selector with one key more
 // selects different nodes.
-func (s *Spec) overlay(src Spec) {
-	src = src.clone()
+func (s *Spec) Overlay(src Spec) {
+	src = src.Clone()
 	if src.Image != "" {
 		s.Image = src.Image
 	}
@@ -412,6 +581,9 @@ func (s *Spec) overlay(src Spec) {
 	if src.IdleTimeout != nil {
 		s.IdleTimeout = src.IdleTimeout
 	}
+	if src.MaxLifetime != nil {
+		s.MaxLifetime = src.MaxLifetime
+	}
 	if src.NodeSelector != nil {
 		s.NodeSelector = src.NodeSelector
 	}
@@ -442,6 +614,12 @@ func (s *Spec) overlay(src Spec) {
 	}
 	if src.UserNamespace != nil {
 		s.UserNamespace = src.UserNamespace
+	}
+	// The schedule and the time zone go together: a policy with the key
+	// "reset" replaces the two values of the defaults. A "none" schedule
+	// also replaces them, and turns the schedule of the defaults off.
+	if src.Reset != nil {
+		s.Reset = src.Reset
 	}
 }
 
@@ -480,7 +658,14 @@ func (p Policy) Validate() error {
 		}
 		seen[u] = true
 	}
-	if err := p.Spec.validate(); err != nil {
+	// The variables of a user template come in addition to the variables
+	// of the defaults and of templates.base, which have a maximum of 64
+	// together (docs/specs/06-writable-templates.md, section 6).
+	maxEnv := maxEnvVariables
+	if p.UserTemplate {
+		maxEnv = 2 * maxEnvVariables
+	}
+	if err := p.Spec.validate(maxEnv); err != nil {
 		return err
 	}
 	if p.Persistent() && unboundedScope(p.Scope) && (p.Storage.Retention == nil || *p.Storage.Retention <= 0) {
@@ -493,6 +678,9 @@ func (p Policy) Validate() error {
 // imagePattern accepts the usual forms of an image reference. Kubernetes
 // examines the reference fully when it pulls the image.
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$`)
+
+// maxImage is the maximum size of an image reference in bytes.
+const maxImage = 512
 
 // envNamePattern is the form of a variable name that a shell can use.
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -517,6 +705,12 @@ var reservedEnv = map[string]string{
 	"OPEN_TERMINAL_NPM_PACKAGES":    "it needs a writable package directory and network access at each start",
 	"OPEN_TERMINAL_ALLOWED_DOMAINS": "it needs root privilege in the sandbox",
 	"OPEN_TERMINAL_USER_PREFIX":     "it is for the multi-user mode",
+	// The sandbox gets its limits in these variables
+	// (internal/kube, buildPod).
+	"OPEN_TERMINAL_CPU_LIMIT":    "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_CPU_COUNT":    "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_MEMORY_LIMIT": "warren sets it from the limits of the policy",
+	"OPEN_TERMINAL_MEMORY_BYTES": "warren sets it from the limits of the policy",
 	// The proxy closes an idle connection before the server does. A
 	// different time on the server breaks requests.
 	"OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE": "warren depends on the default value",
@@ -548,15 +742,32 @@ var (
 	// maxSize is the maximum of each size. The parser of Kubernetes changes
 	// a larger value to 2^63-1 with no error.
 	maxSize = resource.MustParse("1Ei")
+	// maxCPU is the maximum of each CPU value. MilliValue overflows for a
+	// larger value, and CPUText then gives a wrong text.
+	maxCPU = resource.MustParse("1000000")
 )
+
+// CPUText gives a CPU quantity as a decimal number of processors, for
+// example "0.5" for 500m.
+func CPUText(q resource.Quantity) string {
+	// A division gives the nearest number. AsApproximateFloat64
+	// multiplies, and it gives 0.7000000000000001 for 700m.
+	return strconv.FormatFloat(float64(q.MilliValue())/1000, 'f', -1, 64)
+}
 
 // MinRetention is the minimum retention time of a volume. The reaper needs
 // two runs to delete a volume, and a sandbox that starts again must have
 // the time to take its volume back.
 const MinRetention = time.Minute
 
-func (s Spec) validate() error {
-	if s.Image != "" && (len(s.Image) > 512 || !imagePattern.MatchString(s.Image)) {
+// MinMaxLifetime is the minimum maximum lifetime of a pod. The reaper runs
+// each 30 seconds, thus a smaller value has no exact effect.
+const MinMaxLifetime = time.Minute
+
+// validate examines the settings. maxEnv is the maximum number of
+// variables.
+func (s Spec) validate(maxEnv int) error {
+	if s.Image != "" && !ValidImage(s.Image) {
 		return fmt.Errorf("image: %q is not an image reference", s.Image)
 	}
 	switch s.ImagePullPolicy {
@@ -580,11 +791,14 @@ func (s Spec) validate() error {
 	if err := s.Storage.validate(); err != nil {
 		return err
 	}
-	if err := validateEnv(s.Env); err != nil {
+	if err := validateEnv(s.Env, maxEnv); err != nil {
 		return err
 	}
 	if s.IdleTimeout != nil && *s.IdleTimeout < 0 {
 		return errors.New("idleTimeout is negative")
+	}
+	if s.MaxLifetime != nil && (*s.MaxLifetime < 0 || (*s.MaxLifetime != 0 && *s.MaxLifetime < MinMaxLifetime)) {
+		return fmt.Errorf("maxLifetime must be 0 (no maximum lifetime) or a minimum of %s", MinMaxLifetime)
 	}
 	for k, v := range s.NodeSelector {
 		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
@@ -707,6 +921,10 @@ func validateResources(r corev1.ResourceRequirements) error {
 			if q.Cmp(minimum) < 0 {
 				return fmt.Errorf("resources.%s.%s is %s, and the minimum is %s", kind, name, q.String(), minimum.String())
 			}
+			// String gives 1M for maxCPU.
+			if name == corev1.ResourceCPU && q.Cmp(maxCPU) > 0 {
+				return fmt.Errorf("resources.%s.%s is %s, and the maximum is %d", kind, name, q.String(), maxCPU.Value())
+			}
 			if name != corev1.ResourceCPU && q.Cmp(maxSize) > 0 {
 				return fmt.Errorf("resources.%s.%s is %s, and the maximum is %s", kind, name, q.String(), maxSize.String())
 			}
@@ -760,9 +978,9 @@ func (s Storage) validate() error {
 	return nil
 }
 
-func validateEnv(env map[string]string) error {
-	if len(env) > maxEnvVariables {
-		return fmt.Errorf("env has more than %d variables", maxEnvVariables)
+func validateEnv(env map[string]string, maxVariables int) error {
+	if len(env) > maxVariables {
+		return fmt.Errorf("env has more than %d variables", maxVariables)
 	}
 	for name, value := range env {
 		if !envNamePattern.MatchString(name) || len(name) > 128 {
@@ -777,14 +995,63 @@ func validateEnv(env map[string]string) error {
 		if strings.ContainsRune(value, 0) {
 			return fmt.Errorf("env: the value of %s contains a NUL character", name)
 		}
-		if name == "OPEN_TERMINAL_EXECUTE_TIMEOUT" {
-			n, ok := parseSeconds(value)
-			if !ok || n > maxExecuteTimeout {
+		if name == ExecuteTimeoutEnv {
+			if !ValidExecuteTimeout(value) {
 				return fmt.Errorf("env: OPEN_TERMINAL_EXECUTE_TIMEOUT must be a number of seconds from 1 to %d", maxExecuteTimeout)
 			}
 		}
 	}
 	return nil
+}
+
+// The functions below give the rules of validateEnv to the package
+// internal/template. They return no text: a text of validateEnv repeats a
+// value of the file, and a user template must not get such a text back
+// (docs/specs/06-writable-templates.md, section 5.6).
+
+// ExecuteTimeoutEnv is the variable with the time limit of a command.
+const ExecuteTimeoutEnv = "OPEN_TERMINAL_EXECUTE_TIMEOUT"
+
+// MaxEnvVariables is the maximum number of variables of a file policy, of
+// the defaults, and of the variables that a user template sets.
+const MaxEnvVariables = maxEnvVariables
+
+// MaxEnvValue is the maximum size of the value of one variable in bytes.
+const MaxEnvValue = maxEnvValue
+
+// ValidEnvName reports whether a variable name has the correct form and a
+// maximum of 128 bytes.
+func ValidEnvName(name string) bool {
+	return len(name) <= 128 && envNamePattern.MatchString(name)
+}
+
+// ReservedEnv reports whether no policy can set the variable.
+func ReservedEnv(name string) bool {
+	_, reserved := reservedEnv[name]
+	return reserved
+}
+
+// ReservedEnvNames returns the names of the reserved variables, sorted.
+func ReservedEnvNames() []string {
+	out := make([]string, 0, len(reservedEnv))
+	for name := range reservedEnv {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ValidExecuteTimeout reports whether a value of ExecuteTimeoutEnv is a
+// number of seconds from 1 to the maximum.
+func ValidExecuteTimeout(value string) bool {
+	n, ok := parseSeconds(value)
+	return ok && n <= maxExecuteTimeout
+}
+
+// ValidImage reports whether a text has the form of an image reference,
+// with a maximum of 512 bytes.
+func ValidImage(image string) bool {
+	return len(image) <= maxImage && imagePattern.MatchString(image)
 }
 
 // parseSeconds reads a positive decimal number with no sign and no unit.
@@ -872,6 +1139,46 @@ func (s *Store) Get(id string) (Policy, bool) { return s.set.Load().Get(id) }
 // List returns all policies of the current set, sorted by ID.
 func (s *Store) List() []Policy { return s.set.Load().List() }
 
+// RuntimeClasses returns the runtime classes of the policies of the
+// current set, sorted, with no duplicates. The empty value is the class
+// "no value": a policy with no runtime class gives it
+// (docs/specs/07-kata-microvm.md, section 5.2.1).
+func (s *Store) RuntimeClasses() []string { return s.set.Load().RuntimeClasses() }
+
+// RuntimeClasses returns the runtime classes of the policies of the set,
+// sorted, with no duplicates. The empty value is the class "no value".
+func (s *Set) RuntimeClasses() []string {
+	var out []string
+	for _, id := range s.order {
+		if c := s.byID[id].RuntimeClassName; !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Lookup returns the policy with the given ID from the current set, and
+// its status. A file has only file policies: the status is StatusUsable
+// or StatusAbsent.
+func (s *Store) Lookup(id string) (Policy, Status) { return s.set.Load().Lookup(id) }
+
+// Synced reports whether the source of policies is complete. A file is
+// always complete.
+func (s *Store) Synced() bool { return true }
+
+// Lookup returns the policy with the given ID, and its status: StatusUsable
+// or StatusAbsent. The result is a copy.
+func (s *Set) Lookup(id string) (Policy, Status) {
+	if p, ok := s.Get(id); ok {
+		return p, StatusUsable
+	}
+	return Policy{}, StatusAbsent
+}
+
+// Synced reports whether the set is complete. A set is always complete.
+func (s *Set) Synced() bool { return true }
+
 // Get returns the policy with the given ID. The result is a copy: a caller
 // can change it, and many callers can read it at the same time.
 func (s *Set) Get(id string) (Policy, bool) {
@@ -885,7 +1192,7 @@ func (s *Set) Get(id string) (Policy, bool) {
 // copy returns a policy that shares no data with p.
 func (p Policy) copy() Policy {
 	p.Users = slices.Clone(p.Users)
-	p.Spec = p.Spec.clone()
+	p.Spec = p.Spec.Clone()
 	return p
 }
 

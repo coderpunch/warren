@@ -16,6 +16,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
 )
 
@@ -718,6 +719,12 @@ func TestPolicyVariablesAreNotExpanded(t *testing.T) {
 		// The start code must not let a policy replace these variables.
 		"OPEN_TERMINAL_API_KEY":    "chosen-by-the-policy",
 		"OPEN_TERMINAL_MULTI_USER": "true",
+		// A value cannot refer to a limit variable.
+		"BYTES":                      "$(OPEN_TERMINAL_MEMORY_BYTES)",
+		"OPEN_TERMINAL_CPU_LIMIT":    "64",
+		"OPEN_TERMINAL_CPU_COUNT":    "64",
+		"OPEN_TERMINAL_MEMORY_LIMIT": "1Ti",
+		"OPEN_TERMINAL_MEMORY_BYTES": "1099511627776",
 	}
 	pod := e.m.buildPod(req.Ref.Name(), "secret-1", req, pol)
 	got := map[string]corev1.EnvVar{}
@@ -736,6 +743,20 @@ func TestPolicyVariablesAreNotExpanded(t *testing.T) {
 	}
 	if got["OPEN_TERMINAL_API_KEY"].ValueFrom == nil || got["OPEN_TERMINAL_API_KEY"].Value != "" || got["OPEN_TERMINAL_MULTI_USER"].Value != "false" {
 		t.Errorf("a policy replaced a variable of warren: %+v", got)
+	}
+	if got["BYTES"].Value != "$$(OPEN_TERMINAL_MEMORY_BYTES)" {
+		t.Errorf("BYTES = %q", got["BYTES"].Value)
+	}
+	// The values come from the limits of the policy: 1500m and 3Gi.
+	for name, want := range map[string]string{
+		"OPEN_TERMINAL_CPU_LIMIT":    "1.5",
+		"OPEN_TERMINAL_CPU_COUNT":    "2",
+		"OPEN_TERMINAL_MEMORY_LIMIT": "3Gi",
+		"OPEN_TERMINAL_MEMORY_BYTES": "3221225472",
+	} {
+		if got[name].Value != want {
+			t.Errorf("%s = %q, want %q", name, got[name].Value, want)
+		}
 	}
 }
 
@@ -791,14 +812,23 @@ func TestPolicySettingsAreInThePod(t *testing.T) {
 			t.Errorf("%s = %s, want %s", key, q.String(), w)
 		}
 	}
-	// The variables of warren come first. The variables of the policy
-	// follow in the sequence of their names.
-	var names []string
+	// The variables of warren come first, then the limit variables. The
+	// variables of the policy follow in the sequence of their names.
+	var names, limits []string
 	for _, v := range c.Env {
 		names = append(names, v.Name)
+		if strings.HasPrefix(v.Name, "OPEN_TERMINAL_CPU_") || strings.HasPrefix(v.Name, "OPEN_TERMINAL_MEMORY_") {
+			limits = append(limits, v.Value)
+		}
 	}
-	if got := strings.Join(names, ","); got != "OPEN_TERMINAL_API_KEY,HOME,OPEN_TERMINAL_ISOLATED,OPEN_TERMINAL_MULTI_USER,ALPHA,OPEN_TERMINAL_EXECUTE_TIMEOUT,ZED" {
+	if got := strings.Join(names, ","); got != "OPEN_TERMINAL_API_KEY,HOME,OPEN_TERMINAL_ISOLATED,OPEN_TERMINAL_MULTI_USER,"+
+		"OPEN_TERMINAL_CPU_LIMIT,OPEN_TERMINAL_CPU_COUNT,OPEN_TERMINAL_MEMORY_LIMIT,OPEN_TERMINAL_MEMORY_BYTES,"+
+		"ALPHA,OPEN_TERMINAL_EXECUTE_TIMEOUT,ZED" {
 		t.Errorf("variables = %s", got)
+	}
+	// The limits of the policy are 1500m and 3Gi.
+	if got := strings.Join(limits, ","); got != "1.5,2,3Gi,3221225472" {
+		t.Errorf("limit values = %s", got)
 	}
 	if pod.Spec.NodeSelector["pool"] != "sandboxes" || len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != "dedicated" {
 		t.Errorf("node selector = %v, tolerations = %+v", pod.Spec.NodeSelector, pod.Spec.Tolerations)
@@ -1150,5 +1180,125 @@ func TestResetMakesNoVolumeForASandboxThatHadNone(t *testing.T) {
 	}
 	if n := e.recordCount(); n != 0 {
 		t.Errorf("records = %d, want 0", n)
+	}
+}
+
+// envValues returns the literal values of the variables of a pod.
+func envValues(pod *corev1.Pod) map[string]string {
+	values := map[string]string{}
+	for _, v := range pod.Spec.Containers[0].Env {
+		values[v.Name] = v.Value
+	}
+	return values
+}
+
+// limitValues returns the values of the four limit variables in a pod of a
+// policy with these limits. The limits are a YAML mapping.
+func limitValues(e *testEnv, limits string) [4]string {
+	e.t.Helper()
+	set, err := policy.Parse([]byte("policies:\n  - {id: limits, name: Limits, scope: user, storage: {type: ephemeral}, resources: {limits: " + limits + "}}\n"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	pol, _ := set.Get("limits")
+	req := templateRef("limits", "alice")
+	values := envValues(e.m.buildPod(req.Ref.Name(), "secret-1", req, pol))
+	return [4]string{values["OPEN_TERMINAL_CPU_LIMIT"], values["OPEN_TERMINAL_CPU_COUNT"],
+		values["OPEN_TERMINAL_MEMORY_LIMIT"], values["OPEN_TERMINAL_MEMORY_BYTES"]}
+}
+
+func TestPodHasTheLimitVariables(t *testing.T) {
+	e := newTestEnv(t, nil)
+	if got := limitValues(e, "{cpu: 500m, memory: 512Mi}"); got != [4]string{"0.5", "1", "512Mi", "536870912"} {
+		t.Errorf("limit variables = %q", got)
+	}
+}
+
+func TestCPUCountRoundsUp(t *testing.T) {
+	e := newTestEnv(t, nil)
+	for cpu, want := range map[string]string{"1m": "1", "100m": "1", "1": "1", "1500m": "2", "1.0001": "2", "4": "4"} {
+		if got := limitValues(e, "{cpu: "+cpu+"}")[1]; got != want {
+			t.Errorf("count for %s = %q, want %q", cpu, got, want)
+		}
+	}
+}
+
+func TestLimitVariablesHaveTheDefaultLimits(t *testing.T) {
+	e := newTestEnv(t, nil)
+	req := userRef("alice")
+	// The policy "personal" sets no limits.
+	values := envValues(e.m.buildPod(req.Ref.Name(), "secret-1", req, e.policy(req)))
+	for name, want := range map[string]string{
+		"OPEN_TERMINAL_CPU_LIMIT":    "2",
+		"OPEN_TERMINAL_CPU_COUNT":    "2",
+		"OPEN_TERMINAL_MEMORY_LIMIT": "2Gi",
+		"OPEN_TERMINAL_MEMORY_BYTES": "2147483648",
+	} {
+		if values[name] != want {
+			t.Errorf("%s = %q, want %q", name, values[name], want)
+		}
+	}
+}
+
+func TestMemoryLimitHasTheTextOfKubernetes(t *testing.T) {
+	e := newTestEnv(t, nil)
+	for memory, want := range map[string][2]string{
+		"1.5Gi": {"1536Mi", "1610612736"},
+		"2G":    {"2G", "2000000000"},
+	} {
+		got := limitValues(e, "{memory: "+memory+"}")
+		if [2]string{got[2], got[3]} != want {
+			t.Errorf("memory %s gives %q and %q, want %q", memory, got[2], got[3], want)
+		}
+	}
+}
+
+func TestRunningPodKeepsItsLimitVariables(t *testing.T) {
+	e := newTestEnv(t, nil)
+	file := "policies:\n  - {id: personal, name: Personal, scope: user, storage: {type: ephemeral}, resources: {limits: %s}}\n"
+	e.usePolicies(fmt.Sprintf(file, "{cpu: 500m, memory: 512Mi}"))
+	e.acquire(userRef("alice")).Release()
+	e.usePolicies(fmt.Sprintf(file, "{cpu: 3, memory: 4Gi}"))
+	e.acquire(userRef("alice")).Release()
+	e.acquire(userRef("bob")).Release()
+
+	want := map[string]string{"alice": "0.5,1,512Mi,536870912", "bob": "3,3,4Gi,4294967296"}
+	pods := e.pods()
+	if len(pods) != 2 {
+		t.Fatalf("%d pods, want 2", len(pods))
+	}
+	for i := range pods {
+		values := envValues(&pods[i])
+		got := strings.Join([]string{values["OPEN_TERMINAL_CPU_LIMIT"], values["OPEN_TERMINAL_CPU_COUNT"],
+			values["OPEN_TERMINAL_MEMORY_LIMIT"], values["OPEN_TERMINAL_MEMORY_BYTES"]}, ",")
+		user := pods[i].Annotations[AnnotationCreatedBy]
+		if got != want[user] {
+			t.Errorf("pod of %s has the limit values %s, want %s", user, got, want[user])
+		}
+	}
+}
+
+func TestReservedVariablesAgreeWithThePolicyPackage(t *testing.T) {
+	// The policy package refuses each variable that the pod reserves.
+	for name := range reservedVariables {
+		file := "policies:\n  - {id: a, name: A, scope: user, env: {" + name + ": x}}\n"
+		if _, err := policy.Parse([]byte(file)); err == nil {
+			t.Errorf("a policy file can set %s", name)
+		}
+	}
+	// Each variable of a pod with no variables of the policy is reserved.
+	// The file of the test has no env in its defaults.
+	set, err := policy.Parse([]byte("policies:\n  - {id: plain, name: Plain, scope: user, storage: {type: ephemeral}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, _ := set.Get("plain")
+	e := newTestEnv(t, nil)
+	req := templateRef("plain", "alice")
+	pod := e.m.buildPod(req.Ref.Name(), "secret-1", req, pol)
+	for _, v := range pod.Spec.Containers[0].Env {
+		if !reservedVariables[v.Name] {
+			t.Errorf("the pod sets %s, which is not in reservedVariables", v.Name)
+		}
 	}
 }

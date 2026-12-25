@@ -58,6 +58,16 @@ const (
 	// AnnotationUnusedSince is on a volume. It is the time at which warren
 	// found that no sandbox uses the volume, in RFC 3339 form.
 	AnnotationUnusedSince = prefix + "/unused-since"
+	// AnnotationStopReason is on a pod. It means that warren decided to stop
+	// the pod. The value is the reason. A second warren process reads it,
+	// and gives the notice to its own leases on the pod.
+	AnnotationStopReason = prefix + "/stop-reason"
+	// AnnotationResetSchedule is the mark of the scheduled reset, on a
+	// volume and on a pod that has its home directory in the pod. The value
+	// is the text of the schedule, the character "|", and the time from
+	// which the schedule applies to the object, in RFC 3339 form
+	// (docs/specs/05-scheduled-reset.md, section 4.2).
+	AnnotationResetSchedule = prefix + "/reset-schedule"
 
 	secretKeyName  = "api-key"
 	keyVariable    = "OPEN_TERMINAL_API_KEY"
@@ -205,12 +215,42 @@ func (m *Manager) buildVolume(name string, req backend.Request, pol policy.Polic
 		class := pol.Storage.StorageClassName
 		pvc.Spec.StorageClassName = &class
 	}
+	// The schedule applies to the volume from its creation.
+	if !pol.Reset.None() {
+		pvc.Annotations[AnnotationResetSchedule] = scheduleMark(pol.Reset, m.now())
+	}
 	return pvc
 }
 
 // reservedVariables are the variables that warren sets. The policy file
 // cannot set them (internal/policy). This is a second protection.
-var reservedVariables = map[string]bool{keyVariable: true, "HOME": true, "OPEN_TERMINAL_ISOLATED": true, "OPEN_TERMINAL_MULTI_USER": true}
+var reservedVariables = map[string]bool{
+	keyVariable: true, "HOME": true, "OPEN_TERMINAL_ISOLATED": true, "OPEN_TERMINAL_MULTI_USER": true,
+	"OPEN_TERMINAL_CPU_LIMIT": true, "OPEN_TERMINAL_CPU_COUNT": true,
+	"OPEN_TERMINAL_MEMORY_LIMIT": true, "OPEN_TERMINAL_MEMORY_BYTES": true,
+}
+
+// limitVariables gives the CPU limit and the memory limit of a sandbox as
+// text (docs/policies.md, section 8). The names are those of the public
+// documentation of the orchestrator of Open WebUI.
+func limitVariables(limits corev1.ResourceList) []corev1.EnvVar {
+	cpu := limits[corev1.ResourceCPU]
+	memory := limits[corev1.ResourceMemory]
+	// Value rounds up to a whole number, thus 500m gives 1. MilliValue can
+	// overflow, and Value cannot for a CPU value of a policy. The minimum
+	// CPU value of a policy gives 1. The minimum here is a protection.
+	count := max(cpu.Value(), 1)
+	return []corev1.EnvVar{
+		{Name: "OPEN_TERMINAL_CPU_LIMIT", Value: policy.CPUText(cpu)},
+		{Name: "OPEN_TERMINAL_CPU_COUNT", Value: strconv.FormatInt(count, 10)},
+		// The text of Kubernetes, which can be different from the text of
+		// the file: 1.5Gi gives 1536Mi.
+		{Name: "OPEN_TERMINAL_MEMORY_LIMIT", Value: memory.String()},
+		// A memory limit of a policy is a whole number of bytes, and it is
+		// not more than 1Ei. Thus Value is exact.
+		{Name: "OPEN_TERMINAL_MEMORY_BYTES", Value: strconv.FormatInt(memory.Value(), 10)},
+	}
+}
 
 func (m *Manager) buildPod(name, secretName string, req backend.Request, pol policy.Policy) *corev1.Pod {
 	no, yes := false, true
@@ -240,6 +280,11 @@ func (m *Manager) buildPod(name, secretName string, req backend.Request, pol pol
 	if pol.IdleTimeout != nil {
 		annotations[AnnotationIdleTimeout] = pol.IdleTimeout.String()
 	}
+	// A pod that has its home directory in the pod has its own mark. The
+	// volume has the mark of a pod that uses a volume.
+	if !pol.Persistent() && !pol.Reset.None() {
+		annotations[AnnotationResetSchedule] = scheduleMark(pol.Reset, m.now())
+	}
 
 	env := []corev1.EnvVar{
 		{Name: keyVariable, ValueFrom: &corev1.EnvVarSource{
@@ -257,6 +302,9 @@ func (m *Manager) buildPod(name, secretName string, req backend.Request, pol pol
 		// One pod for each scope key gives the isolation.
 		{Name: "OPEN_TERMINAL_MULTI_USER", Value: "false"},
 	}
+	// The values contain no "$", thus they need no escape. A pod keeps its
+	// values when the policy changes.
+	env = append(env, limitVariables(pol.Resources.Limits)...)
 	names := make([]string, 0, len(pol.Env))
 	for n := range pol.Env {
 		if !reservedVariables[n] {

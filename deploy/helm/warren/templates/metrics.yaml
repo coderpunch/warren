@@ -1,0 +1,50 @@
+{{- /*
+"metrics: null" in a values file removes the map. The defaults then apply.
+*/}}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $serviceMonitor := ($metrics.serviceMonitor | default dict).enabled }}
+{{- if or ($metrics.service | default dict).enabled $serviceMonitor }}
+{{- /*
+The Service for the metrics. The label app.kubernetes.io/component lets
+the ServiceMonitor select this Service and not the Service <release>.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "warren.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "warren.labels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+{{- end }}
+{{- if $serviceMonitor }}
+---
+{{- /*
+The cluster must have the ServiceMonitor resource of the Prometheus
+operator. The chart does not install it.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ printf "%s-metrics" .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "warren.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "warren.labels" . | nindent 6 }}
+      app.kubernetes.io/component: metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+{{- end }}

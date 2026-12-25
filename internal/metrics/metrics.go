@@ -22,10 +22,12 @@ type Metrics struct {
 	requests    *prometheus.CounterVec
 	websockets  prometheus.Gauge
 	volumeDels  *prometheus.CounterVec
+	resets      *prometheus.CounterVec
 }
 
-// New makes the metrics and their registry.
-func New() *Metrics {
+// New makes the metrics and their registry. The version of the build is the
+// label of the metric warren_build_info.
+func New(version string) *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
 		coldStart: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -58,7 +60,16 @@ func New() *Metrics {
 		Name: "warren_volume_deletes_total",
 		Help: "Volumes that warren deleted, by reason.",
 	}, []string{"reason"})
-	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels,
+	m.resets = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "warren_scheduled_resets_total",
+		Help: "Entries of the queue of scheduled resets that a worker ended, by result.",
+	}, []string{"result"})
+	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "warren_build_info",
+		Help: "The version of the build of warren. The value is always 1.",
+	}, []string{"version"})
+	buildInfo.WithLabelValues(version).Set(1)
+	m.registry.MustRegister(m.coldStart, m.reaps, m.creates, m.proxyErrors, m.requests, m.websockets, m.volumeDels, m.resets, buildInfo,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -91,6 +102,64 @@ func (m *Metrics) SetVolumeCount(count func() int) {
 		Name: "warren_volumes",
 		Help: "Volumes with the home directory of a sandbox that exist at this time.",
 	}, func() float64 { return float64(count()) }))
+}
+
+// SetScheduledResetsDue registers the function that gives the number of
+// sandboxes that are due for a scheduled reset.
+func (m *Metrics) SetScheduledResetsDue(count func() int) {
+	if m == nil {
+		return
+	}
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "warren_scheduled_resets_due",
+		Help: "Sandboxes that the last run of the reaper found due for a scheduled reset.",
+	}, func() float64 { return float64(count()) }))
+}
+
+// SetNetworkTestProven registers the function that gives the result of
+// the test of the network plugin for each runtime class in use
+// (docs/specs/07-kata-microvm.md, section 5.2.6). The gauge
+// warren_network_test_proven has one series for each class of the result:
+// the value 1 for a class that has the proof, and 0 for a class that has
+// none. The empty label is the class "no value". A class that is not in the
+// result has no series.
+func (m *Metrics) SetNetworkTestProven(proven func() map[string]bool) {
+	if m == nil {
+		return
+	}
+	m.registry.MustRegister(&provenCollector{
+		desc: prometheus.NewDesc("warren_network_test_proven",
+			"1 when the test of the network plugin proved that the cluster applies network policies to a pod of the runtime class, and 0 when not.",
+			[]string{"runtime_class"}, nil),
+		proven: proven,
+	})
+}
+
+// provenCollector gives the series of warren_network_test_proven at each
+// read of the metrics.
+type provenCollector struct {
+	desc   *prometheus.Desc
+	proven func() map[string]bool
+}
+
+func (c *provenCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *provenCollector) Collect(ch chan<- prometheus.Metric) {
+	for class, ok := range c.proven() {
+		value := 0.0
+		if ok {
+			value = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, value, class)
+	}
+}
+
+// ScheduledReset counts one entry of the queue of scheduled resets that a
+// worker ended. The result is done, dropped, or failed.
+func (m *Metrics) ScheduledReset(result string) {
+	if m != nil {
+		m.resets.WithLabelValues(result).Inc()
+	}
 }
 
 // VolumeDelete counts one volume that warren deleted.

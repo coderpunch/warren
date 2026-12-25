@@ -1,0 +1,16 @@
+apiVersion: v2
+name: warren
+description: An orchestrator for Open Terminal sandboxes on Kubernetes, for Open WebUI.
+type: application
+# The release workflow writes the version of the release into the package.
+# No image has the tag 0.0.0-dev. An installation from the repository sets
+# image.repository and image.tag.
+version: 0.0.0-dev
+appVersion: 0.0.0-dev
+home: https://github.com/coderpunch/warren
+sources:
+  - https://github.com/coderpunch/warren
+annotations:
+  # The digest of the image of the release. The release workflow writes it
+  # into the package. In the repository, the text is empty.
+  warren.coderpunch.io/image-digest: ""

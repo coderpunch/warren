@@ -1,0 +1,17 @@
+# The base values of the chart for all cluster checks. run.sh installs the
+# release warren in the namespace warren-system with this file. Do not use
+# these values for a real installation.
+# - The policy file is in the ConfigMap warren-test-policies, which run.sh
+#   makes from policies.yaml. Helm does not own it, thus the checks can
+#   change it with "kubectl patch".
+# - The key Secret is the Secret of key.yaml.
+# - The checks connect from the host through the node ports of nodeport.yaml.
+#   No selector of the chart can name the host, thus this file turns the
+#   network policy of warren off. The check "chart" tests it.
+image: {repository: warren, tag: dev}
+sandboxNamespace: {name: warren-sandboxes, create: true}
+existingPolicyConfigMap: warren-test-policies
+connectionKey: {existingSecret: {name: warren-key}}
+networkPolicy: {enabled: false}
+limits: {idleTimeout: 90s, maxSandboxesPerUser: 4, maxVolumesPerUser: 2, volumeDeleteDelay: 45s}
+logLevel: debug

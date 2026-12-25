@@ -15,6 +15,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -436,8 +437,10 @@ func (m *Manager) otherPods(ctx context.Context) error {
 // reconcileNetworkPolicies makes sure that each pod has the network policy
 // of the policy file of this moment. Thus a change of the network settings
 // applies to the sandboxes that operate, and a policy that a person deleted
-// comes back. It also deletes the network policies that have no pod.
-func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.Pod, live map[string]bool) {
+// comes back. It also deletes the network policies that have no pod. It adds
+// its stops to the list of stops of the reaper run: the reaper sends their
+// delete requests after the wait for the notice.
+func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.Pod, live map[string]bool, stops *[]*podStop) {
 	policies := m.cfg.Client.NetworkingV1().NetworkPolicies(m.cfg.Namespace)
 	// List all policies of the namespace, not only the policies of warren.
 	list, err := policies.List(ctx, metav1.ListOptions{})
@@ -507,15 +510,39 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 		if start == "" || pod.DeletionTimestamp != nil {
 			continue
 		}
-		pol, ok := m.cfg.Policies.Get(pod.Labels[LabelTemplate])
-		if !ok || m.orphan(pod.Labels) {
-			// The pod has no policy at this time. Its network policy stays
-			// as it is until the reaper stops the pod.
+		cur := have[start]
+		pol, status := m.cfg.Policies.Lookup(pod.Labels[LabelTemplate])
+		switch status {
+		case policy.StatusUsable, policy.StatusBlocked:
+			if m.orphan(pod.Labels) {
+				// The pod has no policy at this time. Its network policy
+				// stays as it is until the reaper stops the pod.
+				continue
+			}
+		case policy.StatusHeld:
+			// Warren cannot read the template, and the pod continues
+			// (docs/specs/06-writable-templates.md, section 7.3). Keep the
+			// recorded settings, with the node addresses of this run: the
+			// policy adds no permission and removes none. With no network
+			// policy, or with a record that warren cannot read, change
+			// nothing: the policy of the namespace refuses all connections
+			// of a pod with no policy.
+			if cur == nil {
+				continue
+			}
+			network, ok := recordedNetwork(cur.Annotations[AnnotationNetwork])
+			if !ok {
+				continue
+			}
+			pol = policy.Policy{}
+			pol.Network = network
+		default:
+			// A template in deletion, or no policy: the network policy
+			// stays as it is, and the reaper stops the pod.
 			continue
 		}
 		want := m.buildNetworkPolicy(start, pod.Labels, pol, hosts)
 		want.OwnerReferences = []metav1.OwnerReference{podOwner(pod)}
-		cur := have[start]
 		switch {
 		case cur == nil:
 			if _, err := policies.Create(ctx, want, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -555,7 +582,9 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 					"template", pod.Labels[LabelTemplate], "restart", removed)
 			}
 			if removed {
-				_ = m.deletePod(ctx, pod, "network_changed", false)
+				if s := m.beginStop(ctx, pod, "network_changed", false); s != nil {
+					*stops = append(*stops, s)
+				}
 			}
 		}
 	}
@@ -610,6 +639,21 @@ type networkRecordData struct {
 func networkRecord(n policy.Network) string {
 	data, _ := json.Marshal(networkRecordData{Internet: n.Egress == policy.EgressInternet, DNS: n.AllowsDNS(), Allow: n.Allow})
 	return string(data)
+}
+
+// recordedNetwork reads the network settings of a record, the annotation of
+// a network policy (refer to networkRecord). It reports false for a record
+// that warren cannot read.
+func recordedNetwork(record string) (policy.Network, bool) {
+	var data networkRecordData
+	if err := json.Unmarshal([]byte(record), &data); err != nil {
+		return policy.Network{}, false
+	}
+	n := policy.Network{Egress: policy.EgressNone, DNS: &data.DNS, Allow: data.Allow}
+	if data.Internet {
+		n.Egress = policy.EgressInternet
+	}
+	return n, true
 }
 
 // narrower reports whether new network settings remove a permission of the
@@ -812,26 +856,62 @@ func SelfCheck(ctx context.Context, client kubernetes.Interface, podName string,
 	return nil
 }
 
-// requiredPermissions are the operations that warren does in the sandbox
-// namespace.
-var requiredPermissions = []struct {
+// permission is the verbs of one resource.
+type permission struct {
 	group, resource string
 	verbs           []string
-}{
+}
+
+// requiredPermissions are the operations that warren does in the sandbox
+// namespace.
+var requiredPermissions = []permission{
 	{"", "pods", []string{"get", "list", "watch", "create", "delete", "patch"}},
 	{"", "secrets", []string{"get", "list", "create", "delete", "patch"}},
 	{"", "persistentvolumeclaims", []string{"get", "list", "watch", "create", "delete", "patch"}},
 	{"networking.k8s.io", "networkpolicies", []string{"get", "list", "create", "update", "patch", "delete"}},
 }
 
+// templatePermission is the operations on the ConfigMaps of the user
+// templates (docs/specs/06-writable-templates.md, section 7.1). Warren
+// needs them only with the user templates on.
+var templatePermission = permission{"", "configmaps", []string{"get", "list", "watch", "create", "update", "delete"}}
+
+// permissions returns the operations that warren does in the sandbox
+// namespace. templates is true with the user templates on.
+func permissions(templates bool) []permission {
+	if templates {
+		return append(slices.Clone(requiredPermissions), templatePermission)
+	}
+	return requiredPermissions
+}
+
+// RequiredPermissions returns the operations of the sandbox namespace as the
+// rules of a Role, one rule for each resource. templates is true with the
+// user templates on: the rules then also have the ConfigMaps. The Helm chart
+// gives the Role of warren these rules, and its render tests compare the two
+// lists.
+func RequiredPermissions(templates bool) []rbacv1.PolicyRule {
+	list := permissions(templates)
+	rules := make([]rbacv1.PolicyRule, 0, len(list))
+	for _, p := range list {
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups: []string{p.group},
+			Resources: []string{p.resource},
+			Verbs:     slices.Clone(p.verbs),
+		})
+	}
+	return rules
+}
+
 // MissingPermissions asks Kubernetes which of the necessary permissions the
 // service account of warren does not have in the sandbox namespace. With a
 // permission that is absent, warren would fail later, and some failures have
 // no message: for example, a change of the policy file would not get to the
-// network policies.
-func MissingPermissions(ctx context.Context, client kubernetes.Interface, namespace string) ([]string, error) {
+// network policies. templates is true with the user templates on: warren
+// then also needs the permission for the ConfigMaps.
+func MissingPermissions(ctx context.Context, client kubernetes.Interface, namespace string, templates bool) ([]string, error) {
 	var missing []string
-	for _, p := range requiredPermissions {
+	for _, p := range permissions(templates) {
 		for _, verb := range p.verbs {
 			review := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
 				ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: namespace, Group: p.group, Resource: p.resource, Verb: verb},

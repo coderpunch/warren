@@ -1,0 +1,12 @@
+# The minimum values: the name of the key Secret and the two selectors of
+# the network policy. All other values have their defaults.
+connectionKey:
+  existingSecret:
+    name: warren-key
+openWebUI:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: open-webui
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: open-webui

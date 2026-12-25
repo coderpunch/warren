@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/coderpunch/warren/internal/backend"
 	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
+	"github.com/coderpunch/warren/internal/schedule"
 	"github.com/coderpunch/warren/internal/scope"
 )
 
@@ -48,11 +50,19 @@ type Config struct {
 	Image string
 	// Policies gives the settings of a sandbox for its template ID.
 	Policies Policies
+	// Templates gives the user templates in deletion, and deletes their
+	// ConfigMaps (docs/specs/06-writable-templates.md, section 7.7). It is
+	// nil with the user templates off.
+	Templates Templates
 	// Network has the data for the network policies of the sandboxes.
 	Network NetworkConfig
 	// IdleTimeout is the time after which warren stops a sandbox that had
 	// no use. Zero means that warren never stops an idle sandbox.
 	IdleTimeout time.Duration
+	// MaxLifetime is the maximum age of a pod, for a policy that sets no
+	// value. Warren then stops the pod, also during use. Zero means no
+	// maximum lifetime.
+	MaxLifetime time.Duration
 	// StartTimeout is the maximum time that a pod can be not ready. After
 	// that time warren deletes the pod.
 	StartTimeout time.Duration
@@ -62,18 +72,28 @@ type Config struct {
 	// MaxTotal is the maximum number of sandboxes. Zero means no limit.
 	MaxTotal int
 	// MaxVolumesPerUser is the maximum number of volumes of the chat scope
-	// and the model scope that the starts of one user can make. Zero means
-	// no limit. The other scopes have one volume for each user or policy.
+	// and the model scope, and of the user templates in each scope, that
+	// the starts of one user can make. Zero means no limit. The other
+	// scopes of a file policy have one volume for each user or policy.
 	MaxVolumesPerUser int
 	// MaxVolumes is the maximum number of volumes. Zero means no limit.
 	MaxVolumes int
 	// VolumeDeleteDelay is the time after the start of warren, and after a
-	// change of the policies, in which the reaper deletes no volume. In
-	// that time an administrator can correct a retention time that is
-	// wrong.
+	// change of the policies, in which the reaper deletes no volume and
+	// does no scheduled reset. In that time an administrator can correct a
+	// retention time or a schedule that is wrong.
 	VolumeDeleteDelay time.Duration
 	// ReapInterval is the time between two runs of the reaper.
 	ReapInterval time.Duration
+	// NoticeWait is the maximum time that a stop waits until the holders of
+	// the leases on the pod gave the notice to their clients. The wait uses
+	// the clock of the operating system, not Now.
+	NoticeWait time.Duration
+	// ResetPodWait is the maximum time from the start of a scheduled reset
+	// to the delete request of its volume. ResetVolumeWait is the maximum
+	// time from that delete request to the new volume. The two waits use
+	// the clock of the operating system, not Now.
+	ResetPodWait, ResetVolumeWait time.Duration
 
 	Logger  *slog.Logger
 	Metrics *metrics.Metrics
@@ -87,9 +107,11 @@ type Config struct {
 	// CanaryInterval is the time between two tests of the network policies.
 	// CanaryPoll and CanaryPause are the wait times in one test.
 	CanaryInterval, CanaryPoll, CanaryPause time.Duration
-	// CanaryRetry is the time before the next test while the recorded result
-	// is not "the cluster applies network policies". A test that was not
-	// possible keeps the recorded result of a previous test.
+	// CanaryRetry is the time before the next test of a runtime class while
+	// its recorded result is not "the cluster applies network policies". A
+	// test that was not possible keeps the recorded result of a previous
+	// test. After tests in sequence whose test pod did not start, the wait
+	// becomes longer, to a maximum of 15 times CanaryRetry.
 	CanaryRetry time.Duration
 	// Verify makes sure that a key operates on a target. Tests change it.
 	Verify func(ctx context.Context, target backend.Target) error
@@ -97,9 +119,28 @@ type Config struct {
 	Now func() time.Time
 }
 
-// Policies gives the policy for a template ID.
+// Policies gives the policy for a template ID. A template is a file policy
+// or a user template (docs/specs/06-writable-templates.md).
 type Policies interface {
+	// Get returns the policy of a usable or a blocked template.
 	Get(id string) (policy.Policy, bool)
+	// Lookup returns the policy and the status of a template ID
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	Lookup(id string) (policy.Policy, policy.Status)
+	// Synced reports whether the source of the policies is complete.
+	// Before that, each user template looks absent.
+	Synced() bool
+}
+
+// Templates gives the user templates in deletion. *template.Store
+// implements it.
+type Templates interface {
+	// Deleting returns the IDs of the templates in deletion. The value is
+	// the time of the delete call.
+	Deleting() map[string]time.Time
+	// Remove deletes the ConfigMap of a template. The status "not found"
+	// is a success.
+	Remove(ctx context.Context, id string) error
 }
 
 // errWait means that a sandbox cannot start at this time. The caller must
@@ -111,8 +152,9 @@ var errBadKey = errors.New("the sandbox refused its key")
 
 // state is the data that warren keeps in memory for one sandbox.
 type state struct {
-	// leases is the number of open requests and WebSockets.
-	leases int
+	// leases has the open requests and WebSockets. The number of leases is
+	// the size of the set.
+	leases map[*lease]struct{}
 	// lastActivity is the time of the last start or end of a lease.
 	lastActivity time.Time
 	// persisted is the activity time that is in the pod annotation.
@@ -141,6 +183,14 @@ type state struct {
 	// deleting is the UID of the pod for which warren sent a delete
 	// request. It is empty when no delete is in progress.
 	deleting types.UID
+	// leased is the UID of the last pod that gave a lease in this process.
+	// A pod "gave no lease" when the field does not have its UID. failed is
+	// the UID of the last pod that counted as a start failure
+	// (docs/specs/07-kata-microvm.md, section 5.3). Thus each pod counts
+	// one time, also when its delete request fails and a second stop
+	// follows.
+	leased types.UID
+	failed types.UID
 
 	// unreachable is the UID of a ready pod that warren could not use.
 	// unreachableSince is the time of the first failure of a sequence of
@@ -153,15 +203,21 @@ type state struct {
 	nodeBlocked types.UID
 
 	// volumePending is true from a start request that makes a volume until
-	// the cache shows the volume. volumeScope is the scope of that start.
+	// the cache shows the volume. volumeCounts is true when that volume
+	// counts for the volume limit of the user (refer to unbounded).
 	volumePending bool
-	volumeScope   scope.Kind
+	volumeCounts  bool
+	// template is the template ID of the last start request.
+	template string
 	// unschedulable is the UID of the pod for which warren wrote a log
 	// record, because Kubernetes found no node for it. stuck is the UID of
 	// the pod for which warren wrote a log record, because the pod stays
 	// in deletion.
 	unschedulable types.UID
 	stuck         types.UID
+	// noSandbox is the UID of the pod for which warren wrote a log record,
+	// because its node does not make the pod sandbox.
+	noSandbox types.UID
 	// waiting is the UID of the pod whose container cannot start.
 	// waitingReasons has the causes for which warren wrote a log record for
 	// that pod. waitingSince is the time at which warren saw a cause that
@@ -197,6 +253,10 @@ type Manager struct {
 	// badKeys counts, for each sandbox name, the pods that refused their
 	// key. It is not in the state, because the state goes away with a pod.
 	badKeys map[string]badKey
+	// startFailures counts, for each sandbox name, the start failures of
+	// the sandbox (docs/specs/07-kata-microvm.md, section 5.3). It is not in
+	// the state, because the state goes away with a pod.
+	startFailures map[string]startFailure
 	// volumesReported is the policy time for which warren wrote the log
 	// record about the volumes.
 	volumesReported time.Time
@@ -208,15 +268,26 @@ type Manager struct {
 	// not accept. It is -1 until warren examined the namespace.
 	otherPolicies atomic.Int32
 	// policyProblem is the text of the last problem with the network policy
-	// of the namespace, and testProblem is the text of the last problem with
-	// the test of the network plugin. They are for the readiness report. The
-	// reaper writes the first one and the test writes the second one, at the
-	// same time, thus each condition has its own text.
+	// of the namespace, for the readiness report. The reaper writes it.
 	policyProblem atomic.Value
-	testProblem   atomic.Value
-	// enforcement is the result of the test that shows whether the cluster
-	// applies network policies.
-	enforcement atomic.Int32
+	// classes has the record of the test of the network plugin for each
+	// runtime class in use (docs/specs/07-kata-microvm.md, section 5.2.2).
+	// The empty key is the class "no value". classMu protects the map and
+	// the records. Warren does not hold classMu while it calls the
+	// Kubernetes API.
+	classMu sync.Mutex
+	classes map[string]*classState
+	// canaryNow gives the time for the sequence of the tests and for the
+	// rule of the warning. The sequence waits with the clock of the
+	// operating system, thus this is time.Now. Tests change it.
+	canaryNow func() time.Time
+	// canaryWait is the maximum time that the test waits until its pod is
+	// ready: canaryStartTimeout. Tests change it.
+	canaryWait time.Duration
+	// classesReported is the policy time for which warren wrote the log
+	// records about the pods with a different runtime class. m.mu protects
+	// it.
+	classesReported time.Time
 	// hosts has the node addresses that are in the network policies of the
 	// sandboxes. The reaper records a new address after a run that wrote all
 	// policies, and it removes an address before it writes the policies
@@ -226,6 +297,33 @@ type Manager struct {
 	hosts map[string]bool
 	// kick asks Run for one run of the reaper at this time.
 	kick chan struct{}
+
+	// resetQueue has the entries of the scheduled resets in the sequence of
+	// their arrival, and resetQueued has their sandbox names. A name stays
+	// in resetQueued until a worker ends its entry. m.mu protects the two.
+	resetQueue  []resetItem
+	resetQueued map[string]bool
+	// resetWake wakes one worker of the queue. It has room for one signal.
+	resetWake chan struct{}
+	// resetActive has the cancel function of each scheduled reset in
+	// progress, by sandbox name. m.mu protects it.
+	resetActive map[string]context.CancelFunc
+	// resetFailures has the scheduled resets that failed in sequence, by
+	// sandbox name. m.mu protects it.
+	resetFailures map[string]resetFailure
+	// schedulesReported is the policy time for which warren wrote the log
+	// records about the schedules. dueReported is the number of due
+	// sandboxes of the last record of each policy. m.mu protects the two.
+	schedulesReported time.Time
+	dueReported       map[string]int
+	// draining is true after the call of Drain. m.mu protects it.
+	draining bool
+	// resetsDue is the number of sandboxes that the last run of the reaper
+	// found due for a scheduled reset.
+	resetsDue atomic.Int64
+	// holds has the record of each user template in deletion that this
+	// process saw, by template ID. m.mu protects it.
+	holds map[string]*deleteRecord
 }
 
 // badKey is the record of pods of one sandbox that refused their key.
@@ -240,17 +338,46 @@ const unreachableLimit = 60 * time.Second
 
 // maxBadKeys is the number of pods in sequence that can refuse their key
 // before warren reports an error to the caller and waits before the next
-// start. Warren replaces the first pod immediately.
+// start. Warren replaces the first pod immediately. The count of start
+// failures uses the same number (refer to backoff).
 const maxBadKeys = 2
 
-// backoff returns the time that warren waits before the next start.
-func (b badKey) backoff() time.Duration {
-	if b.count < maxBadKeys {
+// startFailure is the record of the start failures of one sandbox.
+type startFailure struct {
+	count int
+	last  time.Time
+}
+
+// backoff returns the time after the last failure that warren waits before
+// the next start, for a count of pods that refused their key or of start
+// failures. A count of less than maxBadKeys gives no wait. The count
+// maxBadKeys gives 5 seconds, and each more failure makes the wait 2 times
+// longer, to a maximum of 5 minutes.
+func backoff(count int) time.Duration {
+	if count < maxBadKeys {
 		return 0
 	}
-	d := 5 * time.Second << min(b.count-maxBadKeys, 6)
+	d := 5 * time.Second << min(count-maxBadKeys, 6)
 	return min(d, 5*time.Minute)
 }
+
+// errPodRefused marks a create request of a pod that Kubernetes refused
+// with the status 403 or 422 (docs/specs/07-kata-microvm.md, section 5.3,
+// event A). The status 403 includes each refusal of an admission step: a
+// RuntimeClass that does not exist, the Pod Security Standard, a
+// LimitRange, and a ResourceQuota that is full.
+var errPodRefused = errors.New("the cluster refused the create request of the pod")
+
+// podRefusedError is the error of a refused create request of a pod. Its
+// text is the message of the Kubernetes API. It matches errPodRefused.
+type podRefusedError struct{ error }
+
+func (e podRefusedError) Unwrap() error        { return e.error }
+func (e podRefusedError) Is(target error) bool { return target == errPodRefused }
+
+// failureReasons are the stop reasons of a pod that counts as a start
+// failure when it gave no lease in this process (event B).
+var failureReasons = map[string]bool{"failed": true, "start_error": true, "not_ready": true}
 
 // New makes a Manager. Call Run to start it.
 func New(cfg Config) (*Manager, error) {
@@ -268,6 +395,9 @@ func New(cfg Config) (*Manager, error) {
 	}
 	if cfg.ReapInterval <= 0 {
 		cfg.ReapInterval = 30 * time.Second
+	}
+	if cfg.NoticeWait <= 0 {
+		cfg.NoticeWait = 2 * time.Second
 	}
 	if cfg.Port == 0 {
 		cfg.Port = terminalPort
@@ -287,16 +417,32 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.CanaryRetry <= 0 {
 		cfg.CanaryRetry = time.Minute
 	}
+	if cfg.ResetPodWait <= 0 {
+		cfg.ResetPodWait = 30 * time.Second
+	}
+	if cfg.ResetVolumeWait <= 0 {
+		cfg.ResetVolumeWait = 40 * time.Second
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	m := &Manager{
-		cfg:       cfg,
-		started:   cfg.Now(),
-		sandboxes: map[string]*state{},
-		wake:      make(chan struct{}),
-		badKeys:   map[string]badKey{},
-		kick:      make(chan struct{}, 1),
+		cfg:           cfg,
+		started:       cfg.Now(),
+		sandboxes:     map[string]*state{},
+		wake:          make(chan struct{}),
+		badKeys:       map[string]badKey{},
+		startFailures: map[string]startFailure{},
+		kick:          make(chan struct{}, 1),
+		resetQueued:   map[string]bool{},
+		resetWake:     make(chan struct{}, 1),
+		resetActive:   map[string]context.CancelFunc{},
+		resetFailures: map[string]resetFailure{},
+		dueReported:   map[string]int{},
+		holds:         map[string]*deleteRecord{},
+		classes:       map[string]*classState{},
+		canaryNow:     time.Now,
+		canaryWait:    canaryStartTimeout,
 	}
 	if m.cfg.Verify == nil {
 		m.cfg.Verify = verifyKey
@@ -326,6 +472,8 @@ func New(cfg Config) (*Manager, error) {
 	}
 	cfg.Metrics.SetSandboxCounts(m.counts)
 	cfg.Metrics.SetVolumeCount(func() int { return len(m.volumes.GetStore().List()) })
+	cfg.Metrics.SetScheduledResetsDue(func() int { return int(m.resetsDue.Load()) })
+	cfg.Metrics.SetNetworkTestProven(m.provenClasses)
 	return m, nil
 }
 
@@ -348,17 +496,22 @@ func (m *Manager) policiesSince() time.Time {
 //
 // No sandbox starts before the namespace refuses all connections that the
 // policy of a sandbox does not permit, before the reaper examined the
-// network policies of the namespace, and before the test showed that the
-// cluster applies the policies: refer to NotReadyReason. Run does not wait
+// network policies of the namespace, and before the test of its runtime
+// class showed that the cluster applies the policies: refer to readyFor and
+// NotReadyReason. Run does not wait
 // for these conditions. The reaper must operate in all conditions: the
 // sandboxes from before a restart of warren need their idle stop and their
 // network policies also while warren can start no sandbox, and only the
 // reaper can make a resource quota free that stops the test pod.
 func (m *Manager) Run(ctx context.Context) error {
 	m.factory.Start(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced, m.volumes.HasSynced) {
-		return errors.New("kube: the cache of the pods and the volumes did not start")
+	// Before the template cache is complete, each user template looks
+	// absent. Without this wait, the first run of the reaper would stop
+	// their pods (docs/specs/06-writable-templates.md, section 7.6).
+	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced, m.volumes.HasSynced, m.cfg.Policies.Synced) {
+		return errors.New("kube: the cache of the pods, the volumes, and the user templates did not start")
 	}
+	m.startResetWorkers(ctx)
 	// One run of the reaper before the first test: it makes the network
 	// policy of the namespace, and it examines the network policies of the
 	// namespace and of the pods that exist.
@@ -393,20 +546,24 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// runEnforcementTests does the test of the network plugin again and again,
-// until the context ends. A network plugin can stop or change while warren
-// operates, and an administrator can correct a network plugin.
+// runEnforcementTests does the test of the network plugin for each runtime
+// class in use again and again, until the context ends. A network plugin can
+// stop or change while warren operates, and an administrator can correct a
+// network plugin. The tests of the classes come one after the other: refer
+// to enforcementStep.
 func (m *Manager) runEnforcementTests(ctx context.Context) {
 	for {
 		wait := m.cfg.ReapInterval
 		// The test needs the policy of the namespace. With no such policy,
 		// the test is not possible. The reaper makes the policy.
 		if m.networkReady.Load() {
-			m.examineEnforcement(ctx)
-			wait = m.cfg.CanaryRetry
-			if m.enforcement.Load() == enforcementProven {
-				wait = m.cfg.CanaryInterval
+			wait = m.enforcementStep(ctx)
+		}
+		if wait <= 0 {
+			if ctx.Err() != nil {
+				return
 			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -439,29 +596,93 @@ func (m *Manager) nodeChanged(obj any) {
 	}
 }
 
-// Synced reports whether the cache has the current state of the cluster.
-// Without it, warren cannot see the sandboxes.
-func (m *Manager) Synced() bool { return m.informer.HasSynced() && m.volumes.HasSynced() }
+// Synced reports whether the cache has the current state of the cluster,
+// and the source of the policies is complete. Without it, warren cannot see
+// the sandboxes, or it does not know the user templates.
+func (m *Manager) Synced() bool {
+	return m.informer.HasSynced() && m.volumes.HasSynced() && m.cfg.Policies.Synced()
+}
 
 // Ready reports whether a sandbox can start: the cache has the current state
-// of the cluster, and the sandbox namespace refuses the connections that no
-// policy permits. The operations that only stop or delete need Synced only.
-func (m *Manager) Ready() bool { return m.NotReadyReason() == "" }
+// of the cluster, the sandbox namespace refuses the connections that no
+// policy permits, and one runtime class or more has the proof that the
+// cluster applies network policies (docs/specs/07-kata-microvm.md, section
+// 5.2.6). A sandbox of a class with no proof does not start: refer to
+// readyFor. The operations that only stop or delete need Synced only.
+func (m *Manager) Ready() bool {
+	ready, _ := m.Readiness()
+	return ready
+}
+
+// readyFor reports whether a sandbox of a runtime class can start, or can
+// get a lease: the prerequisites of Ready are true, and the class has the
+// proof.
+func (m *Manager) readyFor(class string) bool {
+	return m.prerequisite() == "" && m.classProven(class)
+}
+
+// Readiness returns the readiness and the lines of the readiness report
+// (docs/specs/07-kata-microvm.md, section 5.2.6). A line has no line feed.
+//
+//   - A condition that comes before the proof of a class is not true: false,
+//     and the text of the first such condition.
+//   - No class of the list has the proof: false, and one line for each class
+//     of the list.
+//   - One class or more has the proof: true, the line "ok", and one line for
+//     each class with no proof.
+//
+// The lines of the classes are in the order of classList.
+func (m *Manager) Readiness() (ready bool, lines []string) {
+	if reason := m.prerequisite(); reason != "" {
+		return false, []string{strings.ReplaceAll(reason, "\n", " ")}
+	}
+	for _, class := range m.classList() {
+		if line := m.classLine(class); line != "" {
+			lines = append(lines, line)
+		} else {
+			ready = true
+		}
+	}
+	if ready {
+		return true, append([]string{"ok"}, lines...)
+	}
+	return false, lines
+}
 
 // NotReadyReason returns the cause for which no sandbox can start, or an
-// empty text.
+// empty text when warren is ready. The text has the lines of Readiness, with
+// one line feed between two lines and none at the end.
 func (m *Manager) NotReadyReason() string {
+	ready, lines := m.Readiness()
+	if ready {
+		return ""
+	}
+	return strings.Join(lines, "\n")
+}
+
+// provenClasses returns the result of the test for each runtime class of
+// the list: true for a class that has the proof. It is the function of the
+// metric warren_network_test_proven.
+func (m *Manager) provenClasses() map[string]bool {
+	out := map[string]bool{}
+	for _, class := range m.classList() {
+		out[class] = m.classProven(class)
+	}
+	return out
+}
+
+// prerequisite returns the first condition that comes before the proof of a
+// runtime class and is not true, or an empty text.
+func (m *Manager) prerequisite() string {
 	switch {
-	case !m.Synced():
+	case !m.informer.HasSynced() || !m.volumes.HasSynced():
 		return "the cache of the pods and the volumes is not ready"
+	case !m.cfg.Policies.Synced():
+		return "the cache of the user templates is not ready"
 	case !m.networkReady.Load():
 		return withCause("the sandbox namespace has no network policy that refuses all connections", &m.policyProblem)
 	case m.otherPolicies.Load() < 0:
 		return "warren did not examine the network policies of the sandbox namespace"
-	case m.enforcement.Load() == enforcementAbsent:
-		return "the cluster does not apply network policies"
-	case m.enforcement.Load() != enforcementProven:
-		return withCause("the test of the network policies is not complete", &m.testProblem)
 	}
 	return ""
 }
@@ -485,6 +706,12 @@ func (m *Manager) podChanged(obj any, deleted bool) {
 	}
 	m.mu.Lock()
 	if st := m.sandboxes[pod.Name]; st != nil {
+		// The pod stops: a warren process decided it, or a person or
+		// Kubernetes deletes it. Give the notice to the leases of this
+		// process. A lease that has the notice already gets no second one.
+		if _, decided := pod.Annotations[AnnotationStopReason]; decided || deleted || pod.DeletionTimestamp != nil {
+			m.announceLocked(pod.Name, pod.UID, pod.Annotations[AnnotationStopReason])
+		}
 		if deleted {
 			if st.deleting == pod.UID {
 				st.deleting = ""
@@ -568,7 +795,7 @@ func (m *Manager) stateLocked(name string) *state {
 // no operation in progress. The caller must hold m.mu.
 func (m *Manager) dropLocked(name string) {
 	st := m.sandboxes[name]
-	if st != nil && st.leases == 0 && !st.starting && !st.creating && st.deleting == "" &&
+	if st != nil && len(st.leases) == 0 && !st.starting && !st.creating && st.deleting == "" &&
 		!st.resetting && !st.volumeBusy && m.pod(name) == nil {
 		delete(m.sandboxes, name)
 	}
@@ -619,8 +846,9 @@ const pollInterval = time.Second
 // context ends first, the start continues, and a subsequent call can
 // succeed.
 //
-// Acquire returns ErrNotReady while warren is not ready, also to a caller
-// that waits at that time. A lease that a caller has stays.
+// Acquire returns ErrNotReady while warren is not ready for the runtime
+// class of the sandbox, also to a caller that waits at that time. A lease
+// that a caller has stays.
 func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lease, error) {
 	name := req.Ref.Name()
 	for {
@@ -628,7 +856,7 @@ func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lea
 		// Without the pod cache, warren cannot see or count the sandboxes.
 		// Warren can also become not ready while the caller waits. Thus each
 		// step examines the readiness, not only the first one.
-		if !m.Ready() {
+		if !m.requestReady(name, req.Ref.TemplateID) {
 			return nil, backend.ErrNotReady
 		}
 		l, err := m.tryAcquire(ctx, name, req)
@@ -653,6 +881,24 @@ func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lea
 	}
 }
 
+// requestReady reports whether a step of Acquire can continue
+// (docs/specs/07-kata-microvm.md, section 5.2.5). The runtime class is the
+// class of the pod of the sandbox, when the cache has a pod that is not in
+// deletion and did not stop. If not, it is the class of the policy. A
+// sandbox that operates with the class of a previous policy file thus
+// continues while the class of its pod has the proof. If the policy is not
+// in the source, the check is Ready, as before the runtime classes: if
+// warren is ready, start then returns its error.
+func (m *Manager) requestReady(name, templateID string) bool {
+	if pod := m.pod(name); pod != nil && pod.DeletionTimestamp == nil && !podTerminal(pod) {
+		return m.readyFor(podClass(pod))
+	}
+	if pol, ok := m.cfg.Policies.Get(templateID); ok {
+		return m.readyFor(pol.RuntimeClassName)
+	}
+	return m.Ready()
+}
+
 // tryAcquire does one step. It returns a lease, or nil if the caller must
 // wait.
 func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Request) (backend.Lease, error) {
@@ -664,6 +910,7 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 	deleting := pod != nil && st != nil && st.deleting == pod.UID
 	resetting := st != nil && st.resetting
 	bad := m.badKeys[name]
+	failure := m.startFailures[name]
 	m.mu.Unlock()
 
 	switch {
@@ -671,10 +918,15 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// A reset deletes the pod and the volume. Wait for its end.
 		return nil, nil
 	case pod == nil:
-		if bad.count > 0 && m.now().Sub(bad.last) < bad.backoff() {
+		if bad.count > 0 && m.now().Sub(bad.last) < backoff(bad.count) {
 			// A sandbox that refuses its key again and again must not
 			// make warren start and delete pods with no end.
 			return nil, fmt.Errorf("the sandbox refused its key %d times; warren waits before the next start", bad.count)
+		}
+		if m.startWait(failure) {
+			// The pods of the sandbox did not start. Warren makes no pod
+			// in the wait (docs/specs/07-kata-microvm.md, section 5.3).
+			return nil, backend.ErrStartFailed
 		}
 		if err := m.start(ctx, req, false); !errors.Is(err, errWait) {
 			return nil, err
@@ -684,7 +936,9 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// The cache has only the pods of warren. This check is a second
 		// protection.
 		return nil, fmt.Errorf("a pod with the name %s exists, and warren did not make it", name)
-	case pod.DeletionTimestamp != nil || deleting:
+	case pod.DeletionTimestamp != nil || deleting || stopDecided(pod):
+		// A pod that a warren process decided to stop gets no new lease.
+		// The caller waits, as for a pod in deletion.
 		return nil, nil
 	case podTerminal(pod):
 		_ = m.deletePod(ctx, pod, "failed", false)
@@ -771,24 +1025,46 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 
 	// The key check and the write of the node address took time. Warren can
 	// be not ready now. A caller that waited must get no lease then, as a new
-	// caller gets none.
-	if !m.Ready() {
+	// caller gets none. The lease needs the proof of the class of the pod.
+	if !m.readyFor(podClass(pod)) {
 		return nil, backend.ErrNotReady
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st = m.stateLocked(name)
 	// The pod can be in deletion, or a different pod, since the first look.
-	if cur := m.pod(name); cur == nil || cur.UID != pod.UID || cur.DeletionTimestamp != nil || st.deleting == pod.UID || st.resetting {
+	// A stop of the pod sets the delete mark in a hold of m.mu, and then
+	// gives the notice to the leases in the set. This hold examines the
+	// mark and adds the lease, thus no lease can miss the notice.
+	if cur := m.pod(name); cur == nil || cur.UID != pod.UID || cur.DeletionTimestamp != nil || stopDecided(cur) ||
+		st.deleting == pod.UID || st.resetting {
 		return nil, nil
 	}
-	st.leases++
+	l := &lease{
+		m: m, name: name, target: target, uid: pod.UID,
+		done: make(chan struct{}), notified: make(chan struct{}),
+	}
+	if st.leases == nil {
+		st.leases = map[*lease]struct{}{}
+	}
+	st.leases[l] = struct{}{}
+	// The pod started: its stop is not a start failure, and the count of
+	// the sandbox starts again.
+	st.leased = pod.UID
+	delete(m.startFailures, name)
 	st.lastActivity = m.now()
 	if st.coldStart {
 		st.coldStart = false
 		m.cfg.Metrics.ColdStart(m.now().Sub(st.createStart))
 	}
-	return &lease{m: m, name: name, target: target}, nil
+	return l, nil
+}
+
+// stopDecided reports whether a warren process decided to stop a pod: the
+// pod has the annotation of the stop reason.
+func stopDecided(pod *corev1.Pod) bool {
+	_, ok := pod.Annotations[AnnotationStopReason]
+	return ok
 }
 
 type lease struct {
@@ -796,11 +1072,37 @@ type lease struct {
 	name   string
 	target backend.Target
 	once   sync.Once
+	// uid is the UID of the pod of the lease. A stop of a different pod
+	// with the same name gives no notice to the lease.
+	uid types.UID
+	// done closes when warren decides to stop the pod, or when the pod
+	// stops. cause is the text for the client, and announced is true after
+	// done closed. The caller must hold m.mu for cause and announced.
+	done      chan struct{}
+	cause     string
+	announced bool
+	// notified closes when the holder calls Notified or Release.
+	notified   chan struct{}
+	notifyOnce sync.Once
 }
 
 func (l *lease) Target() backend.Target { return l.target }
 
+func (l *lease) Done() <-chan struct{} { return l.done }
+
+func (l *lease) Cause() string {
+	l.m.mu.Lock()
+	defer l.m.mu.Unlock()
+	return l.cause
+}
+
+func (l *lease) Notified() {
+	l.notifyOnce.Do(func() { close(l.notified) })
+}
+
 func (l *lease) Release() {
+	// A holder that ends has no client to tell.
+	l.Notified()
 	l.once.Do(func() {
 		l.m.mu.Lock()
 		defer l.m.mu.Unlock()
@@ -808,10 +1110,87 @@ func (l *lease) Release() {
 		if st == nil {
 			return
 		}
-		st.leases--
+		delete(st.leases, l)
 		st.lastActivity = l.m.now()
 		l.m.dropLocked(l.name)
 	})
+}
+
+// announceLocked gives the notice of a stop to the leases of a sandbox on
+// the pod with this UID. It sets the text of the cause, and then it closes
+// Done of each lease that did not get the notice before. It returns these
+// leases. The caller must hold m.mu.
+func (m *Manager) announceLocked(name string, uid types.UID, reason string) []*lease {
+	st := m.sandboxes[name]
+	if st == nil {
+		return nil
+	}
+	var out []*lease
+	for l := range st.leases {
+		if l.uid != uid || l.announced {
+			continue
+		}
+		// The mark makes sure that Done closes one time only. A second
+		// close of a channel stops the process.
+		l.cause = causeText(reason)
+		l.announced = true
+		close(l.done)
+		out = append(out, l)
+	}
+	return out
+}
+
+// Texts for the client at a stop that warren decides. Each text has a
+// maximum of 123 bytes, the limit of a WebSocket close message. No text has
+// data of a user or the name of a Kubernetes object.
+const (
+	causeMaxLifetime    = "The terminal restarts: maximum lifetime"
+	causeScheduledReset = "The terminal restarts: scheduled reset"
+	causeAPI            = "The terminal stops: a management operation"
+	causeAPIRestart     = "The terminal restarts: a management operation"
+	causeTemplate       = "The terminal stops: a person deleted it"
+	causeConfiguration  = "The terminal stops: its configuration changed"
+	causeDefault        = "The terminal stops"
+)
+
+// causeText returns the text for the client for the reason of a stop. Each
+// reason that has no text of its own gets the default text, also a reason
+// that warren does not know and the empty reason.
+func causeText(reason string) string {
+	switch reason {
+	case "max_lifetime":
+		return causeMaxLifetime
+	case "scheduled_reset":
+		return causeScheduledReset
+	case "api":
+		return causeAPI
+	case "api_restart":
+		return causeAPIRestart
+	case "template_deleted":
+		return causeTemplate
+	case "no_policy", "network_changed":
+		return causeConfiguration
+	}
+	return causeDefault
+}
+
+// stopReasons are the reasons of a stop that warren knows.
+var stopReasons = map[string]bool{
+	"max_lifetime": true, "scheduled_reset": true, "api": true, "api_restart": true, "template_deleted": true,
+	"no_policy": true, "network_changed": true, "volume_gone": true, "public_address": true, "failed": true,
+	"start_error": true, "not_ready": true, "bad_key": true, "unreachable": true, "no_network_policy": true,
+	"idle": true, "other": true,
+}
+
+// knownReason returns the reason of a stop annotation, or "other" for a
+// value that warren does not know. A different version of warren, or a
+// person, can write a value. The value then does not get into the metrics
+// and the log.
+func knownReason(value string) string {
+	if stopReasons[value] {
+		return value
+	}
+	return "other"
 }
 
 // createStale is the time after which warren does not wait for the pod of
@@ -824,16 +1203,21 @@ const createStale = 20 * time.Second
 //
 // With exempt, the limit for each user does not apply. A manager who starts
 // the sandbox of a chat or a model uses it for other users.
+//
+// A blocked template starts no sandbox: start then returns an error that
+// wraps backend.ErrTemplateRules, and makes no state record and no object.
 func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) error {
 	name := req.Ref.Name()
 	owner := ownerDigest(req.UserID)
-	pol, ok := m.cfg.Policies.Get(req.Ref.TemplateID)
-	if !ok {
-		return fmt.Errorf("no policy has the ID %q", req.Ref.TemplateID)
+	pol, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
+	if err := refusal(req.Ref.TemplateID, pol, status); err != nil {
+		m.countRefusal(err)
+		return err
 	}
 	// A caller can wait before this call, for example for the end of the
-	// previous pod. Warren can become not ready in that time.
-	if !m.Ready() {
+	// previous pod. Warren can become not ready in that time. A new pod
+	// needs the proof of the runtime class of the policy.
+	if !m.readyFor(pol.RuntimeClassName) {
 		return backend.ErrNotReady
 	}
 
@@ -842,6 +1226,17 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	if st.starting || (st.creating && m.now().Sub(st.createStart) < createStale) {
 		m.mu.Unlock()
 		return nil
+	}
+	// The pods of the sandbox did not start. Warren makes no pod in the wait
+	// (docs/specs/07-kata-microvm.md, section 5.3). The start goroutine adds
+	// a refused create request to the count in the same hold of m.mu in
+	// which it ends the start. Thus this check sees each failure of a start
+	// that ended, and the limit of 2 attempts with no wait holds. The checks
+	// of the callers are only a short cut.
+	if m.startWait(m.startFailures[name]) {
+		m.dropLocked(name)
+		m.mu.Unlock()
+		return backend.ErrStartFailed
 	}
 	// A network policy of a different owner can permit what the policies of
 	// warren refuse.
@@ -892,7 +1287,7 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		// The limit for each user is for the scopes in which one user can
 		// have very many sandboxes. A person who manages the template is
 		// exempt, as for the pod limit. The total limit has no exemption.
-		userLimit := !exempt && unbounded(req.Ref.Kind) && m.cfg.MaxVolumesPerUser > 0 && ownerVolumes >= m.cfg.MaxVolumesPerUser
+		userLimit := !exempt && unbounded(req.Ref.Kind, pol.UserTemplate) && m.cfg.MaxVolumesPerUser > 0 && ownerVolumes >= m.cfg.MaxVolumesPerUser
 		if userLimit || (m.cfg.MaxVolumes > 0 && volumes >= m.cfg.MaxVolumes) {
 			m.dropLocked(name)
 			m.mu.Unlock()
@@ -906,7 +1301,8 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		}
 	}
 	st.volumePending = newVolume
-	st.volumeScope = req.Ref.Kind
+	st.volumeCounts = unbounded(req.Ref.Kind, pol.UserTemplate)
+	st.template = req.Ref.TemplateID
 	st.starting = true
 	st.creating = true
 	st.createStart = m.now()
@@ -931,11 +1327,29 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 			st.volumePending = false
 			m.dropLocked(name)
 		}
+		// Event A of docs/specs/07-kata-microvm.md, section 5.3: the count
+		// changes in the same hold of m.mu that ends the start. A caller
+		// that sees the end of the start thus also sees the count. The log
+		// record comes after the unlock.
+		refused := 0
+		if errors.Is(err, errPodRefused) {
+			refused = m.countStartFailureLocked(name)
+		}
 		m.mu.Unlock()
 		switch {
+		case errors.Is(err, backend.ErrTemplateRules):
+			// The second read of the policy in createObjects refused
+			// the start.
+			m.cfg.Metrics.Create("rules")
+			done <- err
+			return
 		case err != nil:
 			m.cfg.Metrics.Create("error")
 			m.cfg.Logger.Warn("cannot start a sandbox", "sandbox", name, "error", err.Error())
+			if refused > 0 {
+				// Event A. The pod has no node.
+				m.logStartFailure(name, req.Ref.TemplateID, pol.RuntimeClassName, "", "refused", refused, "error", clipText(err.Error()))
+			}
 			done <- fmt.Errorf("start sandbox: %w", err)
 			return
 		case created:
@@ -977,25 +1391,108 @@ func (m *Manager) countLocked(owner string) (ownerCount, total int) {
 	return ownerCount, total
 }
 
-// unbounded reports whether one user can have very many sandboxes of a
-// scope: a user makes a new chat at each time, and Open WebUI does not
-// examine each model ID (docs/protocol.md, section 6).
-func unbounded(kind scope.Kind) bool {
-	return kind == scope.KindChat || kind == scope.KindModel
+// refusal returns the error of a start for the result of a lookup of the
+// policy, or nil for a usable template
+// (docs/specs/06-writable-templates.md, sections 7.3 and 7.5). A blocked
+// template gives an error that wraps backend.ErrTemplateRules. A held
+// template and a template cache that is not complete give
+// backend.ErrNotReady: the condition can end with no action of the user. A
+// template in deletion has no policy.
+func refusal(id string, pol policy.Policy, status policy.Status) error {
+	switch status {
+	case policy.StatusUsable:
+		return nil
+	case policy.StatusBlocked:
+		return &backend.RulesError{Violation: pol.Blocked}
+	case policy.StatusHeld, policy.StatusUnknown:
+		return backend.ErrNotReady
+	}
+	return fmt.Errorf("no policy has the ID %q", id)
+}
+
+// countRefusal counts a start that the template rules refuse, in the
+// metric of the start requests. The function that returns the error first
+// calls it, thus each refused start counts one time.
+func (m *Manager) countRefusal(err error) {
+	if errors.Is(err, backend.ErrTemplateRules) {
+		m.cfg.Metrics.Create("rules")
+	}
+}
+
+// operationRefusal examines a start or a restart operation of the
+// management API before it examines or stops a pod. It reads the policy
+// with Lookup. It returns backend.ErrNotReady when warren is not ready for
+// the runtime class of that policy (docs/specs/07-kata-microvm.md, section
+// 5.2.5). For a template ID with no policy, the check is Ready, as before
+// the runtime classes. Then it returns the error of a start for a blocked
+// template, and counts the refusal: a pod that operates continues, and no
+// start is possible.
+func (m *Manager) operationRefusal(id string) error {
+	pol, status := m.cfg.Policies.Lookup(id)
+	switch status {
+	case policy.StatusUsable, policy.StatusBlocked, policy.StatusHeld:
+		if !m.readyFor(pol.RuntimeClassName) {
+			return backend.ErrNotReady
+		}
+	default:
+		if !m.Ready() {
+			return backend.ErrNotReady
+		}
+	}
+	if status == policy.StatusBlocked {
+		err := refusal(id, pol, status)
+		m.countRefusal(err)
+		return err
+	}
+	return nil
+}
+
+// unbounded reports whether one user can have very many volumes of a scope:
+// a user makes a new chat at each time, and Open WebUI does not examine each
+// model ID (docs/protocol.md, section 6). Each scope of a user template is
+// such a scope: one person can make very many user templates
+// (docs/specs/06-writable-templates.md, section 7.4). userTemplate is the
+// field UserTemplate of the policy.
+func unbounded(kind scope.Kind, userTemplate bool) bool {
+	return userTemplate || kind == scope.KindChat || kind == scope.KindModel
 }
 
 // orphan reports whether an object has no policy at this time: its policy
 // is not in the file, or the policy has a different scope. A sandbox name
 // includes the scope, thus no request can get to such an object.
+//
+// An object of a held template, of a template in deletion, or of a template
+// that the template cache does not know at this time is not an orphan: its
+// policy can come back with no change of the object
+// (docs/specs/06-writable-templates.md, section 7.3).
 func (m *Manager) orphan(labels map[string]string) bool {
-	pol, ok := m.cfg.Policies.Get(labels[LabelTemplate])
-	return !ok || string(pol.Scope) != labels[LabelScope]
+	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+	switch status {
+	case policy.StatusUsable, policy.StatusBlocked:
+		return string(pol.Scope) != labels[LabelScope]
+	case policy.StatusAbsent:
+		return true
+	}
+	return false
 }
 
-// volumeCountLocked counts the volumes of the chat scope and the model
-// scope of one owner, and all volumes. A volume with no policy counts only
-// for the total: its user cannot use it and cannot give it back. It includes the start requests whose
-// volume the cache does not show at this time.
+// countsForOwner reports whether a volume with these labels counts for the
+// volume limit of its owner. The volume must have a usable or a blocked
+// policy with its scope, and the scope must be unbounded. A volume of a held
+// template or of a template in deletion counts only for the total.
+func (m *Manager) countsForOwner(labels map[string]string) bool {
+	pol, status := m.cfg.Policies.Lookup(labels[LabelTemplate])
+	if status != policy.StatusUsable && status != policy.StatusBlocked {
+		return false
+	}
+	return string(pol.Scope) == labels[LabelScope] && unbounded(pol.Scope, pol.UserTemplate)
+}
+
+// volumeCountLocked counts the volumes of one owner that count for the
+// volume limit of a user (refer to unbounded), and all volumes. A volume
+// with no policy counts only for the total: its user cannot use it and
+// cannot give it back. It includes the start requests whose volume the
+// cache does not show at this time.
 func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 	seen, live := map[string]bool{}, map[string]bool{}
 	for _, obj := range m.volumes.GetStore().List() {
@@ -1006,7 +1503,7 @@ func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 		}
 		live[pvc.Name] = true
 		total++
-		if pvc.Labels[LabelOwner] == owner && unbounded(scope.Kind(pvc.Labels[LabelScope])) && !m.orphan(pvc.Labels) {
+		if pvc.Labels[LabelOwner] == owner && m.countsForOwner(pvc.Labels) {
 			ownerCount++
 		}
 	}
@@ -1015,13 +1512,13 @@ func (m *Manager) volumeCountLocked(owner string) (ownerCount, total int) {
 		// deletion or gone, and the cache does not show the new volume.
 		if st.kept != nil && !live[name] {
 			total++
-			if st.kept[LabelOwner] == owner && unbounded(scope.Kind(st.kept[LabelScope])) && !m.orphan(st.kept) {
+			if st.kept[LabelOwner] == owner && m.countsForOwner(st.kept) {
 				ownerCount++
 			}
 		}
 		if st.volumePending && !seen[name] {
 			total++
-			if st.owner == owner && unbounded(st.volumeScope) {
+			if st.owner == owner && st.volumeCounts {
 				ownerCount++
 			}
 		}
@@ -1155,6 +1652,14 @@ func volumeMatches(pvc *corev1.PersistentVolumeClaim, pol policy.Policy) bool {
 
 // createObjects makes the volume, the Secret, and the pod. It reports
 // whether it made the pod.
+//
+// It reads the policy again after it made the volume, and again after it
+// made the pod (docs/specs/06-writable-templates.md, section 7.5). If the
+// template is not usable at that time, or its scope is not the scope of the
+// request, it removes what this start made, and returns the error that
+// start gives for that status. Thus a delete of the template, a change of
+// its scope, or a change of the rules in the time of the start leaves no
+// new object.
 func (m *Manager) createObjects(ctx context.Context, name string, req backend.Request, pol policy.Policy) (bool, error) {
 	pods := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace)
 	secrets := m.cfg.Client.CoreV1().Secrets(m.cfg.Namespace)
@@ -1178,6 +1683,17 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		}
 		newVolume = uid
 	}
+	// readAgain reads the policy of the request again.
+	readAgain := func() error {
+		p, status := m.cfg.Policies.Lookup(req.Ref.TemplateID)
+		if err := refusal(req.Ref.TemplateID, p, status); err != nil {
+			return err
+		}
+		if p.Scope != req.Ref.Kind {
+			return fmt.Errorf("no policy has the ID %q", req.Ref.TemplateID)
+		}
+		return nil
+	}
 	// removeNewVolume deletes the volume of this start when the start does
 	// not make the pod. The volume is empty. If it stayed, it would count
 	// for the limits, and it would show as a stopped sandbox.
@@ -1199,6 +1715,10 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		case !apierrors.IsNotFound(err):
 			m.cfg.Logger.Warn("cannot delete the empty volume of a start that failed", "sandbox", name, "error", err.Error())
 		}
+	}
+	if err := readAgain(); err != nil {
+		removeNewVolume()
+		return false, err
 	}
 
 	// Each start has a new key in a new Secret.
@@ -1250,6 +1770,27 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 			// pod has the Secret of its own start, and it uses the volume.
 			return false, nil
 		}
+		removeNewVolume()
+		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+			// An admission step or the validation refused the pod. This
+			// is a start failure of the sandbox.
+			return false, podRefusedError{err}
+		}
+		return false, err
+	}
+	if err := readAgain(); err != nil {
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		zero := int64(0)
+		// The pod is new, and the policy does not permit it. Delete it
+		// with no grace period, as for the check of the user namespace
+		// below.
+		if derr := pods.Delete(c, name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pod.UID}}); derr != nil && !apierrors.IsNotFound(derr) {
+			// The reaper stops the pod: it has no policy, or the policy
+			// refuses the start.
+			m.cfg.Logger.Warn("cannot delete the pod of a start that the policy refused", "sandbox", name, "error", errorText(derr))
+		}
+		removeStartObjects()
 		removeNewVolume()
 		return false, err
 	}
@@ -1389,30 +1930,228 @@ func verifyKey(ctx context.Context, target backend.Target) error {
 	return fmt.Errorf("key check: status %d", resp.StatusCode)
 }
 
-// deletePod deletes a pod and records the reason. With idleOnly, it does
-// nothing if the sandbox has a lease.
+// podStop is the record of one stop that beginStop started.
+type podStop struct {
+	pod    *corev1.Pod
+	reason string
+	// leases got the notice of this stop in this process.
+	leases []*lease
+}
+
+// deletePod stops a pod and records the reason. With idleOnly, it does
+// nothing if the sandbox has a lease. It gives the notice to the leases on
+// the pod first, and it waits a maximum of Config.NoticeWait for them.
 func (m *Manager) deletePod(ctx context.Context, pod *corev1.Pod, reason string, idleOnly bool) error {
+	_, err := m.stopPod(ctx, pod, reason, idleOnly)
+	return err
+}
+
+// stopPod is deletePod. It also reports whether this call sent the delete
+// request. It sends none when a different caller has the stop of the pod.
+func (m *Manager) stopPod(ctx context.Context, pod *corev1.Pod, reason string, idleOnly bool) (bool, error) {
+	stop := m.beginStop(ctx, pod, reason, idleOnly)
+	if stop == nil {
+		return false, nil
+	}
+	m.awaitNotice(ctx, []*podStop{stop})
+	return true, m.sendDelete(ctx, stop)
+}
+
+// beginStop does the first two steps of a stop. It sets the delete mark and
+// gives the notice to the leases on the pod. Then it writes the annotation
+// of the stop reason to the pod, except for an idle stop. It returns nil if
+// there is nothing more to do: a stop of the pod is in progress, the sandbox
+// has a lease and idleOnly is true, or the pod is gone.
+func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string, idleOnly bool) *podStop {
 	m.mu.Lock()
 	st := m.stateLocked(pod.Name)
-	if st.deleting == pod.UID || (idleOnly && st.leases > 0) {
+	if st.deleting == pod.UID || (idleOnly && len(st.leases) > 0) {
 		m.mu.Unlock()
 		return nil
 	}
+	// From here, tryAcquire gives no new lease on the pod.
 	st.deleting = pod.UID
+	// Only the caller with the delete mark gets here. A pod that gave no
+	// lease in this process and that warren stops with a reason of
+	// failureReasons is a start failure (docs/specs/07-kata-microvm.md,
+	// section 5.3, event B). Each pod counts one time: the stop of a pod
+	// that is gone, in deletion, or that a process decided to stop before
+	// does not count again.
+	// The count changes in this hold of m.mu, as for event A.
+	failure := failureReasons[reason] && st.leased != pod.UID && st.failed != pod.UID && m.firstStop(pod)
+	count := 0
+	if failure {
+		st.failed = pod.UID
+		count = m.countStartFailureLocked(pod.Name)
+	}
+	leases := m.announceLocked(pod.Name, pod.UID, reason)
 	m.mu.Unlock()
+	if failure {
+		m.podStartFailed(pod, reason, count)
+	}
 
+	// The idle stop writes no annotation. In this process the pod has no
+	// lease, and a lease of a different process gets the notice from the
+	// deletion time of the pod.
+	if reason != "idle" && !m.annotated(pod) {
+		// The UID in the patch makes sure that warren marks only the pod
+		// that it examined, and not a new pod with the same name.
+		patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{
+			"uid":         pod.UID,
+			"annotations": map[string]string{AnnotationStopReason: reason},
+		}})
+		_, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Patch(ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		switch {
+		case err == nil:
+		case apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
+			// The pod is gone, or the name has a different pod. No delete
+			// request follows, and no delete event comes for this stop.
+			m.mu.Lock()
+			if st := m.sandboxes[pod.Name]; st != nil && st.deleting == pod.UID {
+				st.deleting = ""
+				m.dropLocked(pod.Name)
+			}
+			// A caller that waits for this stop must see its end.
+			m.wakeLocked()
+			m.mu.Unlock()
+			return nil
+		default:
+			// The notice to the leases of this process does not depend on
+			// the annotation.
+			m.cfg.Logger.Warn("cannot write the stop reason to a sandbox", "sandbox", pod.Name, "reason", reason, "error", err.Error())
+		}
+	}
+	return &podStop{pod: pod, reason: reason, leases: leases}
+}
+
+// firstStop reports whether no stop of a pod occurred before: the cache has
+// the pod with the same UID and with no deletion time, and no warren
+// process wrote the annotation of the stop reason.
+func (m *Manager) firstStop(pod *corev1.Pod) bool {
+	cur := m.pod(pod.Name)
+	return cur != nil && cur.UID == pod.UID && cur.DeletionTimestamp == nil && !stopDecided(cur) && !stopDecided(pod)
+}
+
+// startWait reports whether the start failures of a sandbox give a wait at
+// this time.
+func (m *Manager) startWait(f startFailure) bool {
+	return f.count > 0 && m.now().Sub(f.last) < backoff(f.count)
+}
+
+// startFailed records one start failure of a sandbox
+// (docs/specs/07-kata-microvm.md, section 5.3). It adds 1 to the count of
+// the sandbox and writes one log record. The caller must not hold m.mu.
+func (m *Manager) startFailed(name, template, class, node, reason string, fields ...any) {
+	m.mu.Lock()
+	count := m.countStartFailureLocked(name)
+	m.mu.Unlock()
+	m.logStartFailure(name, template, class, node, reason, count, fields...)
+}
+
+// countStartFailureLocked adds 1 to the count of the start failures of a
+// sandbox, and returns the new count. The caller holds m.mu.
+func (m *Manager) countStartFailureLocked(name string) int {
+	f := m.startFailures[name]
+	f.count++
+	f.last = m.now()
+	m.startFailures[name] = f
+	return f.count
+}
+
+// logStartFailure writes the log record of one start failure. The record
+// has the policy ID, and not the policy name: a user can set the name of a
+// template. fields are the fields of the cause. The caller must not hold
+// m.mu: a slow log must not stop the other callers.
+func (m *Manager) logStartFailure(name, template, class, node, reason string, count int, fields ...any) {
+	args := append([]any{"sandbox", name, "template", template, "runtime_class", class, "node", node, "reason", reason, "count", count}, fields...)
+	m.cfg.Logger.Warn("a sandbox did not start", args...)
+}
+
+// podStartFailed writes the log record of the start failure of a pod that
+// warren stops with a reason of failureReasons. count is the new count of
+// the sandbox. The fields of the cause depend on the reason. For the reason
+// start_error, the record of startError gives the cause.
+func (m *Manager) podStartFailed(pod *corev1.Pod, reason string, count int) {
+	var fields []any
+	switch reason {
+	case "failed":
+		fields = []any{"pod_reason", clipText(pod.Status.Reason), "pod_message", clipText(pod.Status.Message)}
+	case "not_ready":
+		conditions := []string{}
+		for _, c := range pod.Status.Conditions {
+			if c.Status != corev1.ConditionTrue {
+				conditions = append(conditions, clipText(fmt.Sprintf("%s=%s: %s", c.Type, c.Reason, c.Message)))
+			}
+		}
+		waiting := []string{}
+		for _, list := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+			for _, c := range list {
+				if w := c.State.Waiting; w != nil {
+					waiting = append(waiting, clipText(w.Reason))
+				}
+			}
+		}
+		fields = []any{"conditions", conditions, "waiting", waiting}
+	}
+	m.logStartFailure(pod.Name, pod.Labels[LabelTemplate], podClass(pod), pod.Spec.NodeName, reason, count, fields...)
+}
+
+// annotated reports whether the pod, or the pod with the same UID in the
+// cache, has the annotation of the stop reason. The first reason then stays.
+func (m *Manager) annotated(pod *corev1.Pod) bool {
+	if stopDecided(pod) {
+		return true
+	}
+	cur := m.pod(pod.Name)
+	return cur != nil && cur.UID == pod.UID && stopDecided(cur)
+}
+
+// awaitNotice waits until each lease of the stops got the notice to its
+// client, or ended. The maximum time is Config.NoticeWait, for all stops
+// together. It does not hold m.mu. A holder that is slow must not keep a pod
+// that warren decided to stop.
+func (m *Manager) awaitNotice(ctx context.Context, stops []*podStop) {
+	var wait []<-chan struct{}
+	for _, stop := range stops {
+		for _, l := range stop.leases {
+			wait = append(wait, l.notified)
+		}
+	}
+	if len(wait) == 0 {
+		return
+	}
+	timer := time.NewTimer(m.cfg.NoticeWait)
+	defer timer.Stop()
+	for _, ch := range wait {
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// sendDelete sends the delete request of a stop, and records the reason. If
+// the request fails, it removes the delete mark. A pod that is gone is not
+// an error.
+func (m *Manager) sendDelete(ctx context.Context, stop *podStop) error {
+	pod, reason := stop.pod, stop.reason
 	// Delete only the pod that warren examined, and not a new pod with the
 	// same name.
 	err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &pod.UID},
 	})
 	if err != nil {
-		// No delete event comes for this request.
+		// No delete event comes for this request. A caller that waits for
+		// this stop must see its end.
 		m.mu.Lock()
 		if st := m.sandboxes[pod.Name]; st != nil && st.deleting == pod.UID {
 			st.deleting = ""
 			m.dropLocked(pod.Name)
 		}
+		m.wakeLocked()
 		m.mu.Unlock()
 		if apierrors.IsNotFound(err) {
 			return nil
@@ -1518,12 +2257,20 @@ func (m *Manager) Start(ctx context.Context, req backend.Request) error {
 // startBy is Start for a caller that knows the user that started the
 // sandbox before. An empty value means that the caller does not know it.
 func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) error {
-	if !m.Ready() {
-		return backend.ErrNotReady
+	// The check of the runtime class comes before the delete of a failed
+	// pod: with no proof of the class, the next pod could not start. A
+	// blocked template starts no sandbox. Without this check, the start
+	// operation for a pod that operates would be successful
+	// (docs/specs/06-writable-templates.md, section 7.5).
+	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
+		return err
 	}
 	name := req.Ref.Name()
 	pod := m.pod(name)
-	if pod != nil && pod.DeletionTimestamp == nil && !podTerminal(pod) {
+	// A pod that warren decided to stop is a pod in deletion. The caller
+	// that decided the stop sends the delete request.
+	stopping := pod != nil && m.stopping(pod)
+	if pod != nil && !stopping && !podTerminal(pod) {
 		return nil
 	}
 	// The sandbox stays on the account of the user that started it first.
@@ -1551,13 +2298,24 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 		req.UserID = ""
 	}
 	if pod != nil {
-		if pod.DeletionTimestamp == nil {
+		gone := false
+		if stopping {
+			var err error
+			if gone, err = m.waitStopped(ctx, name, pod.UID); err != nil {
+				return err
+			}
+			if !gone && !podTerminal(pod) {
+				// The stop ended with no delete request. The pod operates.
+				return nil
+			}
+		}
+		if !gone {
 			if err := m.deletePod(ctx, pod, "failed", false); err != nil {
 				return fmt.Errorf("stop sandbox: %w", err)
 			}
-		}
-		if err := m.waitGone(ctx, name, pod.UID); err != nil {
-			return err
+			if err := m.waitGone(ctx, name, pod.UID); err != nil {
+				return err
+			}
 		}
 		if m.pod(name) != nil {
 			return nil
@@ -1568,6 +2326,14 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 	// each user does not apply to this start.
 	for {
 		wake := m.waiter()
+		// The start operation obeys the wait after start failures
+		// (docs/specs/07-kata-microvm.md, section 5.3).
+		m.mu.Lock()
+		failure := m.startFailures[name]
+		m.mu.Unlock()
+		if m.startWait(failure) {
+			return backend.ErrStartFailed
+		}
 		err := m.start(ctx, req, true)
 		if !errors.Is(err, errWait) {
 			return err
@@ -1586,17 +2352,99 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 	}
 }
 
-// Stop deletes the pod of a sandbox. The data of the sandbox stays.
+// Stop deletes the pod of a sandbox. The data of the sandbox stays. If a
+// different stop of the pod is in progress, Stop waits until that stop sends
+// its delete request.
 func (m *Manager) Stop(ctx context.Context, ref scope.Ref) error {
 	// A stop needs the cache only. When the cluster applies no network
 	// policies, an administrator must be able to stop the sandboxes.
 	if !m.Synced() {
 		return backend.ErrNotReady
 	}
-	if pod := m.pod(ref.Name()); pod != nil && pod.DeletionTimestamp == nil {
-		return m.deletePod(ctx, pod, "api", false)
+	if pod := m.pod(ref.Name()); pod != nil {
+		return m.stopFor(ctx, pod, "api", false)
 	}
 	return nil
+}
+
+// stopping reports whether warren stops a pod: the pod has a deletion time
+// or the annotation of the stop reason, or this process has the delete mark
+// on it.
+func (m *Manager) stopping(pod *corev1.Pod) bool {
+	if pod.DeletionTimestamp != nil || stopDecided(pod) {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.sandboxes[pod.Name]
+	return st != nil && st.deleting == pod.UID
+}
+
+// stopFor stops a pod for an operation of the management API. A different
+// caller can have the stop of the pod: the reaper, a request, or a second
+// operation. stopFor then waits for that stop. If that stop ends with no
+// delete request, the next look stops the pod. With gone, stopFor returns
+// when the pod is gone. Else it returns after its own delete request, or
+// when the pod has a deletion time.
+func (m *Manager) stopFor(ctx context.Context, pod *corev1.Pod, reason string, gone bool) error {
+	sent := false
+	for {
+		wake := m.waiter()
+		cur := m.pod(pod.Name)
+		if cur == nil || cur.UID != pod.UID {
+			return nil
+		}
+		if cur.DeletionTimestamp == nil && !sent {
+			var err error
+			if sent, err = m.stopPod(ctx, cur, reason, false); err != nil {
+				return fmt.Errorf("stop sandbox: %w", err)
+			}
+		}
+		if !gone && (sent || cur.DeletionTimestamp != nil) {
+			return nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// waitStopped waits until the pod with this UID is not in the cache. It
+// returns false if the stop of the pod ended with no delete request: the
+// pod then has no deletion time, no annotation of the stop reason, and no
+// delete mark.
+func (m *Manager) waitStopped(ctx context.Context, name string, uid types.UID) (bool, error) {
+	for {
+		wake := m.waiter()
+		// Read the mark before the pod. A delete event removes the pod
+		// from the cache before the handler removes the mark.
+		m.mu.Lock()
+		st := m.sandboxes[name]
+		marked := st != nil && st.deleting == uid
+		m.mu.Unlock()
+		p := m.pod(name)
+		if p == nil || p.UID != uid {
+			return true, nil
+		}
+		if p.DeletionTimestamp == nil && !stopDecided(p) && !marked {
+			return false, nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 }
 
 // waitGone waits until the pod with this UID is not in the cache.
@@ -1620,22 +2468,33 @@ func (m *Manager) waitGone(ctx context.Context, name string, uid types.UID) erro
 
 // Restart stops a sandbox, waits until its pod is gone, and starts it again.
 // The sandbox stays on the account of the user that started it.
+//
+// For a blocked template, Restart returns an error that wraps
+// backend.ErrTemplateRules, and the pod continues: the pod could not start
+// again. In the wait after start failures, Restart returns
+// backend.ErrStartFailed, and the pod continues.
 func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
-	if !m.Ready() {
-		return backend.ErrNotReady
+	// The check of the runtime class and the check of the wait after start
+	// failures come before the delete of the pod: a restart must not stop a
+	// sandbox that cannot start again (docs/specs/07-kata-microvm.md,
+	// sections 5.2.5 and 5.3, open item O23). startBy examines the wait
+	// again before each start.
+	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
+		return err
 	}
 	name := req.Ref.Name()
+	m.mu.Lock()
+	failure := m.startFailures[name]
+	m.mu.Unlock()
+	if m.startWait(failure) {
+		return backend.ErrStartFailed
+	}
 	by := ""
 	if pod := m.pod(name); pod != nil {
 		// For the sandbox of a chat, a model, or a template, Open WebUI
 		// sends the ID of the manager (docs/protocol.md, section 4.6).
 		by = pod.Annotations[AnnotationCreatedBy]
-		if pod.DeletionTimestamp == nil {
-			if err := m.deletePod(ctx, pod, "api", false); err != nil {
-				return fmt.Errorf("stop sandbox: %w", err)
-			}
-		}
-		if err := m.waitGone(ctx, name, pod.UID); err != nil {
+		if err := m.stopFor(ctx, pod, "api_restart", true); err != nil {
 			return err
 		}
 	}
@@ -1646,7 +2505,7 @@ func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 // the instance list. The next request starts it again with an empty home
 // directory. Delete is the operation that gives a volume back.
 func (m *Manager) Delete(ctx context.Context, ref scope.Ref) error {
-	return m.clear(ctx, ref, false)
+	return m.clear(ctx, ref, clearOptions{reason: "api"})
 }
 
 // Reset stops a sandbox and clears its files. It does not start the sandbox
@@ -1654,18 +2513,60 @@ func (m *Manager) Delete(ctx context.Context, ref scope.Ref) error {
 // gives it a new, empty volume. Warren has no database, thus the volume is
 // the record of a sandbox that has no pod.
 func (m *Manager) Reset(ctx context.Context, ref scope.Ref) error {
-	return m.clear(ctx, ref, true)
+	return m.clear(ctx, ref, clearOptions{keep: true, reason: "api"})
+}
+
+// clearOptions has the differences between the callers of clear.
+type clearOptions struct {
+	keep bool // make a new, empty volume
+	// reason is "api" or "scheduled_reset". It is the reason of the records
+	// and the metrics of the stops and of the delete of the volume.
+	reason string
+	item   *resetItem // the entry of a scheduled reset. It is nil for the management API.
 }
 
 // clear removes the pod and the volume of a sandbox. With keep, it then
 // makes a new volume for a sandbox that had one.
-func (m *Manager) clear(ctx context.Context, ref scope.Ref, keep bool) error {
+//
+// With the entry of a scheduled reset, clear returns errNotDue when the
+// sandbox is not due at this time, and an error that wraps errAfterDelete
+// when a failure comes after the delete request of the volume.
+func (m *Manager) clear(ctx context.Context, ref scope.Ref, opt clearOptions) error {
 	if !m.Synced() {
 		return backend.ErrNotReady
 	}
 	name := ref.Name()
 	m.mu.Lock()
 	st := m.stateLocked(name)
+	// A scheduled reset does not wait for a different operation on the
+	// sandbox. The reaper adds the sandbox again after that operation.
+	if opt.item != nil && (st.starting || (st.creating && m.now().Sub(st.createStart) < createStale) || st.resetting || st.volumeBusy) {
+		m.dropLocked(name)
+		m.mu.Unlock()
+		return errNotDue
+	}
+	// The management API waits for the end of a scheduled reset, as a start
+	// waits. A scheduled reset can hold the sandbox for some time, and the
+	// operation of the person must not fail because of it.
+	for opt.item == nil && st.resetting && m.resetActive[name] != nil {
+		wake := m.wake
+		m.mu.Unlock()
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			m.mu.Lock()
+			m.dropLocked(name)
+			m.mu.Unlock()
+			return ctx.Err()
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+		m.mu.Lock()
+		// The end of the other reset can remove the state of the sandbox.
+		st = m.stateLocked(name)
+	}
 	if st.resetting {
 		m.mu.Unlock()
 		return errors.New("a reset of this sandbox is in progress")
@@ -1675,9 +2576,19 @@ func (m *Manager) clear(ctx context.Context, ref scope.Ref, keep bool) error {
 	st.resetting = true
 	m.mu.Unlock()
 
-	old, err := m.remove(ctx, name, keep)
-	if err == nil && keep && old != nil {
-		err = m.emptyVolume(ctx, ref, old)
+	old, hadPod, deadline, err := m.remove(ctx, name, opt)
+	if err == nil && opt.keep && old != nil {
+		reason, unusedSince := "reset", ""
+		if opt.item != nil {
+			reason = opt.reason
+			// The retention time continues to count for a sandbox that no
+			// person uses. Without this, it would start again at each time
+			// of the schedule.
+			if !hadPod {
+				unusedSince = old.Annotations[AnnotationUnusedSince]
+			}
+		}
+		err = m.emptyVolume(ctx, ref, old, reason, deadline, unusedSince)
 	}
 
 	m.mu.Lock()
@@ -1694,19 +2605,43 @@ func (m *Manager) clear(ctx context.Context, ref scope.Ref, keep bool) error {
 // in which the reset makes the new volume.
 const resetWait = 30 * time.Second
 
+// errAfterDelete means that a reset failed after the delete request of the
+// volume. The files are gone.
+var errAfterDelete = errors.New("the reset failed after the delete request of the volume")
+
+// afterDeleteError wraps an error and errAfterDelete. Its text is the text
+// of the error only.
+type afterDeleteError struct{ err error }
+
+func (e afterDeleteError) Error() string   { return e.err.Error() }
+func (e afterDeleteError) Unwrap() []error { return []error{e.err, errAfterDelete} }
+
 // emptyVolume makes a new volume in place of the volume that a reset
 // deleted, and waits until the cache shows it. The new volume stays on the
 // account of the same user. If the policy of the sandbox keeps no files at
 // this time, there is nothing to make.
-func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim) error {
-	pol, ok := m.cfg.Policies.Get(ref.TemplateID)
-	if !ok || !pol.Persistent() || pol.Scope != ref.Kind {
+//
+// reason is the reason of the log record. With a deadline, the work ends at
+// that time. With the zero time, it ends resetWait after the call. The new
+// volume gets the annotation unused-since with the value unusedSince, if
+// that text is not empty.
+func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error {
+	// A blocked template keeps files, thus it gets the volume. A held
+	// template and a template in deletion get none
+	// (docs/specs/06-writable-templates.md, section 7.3).
+	pol, status := m.cfg.Policies.Lookup(ref.TemplateID)
+	if (status != policy.StatusUsable && status != policy.StatusBlocked) || !pol.Persistent() || pol.Scope != ref.Kind {
 		return nil
 	}
 	// Do not use the context of the request. The old volume is gone. If the
 	// client goes away now, the sandbox must not stay with no volume: it
 	// would not be in the instance list.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resetWait)
+	var cancel context.CancelFunc
+	if deadline.IsZero() {
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), resetWait)
+	} else {
+		ctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	}
 	defer cancel()
 	wait := func(wake <-chan struct{}) bool {
 		timer := time.NewTimer(pollInterval)
@@ -1723,7 +2658,11 @@ func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.Pe
 	req := backend.Request{Ref: ref, UserID: old.Annotations[AnnotationCreatedBy]}
 	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	for {
-		_, err := pvcs.Create(ctx, m.buildVolume(name, req, pol), metav1.CreateOptions{})
+		pvc := m.buildVolume(name, req, pol)
+		if unusedSince != "" {
+			pvc.Annotations[AnnotationUnusedSince] = unusedSince
+		}
+		_, err := pvcs.Create(ctx, pvc, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
 			// A different process made the volume. It is empty.
 			break
@@ -1731,13 +2670,13 @@ func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.Pe
 		if err == nil {
 			size := pol.Storage.Size.DeepCopy()
 			m.cfg.Logger.Info("volume created", "log", "audit", "user", req.UserID, "template", ref.TemplateID,
-				"context", ref.ContextID(), "sandbox", name, "size", size.String(), "reason", "reset")
+				"context", ref.ContextID(), "sandbox", name, "size", size.String(), "reason", reason)
 			break
 		}
 		// A ResourceQuota can count the deleted volume for a short time.
 		if !wait(nil) {
-			return fmt.Errorf("the reset deleted the files, but warren cannot make the empty volume. "+
-				"The sandbox is not in the instance list: %w", err)
+			return afterDeleteError{fmt.Errorf("the reset deleted the files, but warren cannot make the empty volume. "+
+				"The sandbox is not in the instance list: %w", err)}
 		}
 	}
 	// A start reads the account of the sandbox and the volume limits from
@@ -1751,12 +2690,19 @@ func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.Pe
 }
 
 // remove deletes the pod and the volume of a sandbox. It returns the volume
-// that it deleted or found in deletion, or nil if the sandbox had none. The
-// caller must set the resetting mark first. With keep, the caller makes a
-// new volume: the function then does not stop at the end of ctx after the
-// delete request of the volume, and the sandbox keeps its place in the
-// volume limits.
-func (m *Manager) remove(ctx context.Context, name string, keep bool) (*corev1.PersistentVolumeClaim, error) {
+// that it deleted or found in deletion, or nil if the sandbox had none. It
+// also reports whether it found a pod that uses the volume, and the end of
+// the wait of a scheduled reset (refer to emptyVolume). The caller must set
+// the resetting mark first. With keep, the caller makes a new volume: the
+// function then does not stop at the end of ctx after the delete request of
+// the volume, and the sandbox keeps its place in the volume limits.
+//
+// With the entry of a scheduled reset, remove examines the sandbox again
+// before the first stop of a pod and before the delete request of the volume
+// (docs/specs/05-scheduled-reset.md, section 4.3.2). It returns errNotDue
+// when the sandbox is not due. After the delete request, it continues for
+// Config.ResetVolumeWait, also when ctx ends.
+func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (old *corev1.PersistentVolumeClaim, hadPod bool, deadline time.Time, err error) {
 	wait := func(wake <-chan struct{}) error {
 		timer := time.NewTimer(pollInterval)
 		defer timer.Stop()
@@ -1765,6 +2711,44 @@ func (m *Manager) remove(ctx context.Context, name string, keep bool) (*corev1.P
 			return ctx.Err()
 		case <-wake:
 		case <-timer.C:
+		}
+		return nil
+	}
+	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
+	if opt.item != nil {
+		// Time went by since the run of the reaper. A client, a different
+		// warren process, or a change of the policy file can have made the
+		// reset wrong. Read the volume from the API server: the cache can be
+		// late.
+		cur, err := pvcs.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil, false, time.Time{}, errNotDue
+		}
+		if err != nil {
+			return nil, false, time.Time{}, fmt.Errorf("read the volume: %w", err)
+		}
+		if _, due := m.resetDue(*opt.item, cur, m.now()); !due || cur.Labels[LabelManagedBy] != ManagedByValue {
+			return nil, false, time.Time{}, errNotDue
+		}
+		// The volume cannot go away before a pod in deletion, and such a
+		// pod can stay with no limit.
+		if pod := m.pod(name); pod != nil && pod.DeletionTimestamp != nil {
+			return nil, false, time.Time{}, errNotDue
+		}
+	}
+	// stop stops a pod of the sandbox. A scheduled reset stops a pod that
+	// has its home directory in the pod only when that pod is due with its
+	// own mark: a pod from after the time of the schedule keeps its files.
+	stop := func(pod *corev1.Pod) error {
+		if opt.item != nil && !usesVolume(pod) {
+			item := resetItem{name: pod.Name, uid: pod.UID, mark: pod.Annotations[AnnotationResetSchedule],
+				since: opt.item.since, template: pod.Labels[LabelTemplate]}
+			if _, due := m.resetDue(item, pod, m.now()); !due {
+				return nil
+			}
+		}
+		if err := m.deletePod(ctx, pod, opt.reason, false); err != nil {
+			return fmt.Errorf("stop sandbox: %w", err)
 		}
 		return nil
 	}
@@ -1780,21 +2764,34 @@ func (m *Manager) remove(ctx context.Context, name string, keep bool) (*corev1.P
 		if pod == nil && !starting {
 			break
 		}
+		if pod != nil && usesVolume(pod) {
+			hadPod = true
+		}
 		if pod != nil && pod.DeletionTimestamp == nil {
-			if err := m.deletePod(ctx, pod, "api", false); err != nil {
-				return nil, fmt.Errorf("stop sandbox: %w", err)
+			if err := stop(pod); err != nil {
+				return nil, hadPod, time.Time{}, err
 			}
 		}
+		// A scheduled reset does not wait for the end of a pod that does
+		// not use the volume.
+		if pod != nil && opt.item != nil && !usesVolume(pod) && !starting {
+			break
+		}
 		if err := wait(wake); err != nil {
-			return nil, err
+			return nil, hadPod, time.Time{}, err
 		}
 	}
 
-	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	// gone is the UID of the volume for which this function sent the delete
-	// request, or which it found in deletion.
+	// request, or which it found in deletion. A failure after that time
+	// wraps errAfterDelete.
 	var gone types.UID
-	var old *corev1.PersistentVolumeClaim
+	after := func(err error) error {
+		if gone != "" {
+			return afterDeleteError{err}
+		}
+		return err
+	}
 	for {
 		wake := m.waiter()
 		if gone != "" {
@@ -1803,61 +2800,394 @@ func (m *Manager) remove(ctx context.Context, name string, keep bool) (*corev1.P
 			if v := m.volume(name); v != nil {
 				if v.UID != gone {
 					// A different process made a new volume. It is empty.
-					return nil, nil
+					return nil, hadPod, deadline, nil
 				}
 				// A different warren process can make a pod in this time.
 				// The volume cannot go away while a pod uses it.
 				if pod := m.pod(name); pod != nil && pod.DeletionTimestamp == nil {
-					if err := m.deletePod(ctx, pod, "api", false); err != nil {
-						return nil, fmt.Errorf("stop sandbox: %w", err)
+					if err := stop(pod); err != nil {
+						return nil, hadPod, deadline, after(err)
 					}
 				}
 				if err := wait(wake); err != nil {
-					return nil, err
+					return nil, hadPod, deadline, after(err)
 				}
 				continue
 			}
 		}
 		cur, err := pvcs.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return old, nil
+			if opt.item != nil && gone == "" {
+				return nil, hadPod, time.Time{}, errNotDue
+			}
+			return old, hadPod, deadline, nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read the volume: %w", err)
+			return nil, hadPod, deadline, after(fmt.Errorf("read the volume: %w", err))
+		}
+		// d is the time of the schedule of a scheduled reset.
+		var d time.Time
+		if opt.item != nil && gone == "" {
+			// The volume of this read must still be due. A volume in
+			// deletion is not the work of this reset.
+			var due bool
+			if d, due = m.resetDue(*opt.item, cur, m.now()); !due {
+				return nil, hadPod, time.Time{}, errNotDue
+			}
 		}
 		if cur.Labels[LabelManagedBy] != ManagedByValue {
-			return nil, fmt.Errorf("a volume with the name %s exists, and warren did not make it", name)
+			return nil, hadPod, deadline, after(fmt.Errorf("a volume with the name %s exists, and warren did not make it", name))
 		}
 		if gone != "" && cur.UID != gone {
-			return nil, nil
+			return nil, hadPod, deadline, nil
 		}
-		if keep && old == nil {
+		if opt.keep && old == nil {
 			m.mu.Lock()
 			m.stateLocked(name).kept = cur.Labels
 			m.mu.Unlock()
-			// From here the files go away. If the client goes away, the reset
-			// must still make the new volume. If not, the result is a delete.
-			request := ctx
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(context.WithoutCancel(request))
-			defer cancel()
-			defer context.AfterFunc(request, func() { time.AfterFunc(resetWait, cancel) })()
+			if opt.item == nil {
+				// From here the files go away. If the client goes away, the
+				// reset must still make the new volume. If not, the result
+				// is a delete.
+				request := ctx
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(context.WithoutCancel(request))
+				defer cancel()
+				defer context.AfterFunc(request, func() { time.AfterFunc(resetWait, cancel) })()
+			}
 		}
-		if cur.DeletionTimestamp == nil {
+		switch {
+		case cur.DeletionTimestamp != nil:
+		case opt.item != nil && gone == "":
+			// The request has the state of the read above. A change after
+			// that read, for example by a different warren process, gives
+			// a conflict, and the next pass reads the volume again. From the
+			// request, the reset continues for Config.ResetVolumeWait, also
+			// when Drain or the time limit ends ctx.
+			deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.ResetVolumeWait)
+			err := pvcs.Delete(deleteCtx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+				UID: &cur.UID, ResourceVersion: &cur.ResourceVersion,
+			}})
+			switch {
+			case apierrors.IsConflict(err):
+				cancel()
+				continue
+			case apierrors.IsNotFound(err):
+				cancel()
+				return nil, hadPod, time.Time{}, errNotDue
+			case err != nil && m.volumeStays(deleteCtx, name, cur.UID):
+				cancel()
+				return nil, hadPod, time.Time{}, fmt.Errorf("delete the volume: %w", err)
+			}
+			// Without an error, or with an error after which the volume is
+			// gone, in deletion, or replaced, the request deleted the
+			// volume.
+			defer cancel()
+			ctx = deleteCtx
+			deadline, _ = deleteCtx.Deadline()
+			m.cfg.Metrics.VolumeDelete(opt.reason)
+			m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", name, "reason", opt.reason,
+				"template", cur.Labels[LabelTemplate], "context", cur.Annotations[AnnotationContext],
+				"schedule_time", d.UTC().Format(timeFormat))
+		case opt.item == nil:
 			err := pvcs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cur.UID}})
 			if err != nil && !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("delete the volume: %w", err)
+				return nil, hadPod, deadline, after(fmt.Errorf("delete the volume: %w", err))
 			}
 			if err == nil {
-				m.cfg.Metrics.VolumeDelete("api")
-				m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", name, "reason", "api",
+				m.cfg.Metrics.VolumeDelete(opt.reason)
+				m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", name, "reason", opt.reason,
 					"template", cur.Labels[LabelTemplate], "context", cur.Annotations[AnnotationContext])
 			}
 		}
 		gone, old = cur.UID, cur
 		// Kubernetes removes the volume when no pod uses it.
 		if err := wait(wake); err != nil {
-			return nil, err
+			return nil, hadPod, deadline, after(err)
+		}
+	}
+}
+
+// volumeStays reports whether the volume with the UID uid is in the API
+// server with no deletion time, after a delete request of that volume that
+// gave an error. The API server can delete the volume and still give an
+// error, for example when the time for the reply ends. A read that gives an
+// error tells nothing, thus the function then also returns true: the next
+// run of the reaper finds the volume due again if it stays.
+func (m *Manager) volumeStays(ctx context.Context, name string, uid types.UID) bool {
+	v, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	return err != nil || (v.UID == uid && v.DeletionTimestamp == nil)
+}
+
+// resetItem is one entry of the queue of scheduled resets.
+type resetItem struct {
+	name   string    // the sandbox name. It is the key of the queue.
+	volume bool      // true: the due object is the volume. false: it is the pod.
+	uid    types.UID // the UID of the due object
+	mark   string    // the value of its annotation reset-schedule
+	since  time.Time // the value of policiesSince() in the reaper run
+	// template is the label template of the object, for the warning and
+	// the error of a failed entry. The object can be gone at that time.
+	// This field is an addition to the five fields of the specification
+	// (docs/specs/05-scheduled-reset.md, section 4.3.1).
+	template string
+}
+
+// errNotDue means that a scheduled reset must not continue. No file went away.
+var errNotDue = errors.New("the sandbox is not due for a scheduled reset")
+
+// resetWorkers is the number of workers of the queue of scheduled resets,
+// thus the maximum number of scheduled resets at the same time.
+const resetWorkers = 4
+
+// resetFailure is the record of the scheduled resets of one sandbox that
+// failed in sequence.
+type resetFailure struct {
+	count int
+	last  time.Time
+}
+
+// backoff returns the time after the last failure in which the reaper does
+// not add the sandbox to the queue again.
+func (f resetFailure) backoff() time.Duration {
+	d := time.Minute << min(max(f.count-1, 0), 5)
+	return min(d, 30*time.Minute)
+}
+
+// markClockSkew is the maximum time by which the time of a correct mark can
+// be after the present time. Two warren processes can have clocks that are
+// not equal.
+const markClockSkew = time.Minute
+
+// scheduleMark returns the mark of an object for a schedule, with the time
+// t from which the schedule applies to the object.
+func scheduleMark(s *schedule.Schedule, t time.Time) string {
+	return s.String() + "|" + t.UTC().Format(timeFormat)
+}
+
+// markTime returns the time of a mark, if the mark is correct for the
+// schedule at the time now. A mark is not correct when it has no valid form,
+// when it has the text of a different schedule, or when its time is more
+// than markClockSkew after now. Warren never uses such a mark as a time.
+func markTime(mark string, s *schedule.Schedule, now time.Time) (time.Time, bool) {
+	text, at, found := strings.Cut(mark, "|")
+	if !found || s.None() || text != s.String() {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(timeFormat, at)
+	if err != nil || t.Sub(now) > markClockSkew {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// deleteDelay reports whether the delete delay applies at the time now: the
+// time of --volume-delete-delay after the policy time since.
+func (m *Manager) deleteDelay(since, now time.Time) bool {
+	return m.cfg.VolumeDeleteDelay > 0 && now.Sub(since) < m.cfg.VolumeDeleteDelay
+}
+
+// startResetWorkers starts the workers of the queue of scheduled resets.
+// They end with ctx.
+func (m *Manager) startResetWorkers(ctx context.Context) {
+	for range resetWorkers {
+		go m.resetWorker(ctx)
+	}
+}
+
+// signalResetLocked wakes one worker. A full channel is not an error: a
+// worker then has the signal already. The caller must hold m.mu.
+func (m *Manager) signalResetLocked() {
+	select {
+	case m.resetWake <- struct{}{}:
+	default:
+	}
+}
+
+// resetWorker takes the entries of the queue, one at a time, until ctx
+// ends.
+func (m *Manager) resetWorker(ctx context.Context) {
+	for {
+		if item, resetCtx, ok := m.takeReset(ctx); ok {
+			m.endReset(resetCtx, item, m.scheduledReset(resetCtx, item))
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.resetWake:
+		}
+	}
+}
+
+// takeReset takes the first entry of the queue. It returns false when the
+// queue is empty, or when warren stops. The context of the reset ends after
+// Config.ResetPodWait, or when Drain cancels it.
+func (m *Manager) takeReset(ctx context.Context) (resetItem, context.Context, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil || m.draining || len(m.resetQueue) == 0 {
+		return resetItem{}, nil, false
+	}
+	item := m.resetQueue[0]
+	m.resetQueue[0] = resetItem{}
+	m.resetQueue = m.resetQueue[1:]
+	resetCtx, cancel := context.WithTimeout(ctx, m.cfg.ResetPodWait)
+	m.resetActive[item.name] = cancel
+	// One signal wakes one worker. Wake the next worker for the next entry.
+	if len(m.resetQueue) > 0 {
+		m.signalResetLocked()
+	}
+	return item, resetCtx, true
+}
+
+// endReset ends an entry of the queue with the result of its reset, and
+// writes the records of the result. The records come before the end of the
+// entry: a caller that waits for the end of the entries finds them.
+func (m *Manager) endReset(ctx context.Context, item resetItem, err error) {
+	result := "failed"
+	switch {
+	case err == nil:
+		result = "done"
+	case errors.Is(err, errAfterDelete):
+		// No object has the record of the sandbox now. No second try is
+		// possible.
+	case errors.Is(err, errNotDue) || errors.Is(ctx.Err(), context.Canceled):
+		// Drain, or the end of Run, ended the context before the delete
+		// request of the volume. The mark stays, and a subsequent run of the
+		// reaper, also of the next warren process, adds the sandbox again.
+		result = "dropped"
+	}
+	var failure resetFailure
+	m.mu.Lock()
+	switch {
+	case result == "done":
+		delete(m.resetFailures, item.name)
+	case result == "failed" && !errors.Is(err, errAfterDelete):
+		failure = m.resetFailures[item.name]
+		failure.count++
+		failure.last = m.now()
+		m.resetFailures[item.name] = failure
+	}
+	m.mu.Unlock()
+
+	m.cfg.Metrics.ScheduledReset(result)
+	switch {
+	case result == "dropped":
+		m.cfg.Logger.Debug("a scheduled reset did not start", "sandbox", item.name)
+	case errors.Is(err, errAfterDelete):
+		m.cfg.Logger.Error("a scheduled reset deleted the files, but warren cannot make the empty volume. The sandbox is not in the instance list.",
+			"sandbox", item.name, "template", item.template, "error", err.Error())
+	case result == "failed":
+		m.cfg.Logger.Warn("a scheduled reset did not complete. No file was deleted. Warren tries again.",
+			"sandbox", item.name, "template", item.template, "error", err.Error(),
+			"failures", failure.count, "wait", failure.backoff().String())
+	}
+
+	m.mu.Lock()
+	cancel := m.resetActive[item.name]
+	delete(m.resetActive, item.name)
+	delete(m.resetQueued, item.name)
+	m.wakeLocked()
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// scheduledReset does the scheduled reset of one entry of the queue. For a
+// volume, it is the reset operation of the management API with more
+// conditions. For a pod that has its home directory in the pod, it is the
+// stop of the pod.
+func (m *Manager) scheduledReset(ctx context.Context, item resetItem) error {
+	if !item.volume {
+		pod := m.pod(item.name)
+		if pod == nil {
+			return errNotDue
+		}
+		if _, due := m.resetDue(item, pod, m.now()); !due {
+			return errNotDue
+		}
+		// The delete request has the UID of the pod. The function does not
+		// wait for the end of the pod: the files go away with the pod.
+		return m.deletePod(ctx, pod, "scheduled_reset", false)
+	}
+	v := m.volume(item.name)
+	if v == nil {
+		return errNotDue
+	}
+	// The annotation context-id comes from a request. The error texts do
+	// not contain it.
+	kind, value, err := scope.ParseContextID(v.Annotations[AnnotationContext])
+	if err != nil {
+		return errors.New("the annotation context-id of the volume is not valid")
+	}
+	ref := scope.Ref{TemplateID: v.Labels[LabelTemplate], Kind: kind, Value: value}
+	if ref.Name() != v.Name || string(ref.Kind) != v.Labels[LabelScope] {
+		return errors.New("the volume does not agree with its labels and its annotation context-id")
+	}
+	return m.clear(ctx, ref, clearOptions{keep: true, reason: "scheduled_reset", item: &item})
+}
+
+// resetDue applies the conditions C1 to C7 to the object of an entry, with
+// the policies of this time. With ok, d is the time D of the schedule
+// (docs/specs/05-scheduled-reset.md, section 4.3.2).
+func (m *Manager) resetDue(item resetItem, obj metav1.Object, now time.Time) (d time.Time, ok bool) {
+	labels := obj.GetLabels()
+	// Read the policy before the policy time. A change of the file writes
+	// the time first, thus a policy of the new file comes with a new time.
+	pol, found := m.cfg.Policies.Get(labels[LabelTemplate])
+	since := m.policiesSince()
+	m.mu.Lock()
+	draining := m.draining
+	m.mu.Unlock()
+	mark, marked := obj.GetAnnotations()[AnnotationResetSchedule]
+	switch {
+	case draining: // C1
+	case !since.Equal(item.since) || m.deleteDelay(since, now): // C2
+	case obj.GetUID() != item.uid || obj.GetDeletionTimestamp() != nil: // C3
+	case !marked || mark != item.mark: // C4
+	case !found || string(pol.Scope) != labels[LabelScope]: // C5: the condition of orphan
+	default:
+		at, correct := markTime(mark, pol.Reset, now) // C6
+		d = pol.Reset.Prev(now)
+		if correct && d.After(at) { // C7
+			return d, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Drain stops the scheduled resets for the stop of warren. From its call,
+// the reaper adds no entry and a worker takes no entry. Drain ends each
+// reset that did not send the delete request of its volume. It returns nil
+// when no worker has an entry. It returns the error of ctx when ctx ends first.
+func (m *Manager) Drain(ctx context.Context) error {
+	m.mu.Lock()
+	m.draining = true
+	for _, cancel := range m.resetActive {
+		cancel()
+	}
+	m.mu.Unlock()
+	for {
+		wake := m.waiter()
+		m.mu.Lock()
+		active := len(m.resetActive)
+		m.mu.Unlock()
+		if active == 0 {
+			return nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -1882,6 +3212,183 @@ func (m *Manager) WaitReady(ctx context.Context, ref scope.Ref) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// TemplateObjects returns the objects of a user template
+// (docs/specs/06-writable-templates.md, sections 5.3 and 7.7): the pods and
+// the volumes in the caches that have the template label with the ID, also
+// in deletion, and the starts in progress for the template. The scope label
+// has no effect. It reads only the caches, and it changes nothing. The
+// caller makes sure that the caches are complete.
+func (m *Manager) TemplateObjects(id string) (pods, volumes, starts int) {
+	if id == "" {
+		return 0, 0, 0
+	}
+	for _, obj := range m.informer.GetStore().List() {
+		if obj.(*corev1.Pod).Labels[LabelTemplate] == id {
+			pods++
+		}
+	}
+	for _, obj := range m.volumes.GetStore().List() {
+		if obj.(*corev1.PersistentVolumeClaim).Labels[LabelTemplate] == id {
+			volumes++
+		}
+	}
+	now := m.now()
+	m.mu.Lock()
+	for _, st := range m.sandboxes {
+		if st.template == id && (st.starting || (st.creating && now.Sub(st.createStart) < createStale)) {
+			starts++
+		}
+	}
+	m.mu.Unlock()
+	return pods, volumes, starts
+}
+
+// deleteTemplatePass does one pass of step 2 of the delete of a user
+// template (docs/specs/06-writable-templates.md, section 7.7). It stops each
+// pod of the template with the reason template_deleted, and it sends the
+// delete request of each volume of the template. It never waits for the end
+// of an object. It returns the objects that stay (TemplateObjects).
+//
+// A pass does not set the marks resetting and volumeBusy: these marks
+// protect a sandbox that continues, and a sandbox of a template in deletion
+// does not continue.
+func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volumes, starts int) {
+	// The stops of a pass are as the stops of a run of the reaper: the
+	// notice to all leases first, then one wait, then the delete requests.
+	var stops []*podStop
+	for _, obj := range m.informer.GetStore().List() {
+		pod := obj.(*corev1.Pod)
+		if pod.Labels[LabelTemplate] != id || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if s := m.beginStop(ctx, pod, "template_deleted", false); s != nil {
+			stops = append(stops, s)
+		}
+	}
+	m.awaitNotice(ctx, stops)
+	for _, s := range stops {
+		// sendDelete writes the failure to the log. The next pass tries
+		// again.
+		_ = m.sendDelete(ctx, s)
+	}
+	m.deleteTemplateVolumes(ctx, id)
+	return m.TemplateObjects(id)
+}
+
+// deleteTemplateVolumes sends the delete request of each volume of a user
+// template that has no deletion time, with the UID of the volume. It does
+// not wait for the pod of a volume: Kubernetes removes a volume when no pod
+// uses it. The delay of --volume-delete-delay does not apply: the delete of
+// a template is an explicit operation of a person.
+//
+// Kubernetes accepts a second delete request for a volume in deletion: each
+// volume has a finalizer. The cache can show a volume without the deletion
+// time of a previous pass, or of a different process. Thus the request has
+// the resource version of the cache also, and only a request that deleted
+// the volume counts and writes the record.
+func (m *Manager) deleteTemplateVolumes(ctx context.Context, id string) {
+	for _, obj := range m.volumes.GetStore().List() {
+		pvc := obj.(*corev1.PersistentVolumeClaim)
+		if pvc.Labels[LabelTemplate] != id || pvc.DeletionTimestamp != nil {
+			continue
+		}
+		deleted, err := m.deleteTemplateVolume(ctx, pvc)
+		switch {
+		case deleted:
+			m.cfg.Metrics.VolumeDelete("template_deleted")
+			m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", pvc.Name, "reason", "template_deleted",
+				"template", id, "context", pvc.Annotations[AnnotationContext])
+		case err != nil:
+			m.cfg.Logger.Warn("cannot delete a volume of a user template in deletion. Warren tries again.",
+				"sandbox", pvc.Name, "template", id, "error", errorText(err))
+		}
+	}
+}
+
+// deleteTemplateVolume sends the delete request of one volume of a user
+// template, with the UID and the resource version of the cache. It reports
+// whether the request deleted the volume. A volume that is gone, in
+// deletion, or replaced is not an error: a reset, the reaper, or a
+// different warren process works on the same volume.
+func (m *Manager) deleteTemplateVolume(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (bool, error) {
+	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
+	uid, version := pvc.UID, pvc.ResourceVersion
+	for attempt := 0; ; attempt++ {
+		err := pvcs.Delete(ctx, pvc.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+			UID: &uid, ResourceVersion: &version,
+		}})
+		switch {
+		case err == nil:
+			return true, nil
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case !apierrors.IsConflict(err):
+			return false, err
+		case attempt > 0:
+			// The next pass reads the volume again.
+			return false, nil
+		}
+		// A change after the read of the cache, for example a mark of the
+		// reaper, also gives a conflict. Read the volume again.
+		cur, err := pvcs.Get(ctx, pvc.Name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case err != nil:
+			return false, err
+		case cur.UID != uid || cur.DeletionTimestamp != nil || cur.Labels[LabelTemplate] != pvc.Labels[LabelTemplate]:
+			return false, nil
+		}
+		version = cur.ResourceVersion
+	}
+}
+
+// maxErrorText is the maximum number of bytes of an error text of
+// Kubernetes in a log record of the delete of a user template.
+const maxErrorText = 256
+
+// errorText returns the error text of Kubernetes for a log record, with a
+// maximum of maxErrorText bytes (docs/specs/06-writable-templates.md,
+// section 5.6).
+func errorText(err error) string {
+	text := err.Error()
+	if len(text) > maxErrorText {
+		text = text[:maxErrorText]
+	}
+	return text
+}
+
+// DeleteTemplate does step 2 of the delete of a user template for the
+// management API (docs/specs/06-writable-templates.md, sections 5.4 and
+// 7.7). It does passes until no object of the template stays, or until the
+// context ends. Between two passes it waits for an event of a pod or a
+// volume, or for pollInterval. It returns the numbers of the last pass.
+//
+// It needs complete caches. If not, it returns backend.ErrNotReady.
+func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
+	if !m.Synced() {
+		return 0, 0, 0, backend.ErrNotReady
+	}
+	for {
+		// Get the channel before the pass: an event in the pass must wake
+		// the wait.
+		wake := m.waiter()
+		pods, volumes, starts = m.deleteTemplatePass(ctx, id)
+		if pods+volumes+starts == 0 {
+			return 0, 0, 0, nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return pods, volumes, starts, nil
 		case <-wake:
 			timer.Stop()
 		case <-timer.C:

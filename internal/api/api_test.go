@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +29,15 @@ type fakeInstances struct {
 	calls    []string
 	requests []backend.Request
 	waited   bool
+	// objects gives the pods, the volumes, and the starts in progress of
+	// each template ID. remains gives the objects that DeleteTemplate
+	// returns, and deleteErr its error.
+	objects   map[string][3]int
+	remains   map[string][3]int
+	deleteErr error
+	// deadline is true when the context of the last DeleteTemplate had a
+	// deadline.
+	deadline bool
 }
 
 func (f *fakeInstances) InstanceStatus(scope.Ref) string { return f.status }
@@ -54,6 +66,19 @@ func (f *fakeInstances) Reset(_ context.Context, ref scope.Ref) error {
 }
 func (f *fakeInstances) WaitReady(context.Context, scope.Ref) { f.waited = true }
 func (f *fakeInstances) Synced() bool                         { return f.ready }
+func (f *fakeInstances) TemplateObjects(id string) (pods, volumes, starts int) {
+	o := f.objects[id]
+	return o[0], o[1], o[2]
+}
+func (f *fakeInstances) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
+	f.calls, f.requests = append(f.calls, "delete-template"), append(f.requests, backend.Request{Ref: scope.Ref{TemplateID: id}})
+	_, f.deadline = ctx.Deadline()
+	if f.deleteErr != nil {
+		return 0, 0, 0, f.deleteErr
+	}
+	o := f.remains[id]
+	return o[0], o[1], o[2], nil
+}
 
 func newHandler(t *testing.T, inst *fakeInstances) *Handler {
 	t.Helper()
@@ -74,7 +99,8 @@ func newHandler(t *testing.T, inst *fakeInstances) *Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Handler{Policies: set, Instances: inst, DefaultImage: "registry.example/default:1"}
+	return &Handler{Policies: set, Instances: inst, DefaultImage: "registry.example/default:1",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
 func do(h *Handler, method, path, body string) (*httptest.ResponseRecorder, map[string]any) {
@@ -257,6 +283,21 @@ func TestTemplateShowsThePolicySettings(t *testing.T) {
 		data, _ := item["data"].(map[string]any)
 		if data["image"] == nil || data["cpu_limit"] == nil || data["memory_limit"] == nil {
 			t.Errorf("list item %v has no image or limits", item["id"])
+		}
+	}
+}
+
+// backend.ErrStartFailed: the start and restart operations get the status
+// 502 with the text of docs/specs/07-kata-microvm.md, section 5.3.
+func TestStartOperationAfterStartFailures(t *testing.T) {
+	for _, op := range []string{"start", "restart"} {
+		inst := &fakeInstances{ready: true, err: fmt.Errorf("wrapped: %w", backend.ErrStartFailed)}
+		rec, out := do(newHandler(t, inst), "POST", base+"personal/"+op, `{"user_id":"a"}`)
+		if rec.Code != http.StatusBadGateway || out["detail"] != "The sandbox did not start. Examine the log of warren." {
+			t.Errorf("%s: %d %s", op, rec.Code, rec.Body)
+		}
+		if inst.waited {
+			t.Errorf("%s: the handler waited for the sandbox", op)
 		}
 	}
 }

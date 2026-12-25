@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 
 	"github.com/coderpunch/warren/internal/scope"
 )
@@ -30,11 +31,23 @@ type Request struct {
 }
 
 // Lease is the permission to use a sandbox for one request or connection.
-// While a lease is open, the backend must not stop the sandbox.
+// While a lease is open, the backend must not stop the sandbox because it is
+// idle. Before each other stop, the backend closes Done.
 type Lease interface {
 	Target() Target
-	// Release ends the lease. The caller must call it one time.
+	// Release ends the lease. The caller must call it one time. Release
+	// also counts as Notified: a holder that ends has no client to tell.
 	Release()
+	// Done returns a channel that closes when the sandbox stops, or when the
+	// backend decides to stop it. The holder of the lease must then end its
+	// use of the sandbox.
+	Done() <-chan struct{}
+	// Cause returns a short text for the client. It is valid after Done
+	// closes. It has no data of a user and no name of a Kubernetes object.
+	Cause() string
+	// Notified tells the backend that the holder gave the notice to its
+	// client. The holder calls it one time, after Done closes.
+	Notified()
 }
 
 // Errors that a backend can return. The proxy changes them into an HTTP
@@ -51,7 +64,35 @@ var (
 	// ErrCapacity means that warren has its maximum number of sandboxes.
 	// The user cannot correct this.
 	ErrCapacity = errors.New("no capacity for a new sandbox")
+	// ErrTemplateRules means that the template of the sandbox violates the
+	// template rules. A second attempt of the user does not help.
+	ErrTemplateRules = errors.New("the template violates the template rules")
+	// ErrStartFailed means that the pods of the sandbox did not start in
+	// sequence, and the backend waits before the next start
+	// (docs/specs/07-kata-microvm.md, section 5.3). The user cannot correct
+	// this. An administrator finds the cause in the log of warren.
+	ErrStartFailed = errors.New("the sandbox did not start")
 )
+
+// RulesError is the error of a start that the template rules refuse
+// (docs/specs/06-writable-templates.md, section 7.5). It wraps
+// ErrTemplateRules.
+type RulesError struct {
+	// Violation is the text of the violation, in the form
+	// "<field>: <text>" (the field Blocked of the policy). It is a text of
+	// warren, with no value of a request.
+	Violation string
+}
+
+func (e *RulesError) Error() string { return ErrTemplateRules.Error() + ": " + e.Violation }
+
+func (e *RulesError) Unwrap() error { return ErrTemplateRules }
+
+// Field returns the name of the field of the violation.
+func (e *RulesError) Field() string {
+	field, _, _ := strings.Cut(e.Violation, ":")
+	return field
+}
 
 // Backend gives leases on sandboxes. An implementation can start a sandbox
 // and wait until it is ready. The context of Acquire has the deadline for
@@ -68,8 +109,15 @@ type Static struct {
 
 type staticLease struct{ target Target }
 
-func (l staticLease) Target() Target { return l.target }
-func (staticLease) Release()         {}
+// never is a channel that never closes. The development backend never stops
+// its server.
+var never = make(chan struct{})
+
+func (l staticLease) Target() Target      { return l.target }
+func (staticLease) Release()              {}
+func (staticLease) Done() <-chan struct{} { return never }
+func (staticLease) Cause() string         { return "" }
+func (staticLease) Notified()             {}
 
 // Acquire returns a lease on the one server.
 func (s Static) Acquire(context.Context, Request) (Lease, error) {

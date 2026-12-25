@@ -63,7 +63,7 @@ func canaryEnvWith(t *testing.T, permitted func() error, dial func(attempt int32
 	e.strictDeletes(corev1.SchemeGroupVersion.WithResource("pods"))
 	e.strictDeletes(networkingv1.SchemeGroupVersion.WithResource("networkpolicies"))
 	// newTestEnv records a successful test. Go back to "no test yet".
-	e.m.enforcement.Store(enforcementUnknown)
+	e.m.setEnforcement(enforcementUnknown)
 	return e, &attempts
 }
 
@@ -91,7 +91,7 @@ func TestClusterThatAppliesNetworkPolicies(t *testing.T) {
 		made = a.(k8stesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
 		return false, nil, nil
 	})
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() || attempts.Load() != canaryRefusals {
 		t.Errorf("ready = %v after %d connection attempts, want ready after %d", e.m.Ready(), attempts.Load(), canaryRefusals)
 	}
@@ -126,7 +126,7 @@ func TestClusterThatAppliesNetworkPolicies(t *testing.T) {
 // Warren then starts no sandbox.
 func TestClusterThatIgnoresNetworkPolicies(t *testing.T) {
 	e, attempts := canaryEnv(t, func(int32) error { return nil })
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if e.m.Ready() {
 		t.Fatal("the manager is ready on a cluster that ignores network policies")
 	}
@@ -150,8 +150,8 @@ func TestClusterThatIgnoresNetworkPolicies(t *testing.T) {
 	// The administrator corrects the network plugin. The next test lets
 	// sandboxes start.
 	e2, _ := canaryEnv(t, func(int32) error { return errTimeout })
-	e2.m.enforcement.Store(enforcementAbsent)
-	e2.m.examineEnforcement(context.Background())
+	e2.m.setEnforcement(enforcementAbsent)
+	e2.m.examineEnforcement(context.Background(), "")
 	if !e2.m.Ready() {
 		t.Error("the manager is not ready after a successful test")
 	}
@@ -165,7 +165,7 @@ func TestNetworkPluginThatIsSlow(t *testing.T) {
 		}
 		return errTimeout
 	})
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	// Two successful attempts, then the refused attempts of the proof.
 	if want := int32(2 + canaryRefusals); !e.m.Ready() || attempts.Load() != want {
 		t.Errorf("ready = %v after %d attempts, want ready after %d", e.m.Ready(), attempts.Load(), want)
@@ -184,13 +184,13 @@ func TestNetworkTestThatIsNotPossible(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	e.m.enforcement.Store(enforcementUnknown)
-	e.m.examineEnforcement(context.Background())
+	e.m.setEnforcement(enforcementUnknown)
+	e.m.examineEnforcement(context.Background(), "")
 	if e.m.Ready() {
 		t.Error("the manager is ready with no result of the network test")
 	}
-	e.m.enforcement.Store(enforcementProven)
-	e.m.examineEnforcement(context.Background())
+	e.m.setEnforcement(enforcementProven)
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() {
 		t.Error("a test that was not possible removed the result of the previous test")
 	}
@@ -198,7 +198,7 @@ func TestNetworkTestThatIsNotPossible(t *testing.T) {
 
 func TestNetworkTestRemovesOldTestPods(t *testing.T) {
 	e, _ := canaryEnv(t, func(int32) error { return errTimeout })
-	old := e.m.buildCanary("warren-canary-old")
+	old := e.m.buildCanary("warren-canary-old", "")
 	if _, err := e.client.CoreV1().Pods(testNamespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestNetworkTestRemovesOldTestPods(t *testing.T) {
 	if _, err := e.client.CoreV1().Pods(testNamespace).Create(context.Background(), sandbox, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if n := len(e.canaries()); n != 0 {
 		t.Errorf("test pods = %d, want 0", n)
 	}
@@ -223,8 +223,8 @@ func TestNetworkTestCanBeTurnedOff(t *testing.T) {
 		c.Network.SkipEnforcementCheck = true
 		c.Dial = func(context.Context, string) error { t.Error("warren did the test"); return nil }
 	})
-	e.m.enforcement.Store(enforcementUnknown)
-	e.m.examineEnforcement(context.Background())
+	e.m.setEnforcement(enforcementUnknown)
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() || len(e.pods()) != 0 {
 		t.Errorf("ready = %v, pods = %d", e.m.Ready(), len(e.pods()))
 	}
@@ -342,7 +342,7 @@ func TestNoSandboxBeforeWarrenExaminedThePolicies(t *testing.T) {
 // so, and it must not start sandboxes that no request can get to.
 func TestWarrenCannotConnectToAPermittedPod(t *testing.T) {
 	e, attempts := canaryEnvWith(t, func() error { return errTimeout }, func(int32) error { return errTimeout })
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if e.m.Ready() {
 		t.Fatal("the manager is ready, and warren cannot connect to a permitted pod")
 	}
@@ -389,7 +389,7 @@ func TestNamespaceWithPodsOfADifferentOwner(t *testing.T) {
 	defer cancel()
 	m.factory.Start(ctx.Done())
 	waitFor(t, "caches", m.Synced)
-	m.enforcement.Store(enforcementProven)
+	m.setEnforcement(enforcementProven)
 	m.otherPolicies.Store(0)
 	if m.Ready() || !strings.Contains(m.NotReadyReason(), "database-0") {
 		t.Errorf("ready = %v, reason = %q with no policy for the namespace", m.Ready(), m.NotReadyReason())
@@ -485,7 +485,7 @@ func TestNetworkTestPodThatCannotPullItsImage(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	err := e.m.checkEnforcement(ctx)
+	err := e.m.checkEnforcement(ctx, "")
 	if err == nil {
 		t.Fatal("checkEnforcement gave no error")
 	}
@@ -513,12 +513,12 @@ func TestLaterFailureOfTheFirstStepKeepsTheResult(t *testing.T) {
 		}
 		return nil
 	}, func(int32) error { return errTimeout })
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() {
 		t.Fatalf("not ready after a good test: %s", e.m.NotReadyReason())
 	}
 	fail.Store(true)
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() {
 		t.Errorf("a later failure of the first step removed the result of the previous test: %s", e.m.NotReadyReason())
 	}
@@ -528,8 +528,8 @@ func TestLaterFailureOfTheFirstStepKeepsTheResult(t *testing.T) {
 // the permitted pod does not change the result (docs/isolation.md, section 4).
 func TestLaterNetworkTestKeepsThePreviousResult(t *testing.T) {
 	e, _ := canaryEnvWith(t, func() error { return errTimeout }, func(int32) error { return errTimeout })
-	e.m.enforcement.Store(enforcementProven)
-	e.m.examineEnforcement(context.Background())
+	e.m.setEnforcement(enforcementProven)
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() {
 		t.Errorf("the manager is not ready after a later test that failed in its first step: %s", e.m.NotReadyReason())
 	}
@@ -650,7 +650,7 @@ policies:
     tolerations: [{key: pool, operator: Equal, value: data, effect: NoSchedule}]
   - {id: general, name: General, scope: user, imagePullSecrets: [general-pull]}
 `)
-	pod := e.m.buildCanary("warren-canary-00000000")
+	pod := e.m.buildCanary("warren-canary-00000000", "")
 	if len(pod.Spec.NodeSelector) != 0 || len(pod.Spec.Tolerations) != 0 {
 		t.Errorf("node selector = %v, tolerations = %v: the policy %q has the same image and no node selector",
 			pod.Spec.NodeSelector, pod.Spec.Tolerations, "general")
@@ -665,7 +665,7 @@ policies:
   - {id: b-team, name: B, scope: user, nodeSelector: {pool: b}}
   - {id: a-team, name: A, scope: user, nodeSelector: {pool: a}, imagePullSecrets: [a-pull]}
 `)
-	pod = e.m.buildCanary("warren-canary-00000000")
+	pod = e.m.buildCanary("warren-canary-00000000", "")
 	if pod.Spec.NodeSelector["pool"] != "a" || len(pod.Spec.ImagePullSecrets) != 1 {
 		t.Errorf("node selector = %v, pull secrets = %v, want those of the policy %q", pod.Spec.NodeSelector, pod.Spec.ImagePullSecrets, "a-team")
 	}
@@ -784,11 +784,11 @@ func TestConnectionThatFailsOneTimeIsNotAProof(t *testing.T) {
 			}
 			return nil
 		})
-		e.m.examineEnforcement(context.Background())
+		e.m.examineEnforcement(context.Background(), "")
 		if e.m.Ready() {
 			t.Errorf("failed attempts %v: the manager is ready on a cluster that ignores network policies", c.failed)
 		}
-		if got := e.m.enforcement.Load(); got != enforcementAbsent {
+		if got := e.m.enforcementOf(""); got != enforcementAbsent {
 			t.Errorf("failed attempts %v: result = %d, want %d", c.failed, got, enforcementAbsent)
 		}
 		if got := attempts.Load(); got != c.attempts {
@@ -803,7 +803,7 @@ func TestConnectionThatFailsOneTimeIsNotAProof(t *testing.T) {
 		}
 		return errTimeout
 	})
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if want := int32(canaryAttempts + canaryRefusals - 1); !e.m.Ready() || attempts.Load() != want {
 		t.Errorf("slow plugin: ready = %v after %d attempts, want ready after %d", e.m.Ready(), attempts.Load(), want)
 	}
@@ -939,7 +939,7 @@ func TestNetworkTestWhoseTestPodChanged(t *testing.T) {
 			if err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
 				t.Error(err)
 			}
-			other, err := pods.Create(ctx, e.m.buildCanary(pod.Name), metav1.CreateOptions{})
+			other, err := pods.Create(ctx, e.m.buildCanary(pod.Name, ""), metav1.CreateOptions{})
 			if err != nil {
 				t.Error(err)
 				return ""
@@ -976,9 +976,9 @@ func TestNetworkTestWhoseTestPodChanged(t *testing.T) {
 			}
 			return errTimeout
 		})
-		e.m.examineEnforcement(ctx)
-		if e.m.enforcement.Load() != enforcementUnknown || e.m.Ready() {
-			t.Errorf("%s: result = %d, want no result: the refused connections were not connections to the test pod", what, e.m.enforcement.Load())
+		e.m.examineEnforcement(ctx, "")
+		if e.m.enforcementOf("") != enforcementUnknown || e.m.Ready() {
+			t.Errorf("%s: result = %d, want no result: the refused connections were not connections to the test pod", what, e.m.enforcementOf(""))
 		}
 		if reason := e.m.NotReadyReason(); !strings.Contains(reason, "test pod") {
 			t.Errorf("%s: reason = %q, want the cause", what, reason)
@@ -1010,8 +1010,8 @@ func TestSuccessfulConnectionsAfterTheTestPodWentAway(t *testing.T) {
 		}
 		return nil
 	})
-	e.m.examineEnforcement(context.Background())
-	if got := e.m.enforcement.Load(); got != enforcementUnknown {
+	e.m.examineEnforcement(context.Background(), "")
+	if got := e.m.enforcementOf(""); got != enforcementUnknown {
 		t.Errorf("result = %d, want no result: the connections were not connections to the test pod", got)
 	}
 	if got := attempts.Load(); got != canaryAttempts {
@@ -1032,7 +1032,7 @@ func TestFirstStepWhoseTestPodWentAway(t *testing.T) {
 		}
 		return errTimeout
 	}, func(int32) error { return errTimeout })
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if e.m.Ready() || attempts.Load() != 0 {
 		t.Errorf("ready = %v, attempts of the second step = %d", e.m.Ready(), attempts.Load())
 	}
@@ -1054,7 +1054,7 @@ func TestNetworkTestRemovesItsSecondPolicy(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	e.m.examineEnforcement(context.Background())
+	e.m.examineEnforcement(context.Background(), "")
 	if !e.m.Ready() || made.Load() != 2 {
 		t.Fatalf("ready = %v, policies of the test = %d, want ready with 2: %s", e.m.Ready(), made.Load(), e.m.NotReadyReason())
 	}

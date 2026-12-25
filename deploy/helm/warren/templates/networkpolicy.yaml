@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+The network policy of the warren pod (docs/protocol.md, section 9.5,
+protection 4). The template "warren.validate" makes sure that each selector
+has an entry and that each peer has a selector or an address block. Thus
+the policy has no rule with an empty "from" and no selector that selects
+all pods or all namespaces. The policy has no egress part: a standard
+NetworkPolicy cannot name the Kubernetes API on each cluster.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "warren.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "warren.labels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      from:
+        - namespaceSelector:
+            {{- toYaml .Values.openWebUI.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.openWebUI.podSelector | nindent 12 }}
+    {{- with (.Values.metrics | default dict).allowFrom }}
+    - ports:
+        - protocol: TCP
+          port: 9090
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+{{- end }}
