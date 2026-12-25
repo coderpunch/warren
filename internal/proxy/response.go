@@ -129,14 +129,20 @@ func safeLocation(loc string, reqURL, target *url.URL) (string, bool) {
 		if u.Scheme != "" || u.Host != "" || strings.HasPrefix(loc, "/") {
 			return "", false
 		}
+		// A browser reads "%2e" in a dot segment as ".". The URL package of
+		// Go does not. Thus examine the redirect as the browser reads it.
+		seen, err := url.Parse(encodedDot.Replace(loc))
 		prefix := viewPrefix(reqPath)
-		if prefix == "" || !strings.HasPrefix(reqURL.ResolveReference(u).Path, prefix) {
+		if err != nil || prefix == "" || !strings.HasPrefix(reqURL.ResolveReference(seen).Path, prefix) {
 			return "", false
 		}
 		return loc, true
 	}
 	return "", false
 }
+
+// encodedDot replaces an encoded "." with ".".
+var encodedDot = strings.NewReplacer("%2e", ".", "%2E", ".")
 
 // withQuery adds the query and the fragment of u to a reference.
 func withQuery(ref string, u *url.URL) string {

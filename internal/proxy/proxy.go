@@ -10,6 +10,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -493,6 +494,11 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 }
 
 func (p *Proxy) modifyResponse(resp *http.Response) error {
+	// The HTTP client accepts each status of three digits. The HTTP server
+	// stops the handler with a panic for a status below 100.
+	if resp.StatusCode < 100 {
+		return fmt.Errorf("the sandbox sent the invalid status %03d", resp.StatusCode)
+	}
 	pc := resp.Request.Context().Value(proxyCtxKey{}).(*proxyCtx)
 	reqPath := resp.Request.URL.Path
 	filterResponseHeaders(resp.Header, reqPath, p.opts.AllowSetCookie)
