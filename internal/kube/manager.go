@@ -1761,9 +1761,15 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		}
 		return nil
 	}
+	// secretName is the name of the Secret of this start. The pod of this
+	// start has it as the label LabelStart.
+	var secretName string
 	// removeNewVolume deletes the volume of this start when the start does
 	// not make the pod. The volume is empty. If it stayed, it would count
 	// for the limits, and it would show as a stopped sandbox.
+	//
+	// A different warren process can find the volume and make its pod at
+	// the same time. The volume then has the files of a user and stays.
 	removeNewVolume := func() {
 		if newVolume == "" {
 			return
@@ -1772,6 +1778,13 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		// of the failure.
 		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
+		switch p, err := pods.Get(c, name, metav1.GetOptions{}); {
+		case err == nil && (secretName == "" || p.Labels[LabelStart] != secretName):
+			return
+		case err != nil && !apierrors.IsNotFound(err):
+			m.cfg.Logger.Warn("cannot delete the empty volume of a start that failed", "sandbox", name, "error", err.Error())
+			return
+		}
 		pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 		err := pvcs.Delete(c, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &newVolume}})
 		switch {
@@ -1794,7 +1807,7 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		removeNewVolume()
 		return false, err
 	}
-	secretName, err := newSecretName(name)
+	secretName, err = newSecretName(name)
 	if err != nil {
 		removeNewVolume()
 		return false, err

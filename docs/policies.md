@@ -408,7 +408,7 @@ Warren deletes a volume in these conditions only:
 
 - A person deletes the instance in Open WebUI, or a client sends the reset operation. Refer to section 10.
 - No sandbox used the volume for the retention time of its policy.
-- A start made the volume, and the same start did not make the pod. That volume is empty.
+- A start made the volume, and the same start did not make the pod. That volume is empty. In a rollout, a second warren process can make a pod that uses the volume at the same time. The volume then stays.
 - The volume never got storage, and its storage class or size is different from the policy. That volume is empty. Warren deletes it at the next start, and makes a new volume with the settings of the policy.
 - A time of the reset schedule of the policy comes. Refer to section 4.3.
 - A person deletes a user template. Warren deletes the volumes of the template in each scope. Refer to section 4.4.
