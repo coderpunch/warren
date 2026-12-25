@@ -514,7 +514,8 @@ These rules are the rules of `Policy.Validate` for a file policy, and the limits
 - Warren does not compare the name with the names of other templates and policies. Open item O24 applies.
 - A size is a quantity of Kubernetes with the rules of `policies.md`, section 6. It is a whole number of bytes, with a maximum of `1Ei`, and not in the exponent form.
 - A size has no sign: its first character is a digit.
-- Warren examines a size in this sequence: the form (a digit first, and not the exponent form), the maximum, a whole number of bytes, and the minimum. The first check that fails gives the violation. The check of the form and the check of a whole number of bytes give the text of the form of section 5.6. The maximum and the minimum give the text of the range.
+- The text of `cpu_limit`, `memory_limit`, and `storage` has a maximum of 64 bytes. Warren examines the length and the exponent of a text before it gives the text to the parser of Kubernetes. For a very long text or a large exponent, that parser uses seconds and hundreds of MB.
+- Warren examines a size in this sequence: the form (a maximum of 64 bytes, a digit first, and not the exponent form), the maximum, a whole number of bytes, and the minimum. The first check that fails gives the violation. The check of the form and the check of a whole number of bytes give the text of the form of section 5.6. The maximum and the minimum give the text of the range.
 - A size that is not a whole number of bytes, for example `1500m`, gets the text of the form. A size above the maximum gets the text of the range.
 - A size with no unit is a number of bytes. Thus `512` is less than each minimum, and it is an error.
 - Warren reads a JSON number of `cpu_limit` as its text (`json.Number`). It does not change the number to a floating-point value.

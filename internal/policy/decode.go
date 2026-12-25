@@ -103,6 +103,25 @@ func textInto(dst *string, key string) field {
 // leading zero. YAML and Kubernetes read such a number the same.
 var plainNumber = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?$`)
 
+// maxQuantityText is the maximum number of bytes of a quantity.
+const maxQuantityText = 64
+
+// largeExponent is an exponent of 100 or more, or of -100 or less. In a
+// text of maxQuantityText bytes, no value with such an exponent is in the
+// limits of warren.
+var largeExponent = regexp.MustCompile(`[eE][+-]?0*[1-9][0-9]{2,}$`)
+
+// ParseQuantity reads a quantity from a text of a user or of the policy
+// file. The parser of Kubernetes calculates each digit of a value. For a
+// very long text or a large exponent, that takes seconds and much memory.
+// Thus ParseQuantity refuses such a text first.
+func ParseQuantity(text string) (resource.Quantity, error) {
+	if len(text) > maxQuantityText || largeExponent.MatchString(text) {
+		return resource.Quantity{}, errors.New("the quantity is too long, or its exponent is too large")
+	}
+	return resource.ParseQuantity(text)
+}
+
 // quantity reads a Kubernetes quantity. A CPU quantity is, for example,
 // 500m, 0.5, or 2. A size is, for example, 512Mi or 2Gi.
 func quantity(v *yaml.Node, key string, size bool) (resource.Quantity, error) {
@@ -125,7 +144,7 @@ func quantity(v *yaml.Node, key string, size bool) (resource.Quantity, error) {
 	default:
 		return zero, lineError(v, "%q must be a quantity, %s", key, example)
 	}
-	q, err := resource.ParseQuantity(v.Value)
+	q, err := ParseQuantity(v.Value)
 	if err != nil {
 		return zero, lineError(v, "%q: %q is not a quantity, %s", key, v.Value, example)
 	}

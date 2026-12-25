@@ -366,6 +366,7 @@ A sandbox always has a limit for each of the three resources. A sandbox with no 
 
 - A CPU value is a number of processors, for example `500m`, `0.5`, or `2`. The maximum is `1000000`.
 - A size is a whole number of bytes with a unit, for example `512Mi` or `2Gi`. The minimum for memory is `16Mi`. The maximum for each size is `1Ei`.
+- The text of a CPU value or a size has a maximum of 64 bytes. A CPU value can have an exponent, for example `5e-1`. The exponent must be from -99 to 99. A size must have no exponent.
 - A request must not be more than its limit. If a policy sets a limit that is less than the default request, warren uses the limit as the request.
 - The limit for `ephemeral-storage` is for the temporary directory, the changes to the container file system, and the logs.
 

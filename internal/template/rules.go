@@ -331,7 +331,7 @@ func cpu(text string, maximum resource.Quantity, limitText string) (resource.Qua
 	if !cpuForm.MatchString(text) {
 		return resource.Quantity{}, violation(FieldCPULimit, textNumberForm)
 	}
-	q, err := resource.ParseQuantity(text)
+	q, err := policy.ParseQuantity(text)
 	if err != nil {
 		return resource.Quantity{}, violation(FieldCPULimit, textNumberForm)
 	}
@@ -342,13 +342,13 @@ func cpu(text string, maximum resource.Quantity, limitText string) (resource.Qua
 }
 
 // size examines a memory limit or a storage size. A size is a whole number
-// of bytes, and not in the exponent form. A size with no unit is a number
+// of bytes with a maximum of 64 characters, and not in the exponent form. A size with no unit is a number
 // of bytes.
 func size(field, text string, minimum, maximum resource.Quantity, limitText string) (resource.Quantity, *Violation) {
 	if text == "" || text[0] < '0' || text[0] > '9' {
 		return resource.Quantity{}, violation(field, textNumberForm)
 	}
-	q, err := resource.ParseQuantity(text)
+	q, err := policy.ParseQuantity(text)
 	if err != nil || q.Format == resource.DecimalExponent {
 		return resource.Quantity{}, violation(field, textNumberForm)
 	}
