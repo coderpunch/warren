@@ -701,7 +701,7 @@ The service account of warren needs no new permission. It can already change pod
 | `@weekly` and `@monthly` give the times of section 3.1 | The two words |
 | One date and time, with an offset and with a time zone: `Prev` before and after that time | The form for one reset |
 | The last day of a month, 29 February, and a change of the year | The calendar |
-| The two days of a year on which the clocks change, in `Europe/Berlin` and `America/New_York` | The time zone rules |
+| The two days of a year on which the clocks change, in `Europe/Berlin` and `America/New_York`. The year is in the past, because the rules of a later year can change. | The time zone rules |
 | Day of the month and day of the week together | The cron rule |
 | Each error of section 3.1 gives a clear message | The checks |
 | A fuzz test: `Parse` does not panic, and `Prev(t)` is never after `t` | Hostile input in the policy file |
@@ -709,8 +709,8 @@ The service account of warren needs no new permission. It can already change pod
 | For each row of the two tables, `Next(t)` is the zero time or is after `t`, and `Prev(Next(t))` is equal to `Next(t)`. | `Next` and `Prev` agree |
 | `0 4 */2 * 1` gives each odd day of the month and each Monday. `0 4 * * 1` gives only each Monday. `0 4 */2 * *` gives only each odd day. | The rule for the two day fields with a step |
 | `0 0 29 2 *` and `0 0 31 1,4 *` are valid. `0 0 30 2 *` and `0 0 31 4,6 *` are errors. `Prev` finds 29 February 2096 from 1 January 2104. | The calendar check with no clock, and the limit of 9 years |
-| `@weekly` in `America/Havana` gives 01:00 on 2027-03-14. `30 2 * * 0` in `Europe/Berlin` gives 03:30 on 2027-03-28. One date and time in that gap gives the same time. | A local time that does not exist |
-| `30 2 * * 0` in `Europe/Berlin` on 2027-10-31 gives one time, with the offset `+02:00`. `30 1 * * 0` in `America/New_York` on 2027-11-07 gives one time, with the offset `-04:00`. | A local time that occurs two times |
+| `@weekly` in `America/Havana` gives 01:00 on 2025-03-09. `30 2 * * 0` in `Europe/Berlin` gives 03:30 on 2025-03-30. One date and time in that gap gives the same time. | A local time that does not exist |
+| `30 2 * * 0` in `Europe/Berlin` on 2025-10-26 gives one time, with the offset `+02:00`. `30 1 * * 0` in `America/New_York` on 2025-11-02 gives one time, with the offset `-04:00`. | A local time that occurs two times |
 | The names `Local` and an empty name are errors. The name `UTC` is valid. | The time zone names |
 | Each permitted form of one date and time parses. A date with no time, a fraction of a second, a space, the hour 24, `+01`, and `+0100` are errors. | The exact forms of one date and time |
 | `String` gives the texts of the table of section 4.1. `@weekly`, `0 0 * * 0`, and `0 0 * * 7` give one text. `0 4 * * 1-5` and `0 4 * * 1,2,3,4,5` give one text. | The canonical text |

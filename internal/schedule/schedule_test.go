@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
-	_ "time/tzdata" // the tests must not depend on the time zone database of the system
+	_ "time/tzdata" // for a system that has no time zone database
 )
 
 // at reads a time in RFC 3339 form.
@@ -64,23 +64,27 @@ var prevRows = []row{
 	{"0 0 1 1 *", "UTC", "2026-12-31T23:59:00Z", "2026-01-01T00:00:00Z"},
 	{"0 23 31 12 *", "UTC", "2027-01-01T00:00:00Z", "2026-12-31T23:00:00Z"},
 	{"0 0 29 2 *", "UTC", "2104-01-01T00:00:00Z", "2096-02-29T00:00:00Z"},
-	// The two days of 2027 on which the clocks change. In Europe/Berlin,
-	// 2027-03-28 02:00 becomes 03:00, and 2027-10-31 03:00 becomes 02:00.
-	{"0 4 * * *", "Europe/Berlin", "2027-03-28T12:00:00Z", "2027-03-28T04:00:00+02:00"},
-	{"0 4 * * *", "Europe/Berlin", "2027-03-28T01:59:00Z", "2027-03-27T04:00:00+01:00"},
-	{"30 2 * * 0", "Europe/Berlin", "2027-03-28T12:00:00Z", "2027-03-28T03:30:00+02:00"},
-	{"0 4 * * *", "Europe/Berlin", "2027-10-31T12:00:00Z", "2027-10-31T04:00:00+01:00"},
-	{"30 2 * * 0", "Europe/Berlin", "2027-10-31T12:00:00Z", "2027-10-31T02:30:00+02:00"},
-	{"30 2 * * 0", "Europe/Berlin", "2027-10-31T01:45:00Z", "2027-10-31T02:30:00+02:00"},
-	// In America/New_York, 2027-03-14 02:00 becomes 03:00, and 2027-11-07
+	// The two days of 2025 on which the clocks change. These dates are in
+	// the past, because a government can change the rules of a later year.
+	// Then the result depends on the version of the time zone database.
+	//
+	// In Europe/Berlin, 2025-03-30 02:00 becomes 03:00, and 2025-10-26
+	// 03:00 becomes 02:00.
+	{"0 4 * * *", "Europe/Berlin", "2025-03-30T12:00:00Z", "2025-03-30T04:00:00+02:00"},
+	{"0 4 * * *", "Europe/Berlin", "2025-03-30T01:59:00Z", "2025-03-29T04:00:00+01:00"},
+	{"30 2 * * 0", "Europe/Berlin", "2025-03-30T12:00:00Z", "2025-03-30T03:30:00+02:00"},
+	{"0 4 * * *", "Europe/Berlin", "2025-10-26T12:00:00Z", "2025-10-26T04:00:00+01:00"},
+	{"30 2 * * 0", "Europe/Berlin", "2025-10-26T12:00:00Z", "2025-10-26T02:30:00+02:00"},
+	{"30 2 * * 0", "Europe/Berlin", "2025-10-26T01:45:00Z", "2025-10-26T02:30:00+02:00"},
+	// In America/New_York, 2025-03-09 02:00 becomes 03:00, and 2025-11-02
 	// 02:00 becomes 01:00.
-	{"30 2 * * 0", "America/New_York", "2027-03-14T12:00:00Z", "2027-03-14T03:30:00-04:00"},
-	{"0 12 * * *", "America/New_York", "2027-03-14T18:00:00Z", "2027-03-14T12:00:00-04:00"},
-	{"30 1 * * 0", "America/New_York", "2027-11-07T12:00:00Z", "2027-11-07T01:30:00-04:00"},
-	{"30 1 * * 0", "America/New_York", "2027-11-07T06:00:00Z", "2027-11-07T01:30:00-04:00"},
-	{"0 12 * * *", "America/New_York", "2027-11-07T18:00:00Z", "2027-11-07T12:00:00-05:00"},
-	// In America/Havana, 2027-03-14 00:00 becomes 01:00.
-	{"@weekly", "America/Havana", "2027-03-14T12:00:00Z", "2027-03-14T01:00:00-04:00"},
+	{"30 2 * * 0", "America/New_York", "2025-03-09T12:00:00Z", "2025-03-09T03:30:00-04:00"},
+	{"0 12 * * *", "America/New_York", "2025-03-09T18:00:00Z", "2025-03-09T12:00:00-04:00"},
+	{"30 1 * * 0", "America/New_York", "2025-11-02T12:00:00Z", "2025-11-02T01:30:00-04:00"},
+	{"30 1 * * 0", "America/New_York", "2025-11-02T06:00:00Z", "2025-11-02T01:30:00-04:00"},
+	{"0 12 * * *", "America/New_York", "2025-11-02T18:00:00Z", "2025-11-02T12:00:00-05:00"},
+	// In America/Havana, 2025-03-09 00:00 becomes 01:00.
+	{"@weekly", "America/Havana", "2025-03-09T12:00:00Z", "2025-03-09T01:00:00-04:00"},
 	// One date and time. The result is in the time zone of the schedule,
 	// also for a value with an offset.
 	{"2027-01-04T04:00", "Europe/Berlin", "2027-01-04T02:59:59Z", ""},
@@ -89,8 +93,8 @@ var prevRows = []row{
 	{"2027-01-04T04:00:00+05:00", "Europe/Berlin", "2027-01-03T22:59:00Z", ""},
 	{"2027-01-04T04:00:00+05:00", "Europe/Berlin", "2027-01-03T23:00:00Z", "2027-01-04T00:00:00+01:00"},
 	{"2027-01-04T04:00:00Z", "America/New_York", "2027-01-04T04:00:00Z", "2027-01-03T23:00:00-05:00"},
-	{"2027-03-28T02:30", "Europe/Berlin", "2027-03-28T12:00:00Z", "2027-03-28T03:30:00+02:00"},
-	{"2027-10-31T02:30", "Europe/Berlin", "2027-10-31T12:00:00Z", "2027-10-31T02:30:00+02:00"},
+	{"2025-03-30T02:30", "Europe/Berlin", "2025-03-30T12:00:00Z", "2025-03-30T03:30:00+02:00"},
+	{"2025-10-26T02:30", "Europe/Berlin", "2025-10-26T12:00:00Z", "2025-10-26T02:30:00+02:00"},
 	// The value none.
 	{"none", "UTC", "2027-01-04T12:00:00Z", ""},
 }
@@ -107,11 +111,11 @@ var nextRows = []row{
 	{"0 0 29 2 *", "UTC", "2097-01-01T00:00:00Z", "2104-02-29T00:00:00Z"},
 	{"@weekly", "UTC", "2027-01-03T00:00:00Z", "2027-01-10T00:00:00Z"},
 	{"@monthly", "UTC", "2027-12-15T00:00:00Z", "2028-01-01T00:00:00Z"},
-	{"30 2 * * 0", "Europe/Berlin", "2027-03-27T12:00:00Z", "2027-03-28T03:30:00+02:00"},
+	{"30 2 * * 0", "Europe/Berlin", "2025-03-29T12:00:00Z", "2025-03-30T03:30:00+02:00"},
 	// The local time that occurs two times is one time of the schedule.
-	{"30 2 * * 0", "Europe/Berlin", "2027-10-31T00:30:00Z", "2027-11-07T02:30:00+01:00"},
-	{"30 1 * * 0", "America/New_York", "2027-11-07T05:30:00Z", "2027-11-14T01:30:00-05:00"},
-	{"@weekly", "America/Havana", "2027-03-13T12:00:00Z", "2027-03-14T01:00:00-04:00"},
+	{"30 2 * * 0", "Europe/Berlin", "2025-10-26T00:30:00Z", "2025-11-02T02:30:00+01:00"},
+	{"30 1 * * 0", "America/New_York", "2025-11-02T05:30:00Z", "2025-11-09T01:30:00-05:00"},
+	{"@weekly", "America/Havana", "2025-03-08T12:00:00Z", "2025-03-09T01:00:00-04:00"},
 	{"2027-01-04T04:00", "Europe/Berlin", "2027-01-04T02:59:59Z", "2027-01-04T04:00:00+01:00"},
 	{"2027-01-04T04:00", "Europe/Berlin", "2027-01-04T03:00:00Z", ""},
 	{"2026-01-04T04:00", "Europe/Berlin", "2027-01-04T00:00:00Z", ""},
@@ -237,10 +241,10 @@ func TestCalendarCheck(t *testing.T) {
 // A local time that does not exist moves later by the size of the change.
 func TestLocalTimeInAGap(t *testing.T) {
 	cases := []struct{ value, zone, t, want string }{
-		{"@weekly", "America/Havana", "2027-03-14T23:00:00Z", "2027-03-14T01:00:00-04:00"},
-		{"30 2 * * 0", "Europe/Berlin", "2027-03-28T23:00:00Z", "2027-03-28T03:30:00+02:00"},
-		{"2027-03-28T02:30", "Europe/Berlin", "2027-03-28T23:00:00Z", "2027-03-28T03:30:00+02:00"},
-		{"2027-03-28T02:30:00", "Europe/Berlin", "2027-03-28T23:00:00Z", "2027-03-28T03:30:00+02:00"},
+		{"@weekly", "America/Havana", "2025-03-09T23:00:00Z", "2025-03-09T01:00:00-04:00"},
+		{"30 2 * * 0", "Europe/Berlin", "2025-03-30T23:00:00Z", "2025-03-30T03:30:00+02:00"},
+		{"2025-03-30T02:30", "Europe/Berlin", "2025-03-30T23:00:00Z", "2025-03-30T03:30:00+02:00"},
+		{"2025-03-30T02:30:00", "Europe/Berlin", "2025-03-30T23:00:00Z", "2025-03-30T03:30:00+02:00"},
 	}
 	for _, c := range cases {
 		got := mustParse(t, c.value, c.zone).Prev(at(t, c.t))
@@ -248,8 +252,8 @@ func TestLocalTimeInAGap(t *testing.T) {
 			t.Errorf("%q in %s: %s, want %s", c.value, c.zone, got.Format(time.RFC3339), c.want)
 		}
 	}
-	if got := mustParse(t, "2027-03-28T02:30", "Europe/Berlin").String(); got != "2027-03-28T01:30:00Z" {
-		t.Errorf("String = %s, want 2027-03-28T01:30:00Z", got)
+	if got := mustParse(t, "2025-03-30T02:30", "Europe/Berlin").String(); got != "2025-03-30T01:30:00Z" {
+		t.Errorf("String = %s, want 2025-03-30T01:30:00Z", got)
 	}
 }
 
@@ -259,8 +263,8 @@ func TestLocalTimeTwoTimes(t *testing.T) {
 	cases := []struct {
 		value, zone, day, want string
 	}{
-		{"30 2 * * 0", "Europe/Berlin", "2027-10-31", "2027-10-31T02:30:00+02:00"},
-		{"30 1 * * 0", "America/New_York", "2027-11-07", "2027-11-07T01:30:00-04:00"},
+		{"30 2 * * 0", "Europe/Berlin", "2025-10-26", "2025-10-26T02:30:00+02:00"},
+		{"30 1 * * 0", "America/New_York", "2025-11-02", "2025-11-02T01:30:00-04:00"},
 	}
 	for _, c := range cases {
 		s := mustParse(t, c.value, c.zone)
