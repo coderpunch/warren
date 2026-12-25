@@ -15,9 +15,12 @@ if not RUNTIME_CLASS:
 HOME = "/home/user"
 MIB = 1024 * 1024
 # The policies of the check. They come before the marker of isolation.py.
+# The idle time of kata-small is longer than each wait of row C5: the idle
+# time of the base values would stop the pod in the wait for its eviction.
 EXTRA = '''  - id: kata-small
     name: Kata sandbox with a small home directory
     scope: user
+    idleTimeout: 1h
     storage: {type: ephemeral, size: 64Mi}
   - id: kata-memory
     name: Kata sandbox with a small memory limit
@@ -265,7 +268,8 @@ check("C1 the log has the record of the network test for the runtime class", boo
 # ---------- C5: ephemeral storage with a small size (S2, O4) ----------
 S, SMALL = "kata-s", "kata-small"
 s, out = execute("echo small", S, SMALL)
-first = (one_pod(S, SMALL) or {"metadata": {}})["metadata"].get("uid")
+small = (one_pod(S, SMALL) or {"metadata": {}})["metadata"]
+first = small.get("uid")
 check("C5 the sandbox of kata-small starts", s == 200 and first is not None, (s, out[:200]))
 minutes = 30 * common.TIME_FACTOR
 print(f"INFO wait {minutes:.0f} minutes for row C5, with one request each 30 seconds and no data", flush=True)
@@ -279,8 +283,11 @@ check(f"C5 after {minutes:.0f} minutes with no data, the pod has the same UID", 
 s, out = execute(f"dd if=/dev/zero of={HOME}/fill bs=1M count=128 2>&1; echo done", S, SMALL, tries=1)
 
 
+evicted = []
 def gone():
     for x in items("pods", SBX):
+        if x["metadata"].get("uid") == first and x["status"].get("reason") == "Evicted":
+            evicted.append(True)
         if x["metadata"].get("uid") == first and "deletionTimestamp" not in x["metadata"] and x["status"].get("phase") not in ("Failed", "Succeeded"):
             return False
     return True
@@ -290,5 +297,15 @@ t0 = time.time()
 c5 = wait(gone, 300, 5)
 info("C5 the time from the write of 128 MiB to the stop of the pod", f"{time.time() - t0:.0f} s" if c5 else "the pod did not stop")
 check("C5 after a write of 128 MiB to the home directory of 64Mi, the pod is gone in 5 minutes or less", first is not None and c5, (s, out[-200:]))
+
+
+def stops():
+    """The reasons of the stops of this sandbox in the log of warren."""
+    return [r.get("reason") for r in common.records("sandbox deleted") if r.get("sandbox") == small.get("name")]
+
+
+# The program can miss the status Evicted: warren deletes a pod that failed.
+# The audit record of that stop then gives the reason failed.
+check("C5 the cause of the stop is the size limit: Kubernetes stopped the pod, and not warren", first is not None and c5 and (bool(evicted) or wait(lambda: "failed" in stops(), 60)), (bool(evicted), stops()))
 
 common.finish()
