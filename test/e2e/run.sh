@@ -143,7 +143,8 @@ code=${PIPESTATUS[0]}
 
 step "11. Result"
 passed="$(grep -c '^PASS' e2e.out)"
-failed="$(grep -c '^FAIL' e2e.out)"
+# The space is necessary: the last line of the program starts with "FAILED:".
+failed="$(grep -c '^FAIL ' e2e.out)"
 echo "openwebui.py: exit $code, $passed passed, $failed failed"
 [ "$code" -eq 0 ] && [ "$failed" -eq 0 ] || exit 1
 exit 0

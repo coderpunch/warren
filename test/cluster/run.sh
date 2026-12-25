@@ -268,8 +268,16 @@ for check in "${checks[@]}"; do
     runtimeclass) deploy "$check" ;;
     kata) deploy "$check" ;;
   esac
+  rm -f "$check-warren.out" "$check-events.out"
   "$PYTHON" "$check.py" > "$check.out" 2>&1 </dev/null
   code=$?
+  # The next check installs warren again. Thus save the cause of a failure
+  # now: the log of warren, and the events of the pods. In the cluster mode,
+  # the cleanup saves the log, and the events can have the names of nodes.
+  if [ "$code" -ne 0 ] && [ "$MODE" = kind ]; then
+    "${K[@]}" -n "$SYS_NS" logs -l app.kubernetes.io/name=warren --tail=-1 --prefix --timestamps > "$check-warren.out" 2>&1 </dev/null || true
+    "${K[@]}" get events --all-namespaces --sort-by=.lastTimestamp > "$check-events.out" 2>&1 </dev/null || true
+  fi
   echo "$check: exit $code, $(grep -c '^PASS' "$check.out") passed, $(grep -c '^SKIP' "$check.out") skipped"
   grep -E '^(FAIL|FAILED|Traceback)' "$check.out" | cut -c1-400
   [ $code -ne 0 ] && result=1

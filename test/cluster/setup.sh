@@ -27,6 +27,16 @@ fi
 
 kind create cluster --name "$NAME" --config kind.yaml
 
+# isolation.py makes a sandbox with its own user namespace. Its pod needs a
+# mount of sysfs, and the kernel refuses that mount while each sysfs of the
+# node has a file that a different mount hides. On a computer with DMI data,
+# kind hides /sys/class/dmi/id/product_name and product_uuid, and the pod gets
+# the event FailedCreatePodSandBox. One more sysfs with no hidden file is
+# sufficient. A usual node does not need it. Remove these lines when kind
+# corrects the problem: https://github.com/kubernetes-sigs/kind/issues/3436
+docker exec "$NODE" mkdir -p /run/warren-sysfs
+docker exec "$NODE" mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /run/warren-sysfs
+
 # Calico, with the pod network of kind.yaml and with no encapsulation.
 sed -e "s|quay.io/calico/|$CALICO_REGISTRY/calico/|" \
     -e '/- name: CALICO_IPV4POOL_IPIP/{n;s|"Always"|"Never"|}' \

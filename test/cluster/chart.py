@@ -172,7 +172,7 @@ STEP6 = values_file("step6.yaml", json.dumps({
     "openWebUI": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "wclient"}}, "podSelector": {"matchLabels": {"app": "client"}}},
     "metrics": {"allowFrom": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "wclient"}}, "podSelector": {"matchLabels": {"app": "scraper"}}}]}}))
 # Step 8a: the switch of the user templates. Helm merges the map policies of
-# this file into the map of STEP4.
+# this file into the map of STEP4. The command of step 8a does not give STEP6.
 STEP8A = values_file("step8a.yaml", json.dumps({"policies": {"templates": {"enabled": True}}}))
 
 # ---------- step 1: warren and the test pods ----------
@@ -295,8 +295,10 @@ check("step 8: the warren pod is ready, and its restart count is 0", ready and r
 # reads the switch templates.enabled only at its start. The chart gives the
 # Role the permission for the ConfigMaps, and the pod annotation makes a new
 # warren pod.
+# The command does not give STEP6: the network policy of step 6 refuses the
+# connections from the host, and this step connects from the host.
 before = warren_pods()
-code, out = helm_upgrade("-f", STEP4, "-f", STEP5, "-f", STEP6, "-f", STEP8A, "--wait", "--timeout", "5m")
+code, out = helm_upgrade("-f", STEP4, "-f", STEP5, "-f", STEP8A, "--wait", "--timeout", "5m")
 check("step 8a: helm upgrade --wait with policies.templates.enabled: true", code == 0, out)
 check("step 8a: the rollout completes", warren_ready())
 after = warren_pods()
@@ -307,13 +309,22 @@ check("step 8a: the pod annotation warren.coderpunch.io/user-templates is true",
 rules = json.loads(kubectl("-n", SBX, "get", "role", "warren", "-o", "json")).get("rules", [])
 verbs = sorted(v for r in rules if r.get("resources") == ["configmaps"] and r.get("apiGroups") == [""] for v in r.get("verbs", []))
 check("step 8a: the Role warren has the permission for the ConfigMaps", verbs == sorted(["get", "list", "watch", "create", "update", "delete"]), rules)
-s, b = call("GET", "/api/v1/terminals/status", user=None)
-try: st = json.loads(b) if s == 200 else {}
-except ValueError: st = {}
+check("step 8a: the NetworkPolicy warren is gone", wait(lambda: absent("-n", SYS, "networkpolicy", "warren"), 60))
 # With the function on, the status call has the limits of the template rules
 # (specification 06, section 5.1). max_cpu is a JSON number.
-on = isinstance(st.get("max_cpu"), (int, float)) and not isinstance(st.get("max_cpu"), bool) and st.get("network_profiles") == ["internet", "none"]
-check("step 8a: the function is on: the status call has the limits of the template rules", s == 200 and on, (s, b[:300]))
+# The program tries for a maximum of 60 seconds: a network plugin can remove
+# a policy with a delay, and the old warren pod can get requests for a short
+# time after the rollout. The old pod has the function off.
+s, b = 0, b""
+def function_on():
+    global s, b
+    s, b = call("GET", "/api/v1/terminals/status", user=None, timeout=5)
+    try: st = json.loads(b) if s == 200 else {}
+    except ValueError: st = {}
+    cpu = st.get("max_cpu")
+    return isinstance(cpu, (int, float)) and not isinstance(cpu, bool) and st.get("network_profiles") == ["internet", "none"]
+on = wait(function_on, 60, 1)
+check("step 8a: the function is on: the status call has the limits of the template rules", on, (s, b[:300]))
 check("step 8a: the template list has the policies personal and added", wait(lambda: {"personal", "added"} <= set(templates()), 60, 3), templates())
 check("step 8a: the WebSocket of step 5 gets the close code 1012", t2 is not None and t2.done.wait(90) and t2.code == 1012, t2 and t2.code)
 # A new terminal keeps the sandbox in use until step 9: the idle time of

@@ -55,6 +55,8 @@ test/cluster/setup.sh
 
 The script makes a kind cluster with the name `warren-dev` and installs Calico. Calico is necessary because the default network plugin of kind does not enforce NetworkPolicy on all kernels. If a cluster does not enforce NetworkPolicy, warren does not become ready.
 
+The script also mounts one more sysfs in the node. Without it, a pod with its own user namespace cannot start on a computer with DMI data, for example a GitHub runner. The cause is a problem of kind ([kind issue 3436](https://github.com/kubernetes-sigs/kind/issues/3436)), and not of warren. The mount is gone after a restart of the node container: then make the cluster again.
+
 The script examines the SHA-256 value of the Calico manifest before it uses the manifest. The release workflow also runs this script. For a different Calico version, set `CALICO_VERSION` and `CALICO_SHA256` together.
 
 An earlier version of `run.sh` installed warren with the file `manifests.yaml` and not with the chart. A cluster from that version has objects of warren that Helm does not own, and Helm refuses to install the chart. Delete such a cluster and make it again:
@@ -90,6 +92,7 @@ The script does these steps:
    5. It applies `nodeport.yaml`.
    6. It starts warren again with `kubectl rollout restart`, and waits for the rollout.
 6. It writes the output of each check to a file with the extension `.out` in this directory. It prints one result line for each check, with the numbers of the `PASS` lines and of the `SKIP` lines, and each `FAIL` line.
+7. When a check fails, it also writes the log of warren to `<check>-warren.out`, and the Kubernetes events to `<check>-events.out`.
 
 | Check | More values |
 |---|---|
