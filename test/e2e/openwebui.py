@@ -906,45 +906,81 @@ def e70(c):
     c.record("E70 request of bob comes to warren", bool(access(recs, path="/files/cwd")))
 
 
+# The minimum time of each transfer of E17. At full speed a transfer needs
+# less than 1 second, and no read of the metric comes in that time.
+TRANSFER_SECONDS = 10
+
+
+def pause_until(start, part, parts):
+    """Wait until the part of the time of a transfer is over."""
+    time.sleep(max(0, start + TRANSFER_SECONDS * part / parts - time.time()))
+
+
 def e17(c):
     data = os.urandom(64 * MIB)
     digest = hashlib.sha256(data).hexdigest()
     body, ctype = multipart("file", "e2e-17.bin", data)
     del data
-    samples, done = [], threading.Event()
     first = metric("process_resident_memory_bytes")
     if not c.check(first is not None, "the metric process_resident_memory_bytes exists"):
         return
 
-    def sample():
-        while not done.is_set():
-            try:
-                v = metric("process_resident_memory_bytes")
-                if v is not None:
-                    samples.append(v)
-            except Exception:
-                pass
-            done.wait(1)
-    t = threading.Thread(target=sample, daemon=True)
-    t.start()
-    try:
+    def read():
+        try:
+            return metric("process_resident_memory_bytes")
+        except Exception:
+            return None
+
+    def measure(name, transfer):
+        """Do one transfer. Read the metric each second in its time, and one
+        time directly after it. The result is all values."""
+        values, done = [], threading.Event()
+
+        def sample():
+            while not done.wait(1):
+                values.append(read())
+        t = threading.Thread(target=sample, daemon=True)
+        t.start()
+        try:
+            transfer()
+        finally:
+            done.set()
+        # Warren gives memory back only some time after its use. Thus this
+        # read also finds a file that warren kept until now.
+        last = next((v for v in (read() for _ in range(3)) if v is not None), None)
+        t.join(5)
+        during = [v for v in values if v is not None]
+        c.check(len(during) >= 3, f"3 reads of the metric or more in the time of the {name}", len(during))
+        c.check(last is not None, f"a read of the metric directly after the {name}")
+        return during + ([] if last is None else [last])
+
+    def upload():
+        def parts():
+            start, count = time.time(), (len(body) + MIB - 1) // MIB
+            for i in range(count):
+                yield body[i * MIB:(i + 1) * MIB]
+                pause_until(start, i + 1, count)
         r = term("alice", "personal", "POST", "files/upload?" + urllib.parse.urlencode({"directory": HOME}),
-                 raw=body, headers={"Content-Type": ctype})
-        del body
+                 raw=parts(), headers={"Content-Type": ctype, "Content-Length": str(len(body))})
         c.check(r.status == 200, "the upload gets 200", r)
-        h = hashlib.sha256()
+
+    h = hashlib.sha256()
+
+    def download():
         req = urllib.request.Request(f"{BASE}/api/v1/terminals/{q(sel('personal'))}/files/view?" +
                                      urllib.parse.urlencode({"path": f"{HOME}/e2e-17.bin"}),
                                      headers={"Authorization": "Bearer " + TOK["alice"]})
         with opener.open(req, timeout=310) as resp:
+            start, size = time.time(), 0
             while True:
                 chunk = resp.read(MIB)
                 if not chunk:
                     break
                 h.update(chunk)
-    finally:
-        done.set()
-        t.join(5)
+                size += len(chunk)
+                pause_until(start, size, 64 * MIB)
+
+    samples = measure("upload", upload) + measure("download", download)
     c.check(h.hexdigest() == digest, "the SHA-256 value of the download is the value of the upload")
     peak = max(samples + [first])
     c.info(f"resident memory: first {first / MIB:.1f} MiB, maximum {peak / MIB:.1f} MiB, {len(samples)} samples")
