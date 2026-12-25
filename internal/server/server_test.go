@@ -1751,3 +1751,32 @@ func TestToolListWhenTheSandboxStops(t *testing.T) {
 	}
 	waitFor(t, "release of the lease", func() bool { return e.resolver.openLeases() == 0 })
 }
+
+// Wait has a limit: a handler that does not return does not hold the stop of
+// warren.
+func TestWaitForRequests(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	keys, err := auth.NewKeys([]string{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	s := &server.Server{Keys: keys, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), API: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	})}
+	if !s.Wait(0) {
+		t.Error("Wait with no request = false, want true")
+	}
+	r := httptest.NewRequest(http.MethodGet, api.Prefix+"templates", nil)
+	r.Header.Set("Authorization", "Bearer "+key)
+	go s.ServeHTTP(httptest.NewRecorder(), r)
+	<-started
+	if s.Wait(20 * time.Millisecond) {
+		t.Error("Wait with an open request = true, want false at the limit")
+	}
+	close(release)
+	if !s.Wait(5 * time.Second) {
+		t.Error("Wait after the end of the request = false, want true")
+	}
+}

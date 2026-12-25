@@ -1067,3 +1067,42 @@ func TestNetworkTestRemovesItsSecondPolicy(t *testing.T) {
 		t.Errorf("test pods after the test = %d, want 0", n)
 	}
 }
+
+// Drain in the middle of a test: the test stops, and its pod and its network
+// policy are gone when Drain returns. The process ends after Drain, thus a
+// later clean-up does not occur.
+func TestDrainEndsTheNetworkTest(t *testing.T) {
+	e := newTestEnv(t, nil)
+	// The test pod does not become ready, thus the test waits for it.
+	m, err := New(e.m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_ = m.Run(ctx)
+	}()
+	defer func() { cancel(); <-ended }()
+	waitFor(t, "test pod", func() bool { return len(e.canaries()) == 1 })
+	drainCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if err := m.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain = %v", err)
+	}
+	if n := len(e.canaries()); n != 0 {
+		t.Errorf("test pods after Drain = %d, want 0", n)
+	}
+	for name := range e.networkPolicies() {
+		if strings.HasPrefix(name, canaryPrefix) {
+			t.Errorf("the network policy %s stays after Drain", name)
+		}
+	}
+	// The pod cache and the reaper operate until the last request ends.
+	select {
+	case <-ended:
+		t.Error("Run returned at the call of Drain")
+	default:
+	}
+}

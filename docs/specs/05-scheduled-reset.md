@@ -493,10 +493,13 @@ At this time, `run` in `cmd/warren/main.go` does not wait for the Manager. The c
 A reset first deletes the old volume and then makes the new one. Without a wait, a stop between the two steps gives the result of a delete for a maximum of 4 sandboxes.
 
 ```go
-// Drain stops the scheduled resets for the stop of warren. From its call,
-// the reaper adds no entry and a worker takes no entry. Drain ends each
-// reset that did not send the delete request of its volume. It returns nil
-// when no worker has an entry. It returns the error of ctx when ctx ends first.
+// Drain stops the scheduled resets and the test of the network plugin for
+// the stop of warren. From its call, the reaper adds no entry and a worker
+// takes no entry. Drain ends each reset that did not send the delete request
+// of its volume. It also ends the test in progress, which then deletes its
+// pod and its network policy, and no more test starts. Drain returns nil
+// when no worker has an entry and the test ended. It returns the error of
+// ctx when ctx ends first.
 func (m *Manager) Drain(ctx context.Context) error
 ```
 
@@ -504,6 +507,7 @@ func (m *Manager) Drain(ctx context.Context) error
 - `Drain` cancels the context of each `scheduledReset` call: it calls each function of `resetActive` in the same hold of `m.mu` (section 4.3.1).
 - A reset before step 8 then returns with no delete request. Its result is `dropped`, and its mark stays in Kubernetes.
 - `Drain` then waits until `resetActive` is empty. It waits with the function `waiter`, and a worker calls `wakeLocked` at the end of each entry.
+- `Drain` also ends the context of the tests of the network plugin, and waits for their end. A test in progress then deletes its pod and its network policy (`isolation.md`, section 4.2). Without this, the process stops before the test sends these delete requests.
 - A worker reads `draining` in the hold of `m.mu` in which it takes an entry. With `draining`, it takes no entry.
 - A reset after step 8 continues to its end. Its context does not depend on the context of the worker. It ends a maximum of 40 seconds after step 8 (`Config.ResetVolumeWait`).
 - `run` calls `Drain` in a new goroutine immediately after the stop signal. The context of the call ends after 45 seconds (the constant `resetDrainWait` in `cmd/warren/main.go`).

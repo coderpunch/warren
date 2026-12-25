@@ -317,12 +317,13 @@ An item of `extraEnv` must not have the name of a variable that the chart writes
 ### 5.6 Stop of the pod
 
 The grace period of the warren pod is 60 seconds. After the stop signal, warren serves for the shutdown delay (5 seconds).
-Then it closes its WebSockets with the code 1012, and waits a maximum of 15 seconds for open requests.
+Then it closes its WebSockets with the code 1012, and waits a maximum of 15 seconds for open requests. It then closes the connections of the requests that stay, and waits a maximum of 2 seconds for their audit records.
 In the same time, warren stops the scheduled resets that did not delete a volume, and waits a maximum of 45 seconds for each scheduled reset that deleted a volume ([policies.md](policies.md), section 4.3.5). Thus warren stops a maximum of 45 seconds after the signal.
+A test of the network plugin that is in progress stops at the signal. In the same 45 seconds, warren deletes the pod and the network policy of the test.
 After the grace period, Kubernetes stops the process with no warning.
 
-The chart has no value for `--shutdown-delay`. Do not set a shutdown delay of more than 30 seconds with `extraArgs`.
-With a longer delay, the close of the WebSockets can end after the grace period.
+The chart has no value for `--shutdown-delay`. Do not set a shutdown delay of more than 28 seconds with `extraArgs`.
+With a longer delay, the close of the connections can end after the grace period.
 
 ### 5.7 Sandbox namespace
 
@@ -427,7 +428,10 @@ Do these steps:
 
    ```bash
    kubectl -n warren-sandboxes delete pod -l app.kubernetes.io/managed-by=warren
+   kubectl -n warren-sandboxes delete pod -l warren.coderpunch.io/canary=true
    ```
+
+   The second command deletes a pod of the test of the network plugin. Such a pod can stay when the warren process stopped with no warning during the test.
 
 3. Delete the ConfigMaps of the user templates, if you do not keep the sandbox namespace for a later installation. A delete of the ConfigMaps removes the user templates:
 

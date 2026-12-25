@@ -201,7 +201,7 @@ After `helm uninstall`, these objects stay:
 The chart deletes none of these objects. The removal procedure of the installation document has these steps (section 8.1):
 
 1. Run `helm uninstall`.
-2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away.
+2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away. The same command with the label `warren.coderpunch.io/canary=true` deletes a pod of the network test that stayed after a stop with no warning.
 3. Delete the ConfigMaps of the user templates, if the namespace does not stay for a later installation: `kubectl -n <sandbox namespace> delete configmap -l warren.coderpunch.io/kind=template`.
 4. Keep the namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
 
@@ -366,14 +366,15 @@ Stop of the pod. After the stop signal, the time of warren has these parts (`cmd
 |---|---|---|
 | Shutdown delay. Warren continues to serve, and `/readyz` gives the status 503. | The signal | 5 seconds (`--shutdown-delay`) |
 | Close of the WebSockets with the code 1012, and the wait for open requests. | The end of the shutdown delay | 15 seconds |
-| The wait for the scheduled resets in progress (specification 05, section 4.3.5). From the signal, the reset workers take no new item. | The signal | 45 seconds |
+| The wait for the audit records of the requests that warren cut, because they did not end in the 15 seconds. | The end of the 15 seconds | 2 seconds |
+| The wait for the scheduled resets in progress (specification 05, section 4.3.5). From the signal, the reset workers take no new item. In the same time, the test of the network plugin stops and deletes its pod and its network policy. | The signal | 45 seconds |
 
 - The parts use the same time. Thus warren stops 45 seconds after the signal, or before.
 - The value 60 keeps 15 seconds for a slow node. After the grace period, Kubernetes stops the process with no warning.
 - A process that stops with no warning during a reset gives the result of `policies.md`, section 10: the result of a delete. Specification 05 states this in its requirements.
 - The rule for the value is: the longest maximum time of the table, measured from the signal, plus 15 seconds. Specification 05 uses the maximum of 45 seconds for its wait.
 - The chart has no value for `--shutdown-delay`. An administrator can set the flag with `extraArgs`.
-- A shutdown delay of more than 30 seconds does not agree with the grace period. The close of the WebSockets then ends later than 45 seconds after the signal, and Kubernetes can stop the process first.
+- A shutdown delay of more than 28 seconds does not agree with the grace period. The close of the connections then ends later than 45 seconds after the signal, and Kubernetes can stop the process first.
 - The installation document gives this limit.
 - Open item O8 applies.
 
@@ -957,7 +958,7 @@ The document also gives these rules of the chart:
 - A policy file that is not valid stops warren at the next start of the pod (section 4.4).
 - The rule for `image.tag` and `image.digest` (section 4.2, "Image reference").
 - The priority of `extraArgs`, and the names that `extraEnv` must not have (section 4.6).
-- A shutdown delay of more than 30 seconds is not permitted with the chart (section 4.6).
+- A shutdown delay of more than 28 seconds is not permitted with the chart (section 4.6).
 - Do not change `sandboxNamespace.name` of a release that has volumes (section 4.3).
 - The annotation that keeps the sandbox namespace is an instruction for Helm only (section 4.3).
 - The network policy of warren does not stop a connection from the node of the warren pod (section 4.7).
