@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -221,13 +223,77 @@ func TestResetAfterOneFailedRead(t *testing.T) {
 	}
 }
 
+// failReadAfterDelete makes the first read of a volume after its delete
+// request fail.
+func (e *testEnv) failReadAfterDelete(name string) {
+	var fail atomic.Bool
+	var once sync.Once
+	e.client.PrependReactor("delete", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.DeleteAction).GetName() == name {
+			once.Do(func() { fail.Store(true) })
+		}
+		return false, nil, nil
+	})
+	e.client.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return fail.CompareAndSwap(true, false), nil, errors.New("connection refused")
+	})
+}
+
+// A different warren process makes a pod that uses the volume in deletion,
+// and the first delete request of that pod fails. The reset must send a
+// second delete request. Its retry time counts from the first error in
+// sequence: a failed read after more than resetWait is the first error of a
+// new sequence.
+func TestResetAfterAFailedStopOfALatePod(t *testing.T) {
+	e := newTestEnv(t, nil)
+	req := templateRef("kept", "alice")
+	name := e.stoppedVolume(req)
+	e.protect(name)
+	old := e.volumeUID(name)
+	stops := e.podDeletes(name)
+	var refused, unread atomic.Bool
+	e.client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return refused.CompareAndSwap(false, true), nil, errors.New("connection refused")
+	})
+	e.client.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return e.storedVolume(name) == nil && unread.CompareAndSwap(false, true), nil, errors.New("connection refused")
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- e.m.Reset(context.Background(), req.Ref) }()
+	waitFor(t, "volume in deletion in the cache", func() bool { v := e.m.volume(name); return v != nil && v.DeletionTimestamp != nil })
+	pod := e.m.buildPod(name, name+"-00000000", req, e.policy(req))
+	if _, err := e.client.CoreV1().Pods(testNamespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "second delete request of the pod", func() bool { return e.podDeletes(name) == stops+2 && len(e.pods()) == 0 })
+
+	e.clock.Advance(resetWait + 3*time.Second)
+	if err := e.client.Tracker().Delete(volumeResource, testNamespace, name); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("reset: %v", err)
+	}
+	if !unread.Load() {
+		t.Error("no read of the volume failed")
+	}
+	if got := e.storedVolume(name); got == nil || got.UID == old {
+		t.Errorf("volume after the reset = %v, want a new volume", got)
+	}
+}
+
 // Kubernetes can delete the volume and give an error for the delete request,
 // for example when the time for the reply ends. A reset and a delete of the
 // management API then continue. If the volume stays, the operation gets the
 // error, and there is no record of a delete.
 func TestResetAfterADeleteThatGaveAnError(t *testing.T) {
-	for _, tc := range []struct{ reset, deleted bool }{{true, true}, {false, true}, {true, false}} {
-		t.Run(fmt.Sprintf("reset=%t deleted=%t", tc.reset, tc.deleted), func(t *testing.T) {
+	for _, tc := range []struct{ reset, deleted, failedRead bool }{
+		{reset: true, deleted: true}, {deleted: true}, {reset: true},
+		// The read that follows the error can also fail one time.
+		{reset: true, deleted: true, failedRead: true}, {deleted: true, failedRead: true}, {reset: true, failedRead: true},
+	} {
+		t.Run(fmt.Sprintf("reset=%t deleted=%t failedRead=%t", tc.reset, tc.deleted, tc.failedRead), func(t *testing.T) {
 			e, logs := scheduleEnv(t, nil)
 			req := hourlyRef("alice")
 			name := e.stoppedVolume(req)
@@ -238,6 +304,9 @@ func TestResetAfterADeleteThatGaveAnError(t *testing.T) {
 				}
 				return true, nil, apierrors.NewTimeoutError("request did not complete", 1)
 			})
+			if tc.failedRead {
+				e.failReadAfterDelete(name)
+			}
 			operation := e.m.Delete
 			if tc.reset {
 				operation = e.m.Reset

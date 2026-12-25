@@ -1248,10 +1248,12 @@ func TestScheduledResetReadsAgainAfterAConflict(t *testing.T) {
 // server deleted the volume all the same, for example at the end of the
 // time for the reply, the reset continues: the log has the audit record, the
 // new volume is there, and the result is "done". If the volume stays, the
-// result is "failed" with no file deleted.
+// result is "failed" with no file deleted. One failed read after the error
+// does not change the result.
 func TestScheduledResetAfterADeleteError(t *testing.T) {
-	for _, deleted := range []bool{true, false} {
-		t.Run(fmt.Sprintf("deleted=%t", deleted), func(t *testing.T) {
+	for _, tc := range []struct{ deleted, failedRead bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		deleted := tc.deleted
+		t.Run(fmt.Sprintf("deleted=%t failedRead=%t", deleted, tc.failedRead), func(t *testing.T) {
 			reg := metrics.New("test")
 			e, logs := scheduleEnv(t, func(c *Config) { c.Metrics = reg })
 			name := e.stoppedVolume(hourlyRef("alice"))
@@ -1273,6 +1275,9 @@ func TestScheduledResetAfterADeleteError(t *testing.T) {
 				}
 				return true, nil, apierrors.NewServerTimeout(volumeResource.GroupResource(), "delete", 1)
 			})
+			if tc.failedRead {
+				e.failReadAfterDelete(name)
+			}
 			e.setClock(0, 31, 0)
 			e.reapAndSettle(e.m)
 			out := logs.String()

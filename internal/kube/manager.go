@@ -2984,9 +2984,9 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 			return false
 		}
 		if failed.IsZero() {
-			failed = time.Now()
+			failed = m.now()
 		}
-		if opt.item == nil && time.Since(failed) >= resetWait {
+		if opt.item == nil && m.now().Sub(failed) >= resetWait {
 			return false
 		}
 		// A nil channel never wakes the wait: a failed stop wakes all
@@ -3013,6 +3013,8 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 						return nil, hadPod, deadline, after(err)
 					}
 				}
+				// This pass had no error. A later error starts a new sequence.
+				failed = time.Time{}
 				if err := wait(wake); err != nil {
 					return nil, hadPod, deadline, after(err)
 				}
@@ -3129,15 +3131,27 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 // server with no deletion time, after a delete request of that volume that
 // gave an error. The API server can delete the volume and still give an
 // error, for example when the time for the reply ends. A read that gives an
-// error tells nothing, thus the function then also returns true: the next
-// run of the reaper finds the volume due again if it stays, and a person can
-// send the operation again.
+// error tells nothing, thus the function reads again each pollInterval until
+// one read is successful or ctx ends. At the end of ctx it returns true: the
+// next run of the reaper finds the volume due again if it stays, and a person
+// can send the operation again.
 func (m *Manager) volumeStays(ctx context.Context, name string, uid types.UID) bool {
-	v, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false
+	for {
+		v, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			return v.UID == uid && v.DeletionTimestamp == nil
+		}
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return true
+		case <-timer.C:
+		}
 	}
-	return err != nil || (v.UID == uid && v.DeletionTimestamp == nil)
 }
 
 // resetItem is one entry of the queue of scheduled resets.
