@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -799,4 +800,51 @@ func TestRestartKeepsThePodWhenNoStartIsPossible(t *testing.T) {
 		t.Fatalf("Restart at the limit = %v", err)
 	}
 	waitFor(t, "new pod after the restart", func() bool { p := e.m.pod(name); return p != nil && p.UID != uid })
+}
+
+// Kubernetes can make the pod and still give an error for the create
+// request, for example when the time for the reply ends. The start must then
+// continue: a pod with no Secret cannot start, and all requests wait for it.
+// If Kubernetes did not make the pod, the start leaves no object.
+func TestPodCreateWithALostReply(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			req := templateRef("kept", "alice")
+			name := req.Ref.Name()
+			e.client.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if stored {
+					pod := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+					pod.UID = "pod-1"
+					pod.CreationTimestamp = metav1.NewTime(e.clock.Now())
+					if err := e.client.Tracker().Create(podResource, pod, testNamespace); err != nil {
+						t.Error(err)
+					}
+				}
+				return true, nil, apierrors.NewTimeoutError("request did not complete", 1)
+			})
+			err := e.m.Start(context.Background(), req)
+			if !stored {
+				if err == nil {
+					t.Error("no error for a start with no pod")
+				}
+				if s, p, v := len(e.secrets()), len(e.networkPolicies()), len(e.volumes()); s != 0 || p != 1 || v != 0 {
+					t.Errorf("Secrets = %d, network policies = %d, volumes = %d, want 0, the policy of the namespace, and 0", s, p, v)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			waitFor(t, "pod in the cache", func() bool { return e.m.pod(name) != nil })
+			secrets := e.secrets()
+			if len(secrets) != 1 || len(secrets[0].OwnerReferences) != 1 || secrets[0].OwnerReferences[0].UID != "pod-1" {
+				t.Fatalf("Secrets = %+v, want one Secret with the pod as its owner", secrets)
+			}
+			if np := e.policyOf(req); len(np.OwnerReferences) != 1 || np.OwnerReferences[0].UID != "pod-1" {
+				t.Errorf("owners of the network policy = %v, want the pod", np.OwnerReferences)
+			}
+			e.acquire(req).Release()
+		})
+	}
 }

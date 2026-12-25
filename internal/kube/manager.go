@@ -1843,6 +1843,17 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 	policyUID = madePolicy.UID
 
 	pod, err := pods.Create(ctx, podSpec, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+		// Kubernetes can make the pod and still give an error, for example
+		// when the time for the reply ends. Without its Secret, that pod
+		// could not start, and all requests would wait for it. The label
+		// shows that it is the pod of this start.
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if p, readErr := pods.Get(c, name, metav1.GetOptions{}); readErr == nil && p.Labels[LabelStart] == secretName {
+			pod, err = p, nil
+		}
+		cancel()
+	}
 	if err != nil {
 		removeStartObjects()
 		if apierrors.IsAlreadyExists(err) {
