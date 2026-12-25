@@ -341,6 +341,7 @@ Thus the decision to stop a pod is also a record in Kubernetes, and each process
 - `podChanged` gets a new rule. The rule applies when an event shows a pod with this annotation, a pod with a deletion time, or the removal of a pod. The handler then calls `announceLocked` for the UID of that pod, with the reason of the annotation.
 - Thus a process gives the notice also for a stop that a different process decided. It gives the notice also for a stop that warren did not decide, for example a delete by a person or by Kubernetes.
 - After a gap in the pod watch, one update event can replace a pod with a new pod of the same name. The UID then changes, and no delete event comes. The handler does for the old pod what it does for the removal of a pod.
+- A pod can get a new address with the same UID, for example when its node starts again. The leases with the old address then get the notice. While the pod watch does not operate, warren reads the pod before each request (`isolation.md`, section 10). A read that shows that the pod is gone or has a new address also gives the notice.
 - `tryAcquire` gives no lease on a pod that has the annotation. The caller waits, as it does for a pod in deletion. The rule is in the first `switch` of `tryAcquire` and in its last hold of `m.mu`.
 - `startBy` handles a pod that has the annotation as it handles a pod in deletion. It does not return at its first test. It calls `waitGone` for the UID of the pod, and then it starts the sandbox.
 - `startBy` does not call `deletePod` for such a pod. The process that decided the stop sends the delete request. After a delete request that failed, the next run of the reaper sends it (section 3.7.6).
@@ -389,7 +390,7 @@ An idle pod has no lease in the process that decides the stop. Thus `announceLoc
 | `api_restart` | The terminal restarts: a management operation |
 | `template_deleted` (specification 06) | The terminal stops: a person deleted it |
 | `no_policy`, `network_changed` | The terminal stops: its configuration changed |
-| Each other reason: `volume_gone`, `public_address`, `failed`, `start_error`, `not_ready`, `bad_key`, `unreachable`, `no_network_policy`, `idle`, `other`. Also a pod with no annotation. | The terminal stops |
+| Each other reason: `volume_gone`, `public_address`, `failed`, `start_error`, `not_ready`, `bad_key`, `unreachable`, `no_network_policy`, `idle`, `other`. Also a pod with no annotation, and a pod with a new address (section 3.7.5). | The terminal stops |
 
 - The reason `api` is the reason of the stop, delete, and reset operations of the management API.
 - The restart operation gets the new reason `api_restart`: `Restart` gives that reason to `deletePod`. At this time it gives the reason `api`, and the text of `api` is not correct for a restart.

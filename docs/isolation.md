@@ -15,6 +15,7 @@ A sandbox runs code of a user or of a model. Warren treats that code as hostile.
 | Kubernetes API | A sandbox has no service account token. |
 | Key | Each pod has its own random API key in its own Secret. The key is valid for that pod only. |
 | Network, ingress | Only the pods of warren can connect to a sandbox, and only to the port of the server. |
+| Address | Warren sends a request only to the address of the pod of that user. If warren gets no changes of the pods from Kubernetes, it reads the pod before each request. There is one exception: the Kubernetes API does not answer (section 10). |
 | Network, egress | A sandbox can connect to public addresses, or to nothing. It cannot connect to the cluster. |
 | Proof | Warren tests at its start, and each hour, that the cluster applies network policies. It does the test one time for each runtime class in use. It starts no sandbox of a class that has no proof (section 4). |
 
@@ -648,7 +649,7 @@ Warren stops a pod in these conditions, in addition to the conditions of [polici
 |---|---|
 | `network_changed` | The policy file removed a network permission of the sandbox. Section 7.1 gives the changes that remove a permission. A network plugin can let an open connection continue, thus only a stop closes it. |
 | `no_policy` | The policy of the sandbox is not in the file, or it has a different scope. This includes a pod of a file policy whose ID only a user template has, and a pod of a user template whose ID a file policy has ([templates.md](templates.md), sections 8.4 and 8.5). An open connection does not prevent the stop. It gets the notice of section 7.2. |
-| `unreachable` | The pod is ready, and the key check of warren fails for more than 60 seconds. In the key check, warren sends one request with the key of the pod to the pod. Warren makes the check only when a request needs the sandbox. It makes the check at the first use of the pod, and again after a restart of warren or of the container. A time of more than 60 seconds with no check starts the count again. A refused key is not such a failure: warren stops that pod immediately with the reason `bad_key`. A failed read of the Secret with the key is also not such a failure, because warren cannot make the check. The pod stays, its requests wait and then get the status 503, and warren writes a warning, with a maximum of one each minute for each sandbox. After a successful check, warren makes no new check, and a connection that fails does not stop the pod. An HTTP request then gets the status 502 or 504. Each such request is a use of the sandbox, thus the idle time starts only when the requests stop. |
+| `unreachable` | The pod is ready, and the key check of warren fails for more than 60 seconds. In the key check, warren sends one request with the key of the pod to the pod. Warren makes the check only when a request needs the sandbox. It makes the check at the first use of the pod, and again after a restart of warren or of the container. A time of more than 60 seconds with no check starts the count again. A refused key is not such a failure: warren stops that pod immediately with the reason `bad_key`. A failed read of the Secret with the key is also not such a failure, because warren cannot make the check. The pod stays, its requests wait and then get the status 503, and warren writes a warning, with a maximum of one each minute for each sandbox. A pod that goes away or gets a new address during the check is also not such a failure (section 10). After a successful check, warren makes no new check, and a connection that fails does not stop the pod. An HTTP request then gets the status 502 or 504. Each such request is a use of the sandbox, thus the idle time starts only when the requests stop. |
 | `start_error` | The container cannot start, for example because the command is not in the image. The log has the message of Kubernetes. Warren stops the pod when the condition stays for 2 minutes. An image that Kubernetes cannot pull is not such a condition: warren writes the message, and the 2 minutes start at the first cause that is such a condition. |
 | `public_address` | An address of the pod is not in a blocked network. |
 | `no_network_policy` | A version of warren before the network policies started the pod. Warren uses this reason only in the conditions of section 8. |
@@ -708,7 +709,7 @@ An idle pod has no open connection in the warren process that stops it.
 | `api_restart` | The terminal restarts: a management operation |
 | `no_policy`, `network_changed` | The terminal stops: its configuration changed |
 | `template_deleted` | The terminal stops: a person deleted it |
-| Each other reason. Also a pod that a person or Kubernetes deleted. | The terminal stops |
+| Each other reason. Also a pod that a person or Kubernetes deleted, and a pod that got a new address (section 10). | The terminal stops |
 
 The texts have no data of a user and no name of a Kubernetes object.
 
@@ -721,6 +722,7 @@ A sandbox cannot write the annotation, because its pod has no credential for Kub
 Limit for a connection of a different warren process: the process that decides the stop does not wait for that connection.
 If the sandbox closes the connection with a close code before the pod cache of the other process shows the stop, the client gets the code of the sandbox.
 If the connection to the sandbox breaks, the other process waits 1 second for its pod cache. After that second, the client gets the code 1011.
+While its pod watch does not operate (section 10), the other process sees the stop later.
 
 The code and the text are information for the user. They are not proof that warren decided a stop.
 Warren passes a close code and a text of a sandbox to the client. Thus a sandbox can also send the code 1012 with each text.
@@ -815,3 +817,59 @@ Optional permission in the namespace of warren, to let warren examine its own po
 | Resource | Verbs |
 |---|---|
 | `pods` | `get` |
+
+## 10. The address of a sandbox
+
+When a pod is gone, Kubernetes can give its address to a different pod. A request to the old address then goes to the sandbox of a different user.
+That sandbox gets the request, the content of the files, and the key of the pod. It can also send a false reply.
+Thus warren must know that the address still belongs to the pod of the user.
+
+Warren has a cache of the pods. The Kubernetes API sends each change of a pod to warren. This is the pod watch.
+While the pod watch operates, the cache is correct. Warren then uses the address in the cache.
+
+The pod watch can stop:
+
+| Condition | Time until warren knows it |
+|---|---|
+| The connection closes, or the Kubernetes API ends the pod watch. | None |
+| The connection is lost, and warren gets no sign of it. An example is a node or a network device that stops. | Approximately 45 seconds with HTTP/2, which is usual. The maximum is 75 seconds. |
+| An instance of the Kubernetes API loses its database, and it keeps the pod watch open with no changes. | Warren does not find this condition. |
+
+Warren then starts a new pod watch. The Kubernetes API first sends the changes that warren did not get. Thus warren uses its cache again 2 seconds after the start of the new pod watch.
+Each pod watch also has a normal end after 5 to 10 minutes. The same 2 seconds then apply.
+
+### 10.1 Requests while the pod watch does not operate
+
+Before each request, warren reads the pod from the Kubernetes API. The result depends on the reply:
+
+| Reply | Result |
+|---|---|
+| The pod is ready. | The request goes to the address in the reply. If the container started again, warren first examines the key of the pod. |
+| The pod is gone, is not ready, or is in deletion. Or a different pod has its name. | The request waits. Warren does not stop the pod and does not start a new pod because of this reply. |
+| The Kubernetes API refuses the read, for example with the status 401 or 403. | The request waits. Warren writes a warning. |
+| The Kubernetes API does not answer. | Warren uses the last known address, and writes a warning. |
+
+- A request that waits operates as a request that waits for the start of its sandbox. At the end of its time, it gets the status 503 or the close code 1013.
+- These results are "does not answer": no connection, no reply in 2 seconds, the status 429, and each status of 500 or more. A reply that is not from the Kubernetes API is also such a result, for example a page of a proxy.
+- The requests to one sandbox share one read. The reply counts for 1 second.
+- After a read with no answer, no request waits for a read for 5 seconds. In that time, warren does a maximum of one read each second to find the end of the outage. Thus the first request in an outage can have a delay of 2 seconds. The same applies to the first request after 5 seconds with no request. All other requests have no delay.
+- Warren uses the last known address only for a pod whose key it examined before. If not, warren would send the key to an address that nothing confirms. Thus after a restart of warren or of the container, a request waits until the Kubernetes API answers.
+- The last known address can come from the last reply. If that reply showed that the pod is gone, the request waits.
+- An open connection stays open. But a reply or the pod watch can show that the pod is gone or has a new address. The connection then gets the notice of section 7.2. A pod gets a new address when its node starts again.
+- Warren stays ready. The readiness address (section 4.4) does not show this condition.
+
+The rule for an API that does not answer is a decision of the owner of the project ([protocol.md](protocol.md), section 9.5, decision 8). An outage of the Kubernetes API thus does not stop the terminals.
+The risk that stays is in [threat-model.md](threat-model.md), section 4.3.
+
+### 10.2 The log records
+
+Warren writes each of the two last warnings a maximum of one time each minute, for all sandboxes together.
+
+| Start of the message | Condition | What to do |
+|---|---|---|
+| `the pod watch does not operate` | The pod watch does not operate for more than 1 minute. | Examine the Kubernetes API and the connection of warren to it. |
+| `the pod watch operates again` | The condition of the first row ended. The field `duration` gives its time. | Nothing |
+| `the Kubernetes API refuses to show the pod of a sandbox` | The Kubernetes API refuses the read. The field `error` gives the cause. | Examine the Role, the RoleBinding, and the service account of warren. Warren needs the verbs `get`, `list`, and `watch` for `pods` ([policies.md](policies.md), section 12). |
+| `the Kubernetes API does not answer` | Warren uses the last known address of a sandbox. | Examine the Kubernetes API. |
+
+Do not remove the permissions for `pods` while warren operates. The open pod watch continues for a maximum of 10 minutes. After that, each request to a sandbox waits until warren has the permissions again.
