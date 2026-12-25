@@ -280,7 +280,8 @@ User templates ([templates.md](templates.md)): the policy key `templates.enabled
 - With the value `policies`, the chart reads the switch. It adds the permission for `configmaps` to the Role of the sandbox namespace, and the pod annotation `warren.coderpunch.io/user-templates` gets the value of the switch. Thus `helm upgrade` with a changed switch makes a new warren pod (section 6.1).
 - With `existingPolicyConfigMap`, the chart cannot read the file. Set the value `templates.rbac: true` when the file has `templates.enabled: true`. The pod annotation then follows `templates.rbac`.
 - With `existingPolicyConfigMap`, a change of the switch in your ConfigMap alone does not make a new pod. Start warren again after the change: `kubectl -n warren-system rollout restart deploy/warren`.
-- `templates.rbac: false` removes the permission also when the value `policies` turns the function on. Warren then does not start.
+- With the value `policies` and `templates.enabled: true` in it, `templates.rbac: false` is an error: Helm stops with a message and changes nothing.
+- With `existingPolicyConfigMap`, `templates.rbac: false` gives no permission. Warren then does not start when the file turns the function on.
 
 ### 5.4 Image reference
 
