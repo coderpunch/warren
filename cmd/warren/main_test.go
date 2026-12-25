@@ -9,6 +9,8 @@ import (
 	"flag"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coderpunch/warren/internal/api"
+	"github.com/coderpunch/warren/internal/auth"
 	"github.com/coderpunch/warren/internal/policy"
+	"github.com/coderpunch/warren/internal/server"
 	"github.com/coderpunch/warren/internal/template"
 )
 
@@ -174,6 +179,42 @@ func TestWatchPoliciesReplacesTheSet(t *testing.T) {
 	// A corrected file comes into use.
 	write("policies:\n  - {id: c, name: C, scope: user}\n")
 	eventually("the corrected file", func() bool { return has("c") && !has("a") })
+}
+
+// The key file changes after warren loaded the keys and before watchKeys
+// starts. The new key comes into use, and the removed key goes away.
+func TestWatchKeysFindsAChangeBeforeItsStart(t *testing.T) {
+	old := reloadInterval
+	reloadInterval = 10 * time.Millisecond
+	defer func() { reloadInterval = old }()
+
+	keyA, keyB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	path := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(path, []byte(keyA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := auth.LoadKeyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(keyB+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchKeys(ctx, path, keys, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !keys.Match(keyB) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !keys.Match(keyB) || keys.Match(keyA) {
+		t.Errorf("new key accepted = %v, removed key accepted = %v, want true and false", keys.Match(keyB), keys.Match(keyA))
+	}
 }
 
 // The host name of a pod with hostNetwork is the name of its node, and
@@ -408,6 +449,48 @@ func TestDrainResets(t *testing.T) {
 	}
 	if resetDrainWait != 45*time.Second {
 		t.Errorf("resetDrainWait = %s, want 45s", resetDrainWait)
+	}
+}
+
+// Requests that warren cuts at its stop: each request has its audit record
+// when stopRequests returns. The process then ends.
+func TestStopRequestsWaitsForTheAuditRecords(t *testing.T) {
+	const requests = 20
+	key := strings.Repeat("a", 64)
+	keys, err := auth.NewKeys([]string{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &syncBuffer{}
+	logger := slog.New(slog.NewJSONHandler(out, nil))
+	started := make(chan struct{}, requests)
+	handler := &server.Server{Keys: keys, Logger: logger, API: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+		// A handler needs some time after the end of its connection.
+		time.Sleep(100 * time.Millisecond)
+	})}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	var clients sync.WaitGroup
+	defer clients.Wait()
+	for range requests {
+		clients.Go(func() {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+api.Prefix+"templates", nil)
+			req.Header.Set("Authorization", "Bearer "+key)
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		})
+	}
+	for range requests {
+		<-started
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	stopRequests(ctx, srv.Config, handler, logger)
+	if n := len(records(t, strings.NewReader(out.String()), "access")); n != requests {
+		t.Errorf("audit records after the stop = %d, want %d", n, requests)
 	}
 }
 

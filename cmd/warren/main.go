@@ -96,8 +96,13 @@ func printVersion(w io.Writer) {
 
 // resetDrainWait is the maximum wait for the scheduled resets after a stop
 // signal: the 40 seconds of kube.Config.ResetVolumeWait and 5 seconds for
-// the records. The grace period of the warren pod includes it.
+// the records. The test of the network plugin deletes its objects in the
+// same time. The grace period of the warren pod includes this wait.
 const resetDrainWait = 45 * time.Second
+
+// recordWait is the maximum wait for the audit records of the requests that
+// warren cut at its stop.
+const recordWait = 2 * time.Second
 
 // defaultImage is the image variant of Open Terminal that needs no root
 // privilege (docs/open-terminal-api.md, section 8.5).
@@ -470,12 +475,22 @@ var reloadInterval = 30 * time.Second
 
 // watchKeys reads the key file again when its content changes. Thus an
 // administrator can replace the connection key with no restart.
+//
+// Warren loaded the keys some time before the start of this function. Thus
+// the function first puts the keys of its first read into use: a change
+// between the two reads is not lost.
 func watchKeys(ctx context.Context, path string, keys *auth.Keys, logger *slog.Logger) {
 	digest := func() ([sha256.Size]byte, []string, error) {
 		list, err := auth.ReadKeyFile(path)
 		return sha256.Sum256([]byte(strings.Join(list, "\n"))), list, err
 	}
-	last, _, _ := digest()
+	last, list, err := digest()
+	if err == nil {
+		err = keys.Replace(list)
+	}
+	if err != nil {
+		logger.Warn("cannot use the key file. The current keys stay.", "error", err.Error())
+	}
 	ticker := time.NewTicker(reloadInterval)
 	defer ticker.Stop()
 	for {
@@ -844,15 +859,16 @@ func run(args []string) error {
 		MaxLifetime:  c.maxLifetime,
 		Logger:       logger,
 	}
+	handler := &server.Server{
+		Keys:    keys,
+		API:     management,
+		Proxy:   px,
+		Logger:  logger,
+		Metrics: metric,
+	}
 	main := &http.Server{
-		Addr: c.listen,
-		Handler: &server.Server{
-			Keys:    keys,
-			API:     management,
-			Proxy:   px,
-			Logger:  logger,
-			Metrics: metric,
-		},
+		Addr:    c.listen,
+		Handler: handler,
 		// No read or write timeout: uploads, downloads, long requests, and
 		// WebSockets have no time limit. The header timeout stops slow
 		// clients that send no request.
@@ -940,7 +956,8 @@ func run(args []string) error {
 	stop()
 	// The scheduled resets stop now. A reset that deleted a volume makes
 	// the new volume in this time. Without the wait, the sandbox would not
-	// be in the instance list.
+	// be in the instance list. The test of the network plugin also stops
+	// now, and deletes its pod and its network policy in this time.
 	var drained <-chan struct{}
 	if manager != nil {
 		drained = drainResets(manager, resetDrainWait, logger)
@@ -958,17 +975,28 @@ func run(args []string) error {
 	if err := px.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("some WebSockets did not close in time")
 	}
-	if err := main.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("some requests did not complete in time")
-		_ = main.Close()
-	}
+	stopRequests(shutdownCtx, main, handler, logger)
 	if drained != nil {
 		<-drained
 	}
 	return nil
 }
 
-// drainer stops the scheduled resets. *kube.Manager is a drainer.
+// stopRequests waits for the open requests until ctx ends. It then closes the
+// connections of the requests that stay, and waits for their audit records.
+func stopRequests(ctx context.Context, srv *http.Server, handler *server.Server, logger *slog.Logger) {
+	if err := srv.Shutdown(ctx); err == nil {
+		return
+	}
+	logger.Warn("some requests did not complete in time")
+	_ = srv.Close()
+	if !handler.Wait(recordWait) {
+		logger.Warn("some audit records of open requests are not complete")
+	}
+}
+
+// drainer stops the scheduled resets and the test of the network plugin.
+// *kube.Manager is a drainer.
 type drainer interface {
 	Drain(ctx context.Context) error
 }

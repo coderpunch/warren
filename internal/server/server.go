@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coderpunch/warren/internal/api"
@@ -27,6 +28,25 @@ type Server struct {
 	Logger *slog.Logger
 	// Metrics can be nil.
 	Metrics *metrics.Metrics
+
+	// active is the number of requests whose handler did not return.
+	active atomic.Int64
+}
+
+// waitInterval is the time between two looks of Wait at the active requests.
+const waitInterval = 5 * time.Millisecond
+
+// Wait waits until the handler of each request returned, for a maximum of
+// limit. The audit record of each request is then written. It reports
+// whether all handlers returned. Call it after http.Server.Close, which
+// closes the connections and does not wait for the handlers.
+func (s *Server) Wait(limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); s.active.Load() > 0; time.Sleep(waitInterval) {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+	}
+	return true
 }
 
 // refusalWriteTimeout is the maximum time to send a refusal to a client
@@ -34,6 +54,9 @@ type Server struct {
 const refusalWriteTimeout = 10 * time.Second
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.active.Add(1)
+	// This call is the last one: the audit record comes before it.
+	defer s.active.Add(-1)
 	start := time.Now()
 	info := &httpx.Info{RequestID: httpx.NewRequestID()}
 	r = r.WithContext(httpx.WithInfo(r.Context(), info))

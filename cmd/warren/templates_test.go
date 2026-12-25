@@ -99,6 +99,8 @@ func TestTemplateSwitchAtANewRead(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+		// Some more reads of the file with no change write no record.
+		time.Sleep(10 * reloadInterval)
 		cancel()
 		<-done
 		if _, ok := store.Get("b"); !ok {

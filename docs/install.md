@@ -264,6 +264,7 @@ Helm reads the value and writes it again. Thus the file that warren reads is not
 - A line number in an error of warren is a line of the key `policies.yaml` of the ConfigMap. It is not a line of your values file.
 - Helm writes the keys of each object in the sequence of the alphabet.
 - Helm reads anchors and aliases before warren gets the file. Helm can also accept a key that occurs two times. Warren then cannot refuse these items, although [policies.md](policies.md), section 3, does not permit them.
+- Helm reads a name such as `Y`, `N`, `YES`, `NO`, `ON`, or `OFF` with no quotation marks as true or false. For such a name in an `env`, `nodeSelector`, `podLabels`, or `networkProfiles` map, Helm stops with a message. Put the name in quotation marks, for example `"N": "8"`.
 
 For the strict rules of [policies.md](policies.md), section 3, put the policy file in a ConfigMap of your own, with the key `policies.yaml`. Give its name in `existingPolicyConfigMap`.
 The chart then makes no ConfigMap and does not use the value `policies`.
@@ -279,7 +280,8 @@ User templates ([templates.md](templates.md)): the policy key `templates.enabled
 - With the value `policies`, the chart reads the switch. It adds the permission for `configmaps` to the Role of the sandbox namespace, and the pod annotation `warren.coderpunch.io/user-templates` gets the value of the switch. Thus `helm upgrade` with a changed switch makes a new warren pod (section 6.1).
 - With `existingPolicyConfigMap`, the chart cannot read the file. Set the value `templates.rbac: true` when the file has `templates.enabled: true`. The pod annotation then follows `templates.rbac`.
 - With `existingPolicyConfigMap`, a change of the switch in your ConfigMap alone does not make a new pod. Start warren again after the change: `kubectl -n warren-system rollout restart deploy/warren`.
-- `templates.rbac: false` removes the permission also when the value `policies` turns the function on. Warren then does not start.
+- With the value `policies` and `templates.enabled: true` in it, `templates.rbac: false` is an error: Helm stops with a message and changes nothing.
+- With `existingPolicyConfigMap`, `templates.rbac: false` gives no permission. Warren then does not start when the file turns the function on.
 
 ### 5.4 Image reference
 
@@ -317,12 +319,13 @@ An item of `extraEnv` must not have the name of a variable that the chart writes
 ### 5.6 Stop of the pod
 
 The grace period of the warren pod is 60 seconds. After the stop signal, warren serves for the shutdown delay (5 seconds).
-Then it closes its WebSockets with the code 1012, and waits a maximum of 15 seconds for open requests.
+Then it closes its WebSockets with the code 1012, and waits a maximum of 15 seconds for open requests. It then closes the connections of the requests that stay, and waits a maximum of 2 seconds for their audit records.
 In the same time, warren stops the scheduled resets that did not delete a volume, and waits a maximum of 45 seconds for each scheduled reset that deleted a volume ([policies.md](policies.md), section 4.3.5). Thus warren stops a maximum of 45 seconds after the signal.
+A test of the network plugin that is in progress stops at the signal. In the same 45 seconds, warren deletes the pod and the network policy of the test.
 After the grace period, Kubernetes stops the process with no warning.
 
-The chart has no value for `--shutdown-delay`. Do not set a shutdown delay of more than 30 seconds with `extraArgs`.
-With a longer delay, the close of the WebSockets can end after the grace period.
+The chart has no value for `--shutdown-delay`. Do not set a shutdown delay of more than 28 seconds with `extraArgs`.
+With a longer delay, the close of the connections can end after the grace period.
 
 ### 5.7 Sandbox namespace
 
@@ -427,7 +430,10 @@ Do these steps:
 
    ```bash
    kubectl -n warren-sandboxes delete pod -l app.kubernetes.io/managed-by=warren
+   kubectl -n warren-sandboxes delete pod -l warren.coderpunch.io/canary=true
    ```
+
+   The second command deletes a pod of the test of the network plugin. Such a pod can stay when warren stopped during the test, also after a usual stop.
 
 3. Delete the ConfigMaps of the user templates, if you do not keep the sandbox namespace for a later installation. A delete of the ConfigMaps removes the user templates:
 

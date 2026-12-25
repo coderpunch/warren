@@ -201,7 +201,7 @@ After `helm uninstall`, these objects stay:
 The chart deletes none of these objects. The removal procedure of the installation document has these steps (section 8.1):
 
 1. Run `helm uninstall`.
-2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away.
+2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away. The same command with the label `warren.coderpunch.io/canary=true` deletes a pod of the network test that stayed. Warren tries to delete this pod at a stop. The pod can stay when the stop comes during the create request, when `helm uninstall` removes the Role before the delete request, or when the process stops with no warning.
 3. Delete the ConfigMaps of the user templates, if the namespace does not stay for a later installation: `kubectl -n <sandbox namespace> delete configmap -l warren.coderpunch.io/kind=template`.
 4. Keep the namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
 
@@ -256,6 +256,7 @@ Helm reads the value `policies` and writes it again. Thus the file that warren r
 - Helm reads anchors and aliases before warren gets the file. Helm can also accept a key that occurs two times.
 - Thus warren cannot refuse these items, although `policies.md`, section 3, does not permit them in a file.
 - A text value stays a text, and a number stays a number. Case RT13 of section 7.2 proves this.
+- Helm reads a name such as `Y`, `N`, `YES`, `NO`, `ON`, or `OFF` with no quotation marks as true or false, and writes the name `"true"` or `"false"`. Warren cannot find this change. Two such names can also become one name, and one item then replaces the other. Thus the chart fails when a map whose names the administrator selects has one of these two names. These maps are `env`, `nodeSelector`, and `podLabels` in `defaults`, in a policy, in `templates.base`, and in a network profile, and the map `templates.networkProfiles`. The message tells the administrator to put the name in quotation marks or to use `existingPolicyConfigMap`. Case RT13 proves this also.
 - An administrator who needs the strict rules of `policies.md`, section 3, for the text that the administrator writes uses `existingPolicyConfigMap`.
 
 A file that is not valid, and a file that is not complete:
@@ -366,14 +367,15 @@ Stop of the pod. After the stop signal, the time of warren has these parts (`cmd
 |---|---|---|
 | Shutdown delay. Warren continues to serve, and `/readyz` gives the status 503. | The signal | 5 seconds (`--shutdown-delay`) |
 | Close of the WebSockets with the code 1012, and the wait for open requests. | The end of the shutdown delay | 15 seconds |
-| The wait for the scheduled resets in progress (specification 05, section 4.3.5). From the signal, the reset workers take no new item. | The signal | 45 seconds |
+| The wait for the audit records of the requests that warren cut, because they did not end in the 15 seconds. | The end of the 15 seconds | 2 seconds |
+| The wait for the scheduled resets in progress (specification 05, section 4.3.5). From the signal, the reset workers take no new item. In the same time, the test of the network plugin stops and deletes its pod and its network policy. | The signal | 45 seconds |
 
 - The parts use the same time. Thus warren stops 45 seconds after the signal, or before.
 - The value 60 keeps 15 seconds for a slow node. After the grace period, Kubernetes stops the process with no warning.
 - A process that stops with no warning during a reset gives the result of `policies.md`, section 10: the result of a delete. Specification 05 states this in its requirements.
 - The rule for the value is: the longest maximum time of the table, measured from the signal, plus 15 seconds. Specification 05 uses the maximum of 45 seconds for its wait.
 - The chart has no value for `--shutdown-delay`. An administrator can set the flag with `extraArgs`.
-- A shutdown delay of more than 30 seconds does not agree with the grace period. The close of the WebSockets then ends later than 45 seconds after the signal, and Kubernetes can stop the process first.
+- A shutdown delay of more than 28 seconds does not agree with the grace period. The close of the connections then ends later than 45 seconds after the signal, and Kubernetes can stop the process first.
 - The installation document gives this limit.
 - Open item O8 applies.
 
@@ -708,7 +710,7 @@ The implementation puts this procedure in `CONTRIBUTING.md`, in a new section "R
 |---|---|---|
 | `helm lint` with the file `test/chart/values/minimal.yaml` | `ci.yml`, job `chart` | The chart has no syntax error. |
 | `helm template` with the minimum values and with two files that together set each value, then a schema check of the result | `ci.yml`, job `chart`. Section 7.2, cases RT2 and RT3. | Each object is a valid Kubernetes object. |
-| Render tests | `ci.yml`, job `chart`. Section 7.2. | The chart fails for each condition of sections 4.3, 4.5, 4.6, 4.7, and 4.9. The default values alone fail. The objects have the content of section 4. |
+| Render tests | `ci.yml`, job `chart`. Section 7.2. | The chart fails for each condition of sections 4.3, 4.4, 4.5, 4.6, 4.7, and 4.9. The default values alone fail. The objects have the content of section 4. |
 | Cluster checks | `test/cluster/run.sh`. Section 7.3. | The script installs warren with the chart and the file `test/cluster/values.yaml`. The file `manifests.yaml` goes away. All checks pass. |
 | Network policy check | `test/cluster/chart.py`. Section 7.4. | With the network policy of warren, only the selected pods can connect to the ports 8080 and 9090. The probes of the kubelet pass. |
 | Upgrade check | `test/cluster/chart.py`. Section 7.4. | A `helm upgrade` with a new policy keeps an open terminal open, and the new policy is in the template list. |
@@ -774,7 +776,7 @@ The `extraVolumes` item of `full-a.yaml` is a ConfigMap volume for the flag `--o
 | RT10 | `minimal.yaml`. Then `full-a.yaml`. | The Role `warren` has exactly the permissions of `kube.RequiredPermissions(false)` (section 4.1). The Role `warren-self` has only `get` on `pods`. The Deployment has the settings of the table of section 4.6: the strategy, the two times, the three probes with their numbers, the security context, the variables, and the mount paths. No mount has `subPath`. With `full-a.yaml`, the pod has the volume and the mount of `extraVolumes`, and the TLS variables. |
 | RT11 | Two renders with different `policies`. | The pod template is the same in the two renders. This shows that no checksum annotation exists (section 4.4). |
 | RT12 | The six rows of the table of section 4.9. The work of specification 06 adds this case. | The Role rule, the annotation, and the failure are as the table says. A change of the switch changes the pod template. A change of a different key of `policies` does not. A key `warren.coderpunch.io/user-templates` in `podAnnotations` does not change the annotation, and the other keys of `podAnnotations` stay. |
-| RT13 | `policies` with the keys `defaults` and `policies`, two policies, the text value `"007"` in a variable of `env`, and the number `1000000` for `runAsUser`. | The test reads the key `policies.yaml` of the ConfigMap as YAML. The result is equal to the value. The text stays a text. The number has no exponent. `policy.Parse` accepts the content of the key. |
+| RT13 | `policies` with the keys `defaults` and `policies`, two policies, the text value `"007"` in a variable of `env`, and the number `1000000` for `runAsUser`. Then names such as `N`, `Y`, `on`, and `off` in the maps of section 4.4, with and without quotation marks. | The test reads the key `policies.yaml` of the ConfigMap as YAML. The result is equal to the value. The text stays a text. The number has no exponent. `policy.Parse` accepts the content of the key. Helm fails for the names with no quotation marks, and the names in quotation marks stay. |
 | RT14 | `extraArgs` with `--log-level=debug` and the value `logLevel: info`. | The container has the argument, and the variable `WARREN_LOG_LEVEL` has the value `info`. The chart does not remove the variable (section 4.6). |
 | RT15 | The release name `1234` in the namespace `5678`, with the text values `sandboxNamespace.name: "null"`, `connectionKey.existingSecret.name: "0x10"`, `tls.existingSecret: "123"`, `existingPolicyConfigMap: "true"`, and `priorityClassName: "1e3"`, and the two `metrics` switches. This case does not use the release name `warren`. | The schema check passes. Each name, each namespace, and the label `app.kubernetes.io/instance` have the text of the values. The Role and the RoleBinding of the sandbox namespace are in the namespace `null`, not in the release namespace (section 4.1). |
 
@@ -957,7 +959,7 @@ The document also gives these rules of the chart:
 - A policy file that is not valid stops warren at the next start of the pod (section 4.4).
 - The rule for `image.tag` and `image.digest` (section 4.2, "Image reference").
 - The priority of `extraArgs`, and the names that `extraEnv` must not have (section 4.6).
-- A shutdown delay of more than 30 seconds is not permitted with the chart (section 4.6).
+- A shutdown delay of more than 28 seconds is not permitted with the chart (section 4.6).
 - Do not change `sandboxNamespace.name` of a release that has volumes (section 4.3).
 - The annotation that keeps the sandbox namespace is an instruction for Helm only (section 4.3).
 - The network policy of warren does not stop a connection from the node of the warren pod (section 4.7).

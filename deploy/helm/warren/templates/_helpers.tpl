@@ -194,6 +194,55 @@ true
 {{- end }}
 
 {{/*
+Fail when a map of the policy file has the name "true" or "false". Helm
+reads a name such as Y, N, on, or no with no quotation marks as a boolean
+value, and warren would get a different name. "map" is the map, "key" and
+"place" tell where it is in the message, and "kind" is what a name of the
+map is.
+*/}}
+{{- define "warren.validateNames" -}}
+{{- if kindIs "map" .map -}}
+{{- $top := . -}}
+{{- range $name := list "false" "true" -}}
+{{- if hasKey $top.map $name -}}
+{{- fail (printf "The %s map of %s has a %s with the name %q. Helm reads a name such as Y, N, YES, NO, ON, or OFF with no quotation marks as true or false. Put the name in quotation marks, or use existingPolicyConfigMap." $top.key $top.place $top.kind $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+warren.validateNames for each podLabels map of a "network" setting. "place"
+is the place of the setting in the message.
+*/}}
+{{- define "warren.validateNetwork" -}}
+{{- if kindIs "map" .network -}}
+{{- $place := .place -}}
+{{- $allow := index .network "allow" -}}
+{{- if kindIs "slice" $allow -}}
+{{- range $allow -}}
+{{- if kindIs "map" . -}}
+{{- include "warren.validateNames" (dict "key" "podLabels" "place" $place "kind" "label" "map" (index . "podLabels")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+warren.validateNames for each map of a policy, of "defaults", or of
+"templates.base" whose names the administrator selects. "place" is the place
+of the policy in the message.
+*/}}
+{{- define "warren.validatePolicy" -}}
+{{- if kindIs "map" .policy -}}
+{{- include "warren.validateNames" (dict "key" "env" "place" .place "kind" "variable" "map" (index .policy "env")) -}}
+{{- include "warren.validateNames" (dict "key" "nodeSelector" "place" .place "kind" "label" "map" (index .policy "nodeSelector")) -}}
+{{- include "warren.validateNetwork" (dict "place" .place "network" (index .policy "network")) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 All fail conditions of the chart, in a fixed sequence. Thus each render with
 the same values fails with the same message. The Deployment template
 includes this template. The conditions are "fail" calls, and not rules of
@@ -218,6 +267,28 @@ the schema, because the flag --skip-schema-validation turns the schema off.
 {{- $rbac := (.Values.templates | default dict).rbac }}
 {{- if and (not .Values.existingPolicyConfigMap) (eq (include "warren.userTemplates" .) "true") (kindIs "bool" $rbac) (not $rbac) }}
 {{- fail "policies has templates.enabled: true, and templates.rbac is false. Warren needs the permission for the ConfigMaps of the user templates, and it does not start without it. Set templates.rbac to true or null, or remove templates.enabled from policies." }}
+{{- end }}
+{{- if and (not .Values.existingPolicyConfigMap) (kindIs "map" .Values.policies) }}
+{{- include "warren.validatePolicy" (dict "place" "policies.defaults" "policy" (index .Values.policies "defaults")) }}
+{{- $items := index .Values.policies "policies" }}
+{{- if kindIs "slice" $items }}
+{{- range $items }}
+{{- if kindIs "map" . }}
+{{- include "warren.validatePolicy" (dict "place" (printf "the policy %v" (index . "id")) "policy" .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $templates := index .Values.policies "templates" }}
+{{- if kindIs "map" $templates }}
+{{- include "warren.validatePolicy" (dict "place" "policies.templates.base" "policy" (index $templates "base")) }}
+{{- $profiles := index $templates "networkProfiles" }}
+{{- include "warren.validateNames" (dict "key" "networkProfiles" "place" "policies.templates" "kind" "profile" "map" $profiles) }}
+{{- if kindIs "map" $profiles }}
+{{- range $name, $profile := $profiles }}
+{{- include "warren.validateNetwork" (dict "place" (printf "the network profile %s" $name) "network" $profile) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- if not (and (include "warren.hasEntry" .Values.openWebUI.namespaceSelector) (include "warren.hasEntry" .Values.openWebUI.podSelector)) }}

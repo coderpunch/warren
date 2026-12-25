@@ -318,6 +318,10 @@ type Manager struct {
 	dueReported       map[string]int
 	// draining is true after the call of Drain. m.mu protects it.
 	draining bool
+	// stopTests ends the tests of the network plugin, and tests closes at
+	// their end. Run sets the two. m.mu protects them.
+	stopTests context.CancelFunc
+	tests     chan struct{}
 	// resetsDue is the number of sandboxes that the last run of the reaper
 	// found due for a scheduled reset.
 	resetsDue atomic.Int64
@@ -517,11 +521,20 @@ func (m *Manager) Run(ctx context.Context) error {
 	// namespace and of the pods that exist.
 	m.Reap(ctx)
 	// The test has its own goroutine. One test can wait some minutes for its
-	// pod, and the reaper must not wait for it.
+	// pod, and the reaper must not wait for it. Drain ends the tests before
+	// the end of ctx.
+	testCtx, stopTests := context.WithCancel(ctx)
+	defer stopTests()
 	tests := make(chan struct{})
+	m.mu.Lock()
+	m.stopTests, m.tests = stopTests, tests
+	if m.draining {
+		stopTests()
+	}
+	m.mu.Unlock()
 	go func() {
 		defer close(tests)
-		m.runEnforcementTests(ctx)
+		m.runEnforcementTests(testCtx)
 	}()
 	defer func() { <-tests }()
 
@@ -2380,14 +2393,21 @@ func (m *Manager) stopping(pod *corev1.Pod) bool {
 	return st != nil && st.deleting == pod.UID
 }
 
+// stopEventWait is the maximum time for which a stop operation waits, after
+// its delete request, until the cache shows the stop.
+const stopEventWait = 2 * time.Second
+
 // stopFor stops a pod for an operation of the management API. A different
 // caller can have the stop of the pod: the reaper, a request, or a second
 // operation. stopFor then waits for that stop. If that stop ends with no
 // delete request, the next look stops the pod. With gone, stopFor returns
-// when the pod is gone. Else it returns after its own delete request, or
-// when the pod has a deletion time.
+// when the pod is gone. Else it returns when the cache shows the pod with a
+// deletion time or shows that it is gone, thus the status after the stop is
+// correct. After its own delete request, the stop is successful, and it waits
+// a maximum of stopEventWait for the cache.
 func (m *Manager) stopFor(ctx context.Context, pod *corev1.Pod, reason string, gone bool) error {
 	sent := false
+	var limit time.Time
 	for {
 		wake := m.waiter()
 		cur := m.pod(pod.Name)
@@ -2399,14 +2419,24 @@ func (m *Manager) stopFor(ctx context.Context, pod *corev1.Pod, reason string, g
 			if sent, err = m.stopPod(ctx, cur, reason, false); err != nil {
 				return fmt.Errorf("stop sandbox: %w", err)
 			}
+			limit = time.Now().Add(stopEventWait)
 		}
-		if !gone && (sent || cur.DeletionTimestamp != nil) {
-			return nil
+		wait := pollInterval
+		if !gone {
+			if cur.DeletionTimestamp != nil || (sent && !time.Now().Before(limit)) {
+				return nil
+			}
+			if sent {
+				wait = min(wait, time.Until(limit))
+			}
 		}
-		timer := time.NewTimer(pollInterval)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if sent && !gone {
+				return nil
+			}
 			return ctx.Err()
 		case <-wake:
 			timer.Stop()
@@ -3161,17 +3191,31 @@ func (m *Manager) resetDue(item resetItem, obj metav1.Object, now time.Time) (d 
 	return time.Time{}, false
 }
 
-// Drain stops the scheduled resets for the stop of warren. From its call,
-// the reaper adds no entry and a worker takes no entry. Drain ends each
-// reset that did not send the delete request of its volume. It returns nil
-// when no worker has an entry. It returns the error of ctx when ctx ends first.
+// Drain stops the scheduled resets and the test of the network plugin for
+// the stop of warren. From its call, the reaper adds no entry and a worker
+// takes no entry. Drain ends each reset that did not send the delete request
+// of its volume. It also ends the test in progress, which then deletes its
+// pod and its network policy, and no more test starts. Drain returns nil
+// when no worker has an entry and the test ended. It returns the error of
+// ctx when ctx ends first.
 func (m *Manager) Drain(ctx context.Context) error {
 	m.mu.Lock()
 	m.draining = true
 	for _, cancel := range m.resetActive {
 		cancel()
 	}
+	tests := m.tests
+	if m.stopTests != nil {
+		m.stopTests()
+	}
 	m.mu.Unlock()
+	if tests != nil {
+		select {
+		case <-tests:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	for {
 		wake := m.waiter()
 		m.mu.Lock()

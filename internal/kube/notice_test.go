@@ -1056,3 +1056,53 @@ func TestEndToEndCauseTexts(t *testing.T) {
 		}
 	}
 }
+
+// The reply of the stop operation is the status after Stop returned. The
+// watch event of the delete comes some time after the reply of the API
+// server, and Stop waits for it.
+func TestStatusAfterAStop(t *testing.T) {
+	e := newTestEnv(t, nil)
+	req := templateRef("personal", "alice")
+	for i := range 20 {
+		e.acquire(req).Release()
+		if err := e.m.Stop(context.Background(), req.Ref); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.m.InstanceStatus(req.Ref); got != StatusStopped {
+			t.Fatalf("stop %d: status = %q, want %q", i+1, got, StatusStopped)
+		}
+		for _, item := range e.m.Instances("personal") {
+			if item.Status != StatusStopped {
+				t.Fatalf("stop %d: the list has the status %q", i+1, item.Status)
+			}
+		}
+	}
+}
+
+// The watch shows no event for a delete request that the API server
+// accepted. The stop is successful, and Stop returns after stopEventWait. It
+// returns earlier when the client goes away.
+func TestStopWithNoWatchEvent(t *testing.T) {
+	e := newTestEnv(t, nil)
+	req := templateRef("personal", "alice")
+	e.acquire(req).Release()
+	e.client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, nil })
+	start := time.Now()
+	if err := e.m.Stop(context.Background(), req.Ref); err != nil {
+		t.Errorf("Stop = %v, want nil", err)
+	}
+	if d := time.Since(start); d < stopEventWait || d > stopEventWait+2*time.Second {
+		t.Errorf("the stop took %v, want approximately %v", d, stopEventWait)
+	}
+	req = templateRef("personal", "bob")
+	e.acquire(req).Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start = time.Now()
+	if err := e.m.Stop(ctx, req.Ref); err != nil {
+		t.Errorf("Stop whose client goes away = %v, want nil", err)
+	}
+	if d := time.Since(start); d >= stopEventWait {
+		t.Errorf("the stop whose client goes away took %v", d)
+	}
+}
