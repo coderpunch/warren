@@ -477,6 +477,123 @@ func TestStoreWriteThatTheInformerPassed(t *testing.T) {
 	}
 }
 
+// The informer shows a write of this store and then the delete of the
+// ConfigMap before the call of the write returns. No later event removes an
+// item of own, thus the store must keep none. The call returns the data
+// that it wrote.
+func TestStoreWriteThatADeletePassed(t *testing.T) {
+	ctx := context.Background()
+	noTemplate := func(t *testing.T, e *storeEnv) {
+		t.Helper()
+		if got, ok := e.store.Get(testID); ok {
+			t.Errorf("Get gives the status %d after the delete of the ConfigMap, want no entry", got.Status)
+		}
+		if list := e.store.List(); len(list) != 0 {
+			t.Errorf("List gives %d entries, want 0", len(list))
+		}
+	}
+	d := valid()
+	d.Name = "second"
+
+	t.Run("create", func(t *testing.T) {
+		e := newStoreEnv(t, rulesOf(t, testRules))
+		e.client.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+			cm.UID, cm.ResourceVersion = "uid-1", "1"
+			e.store.changed(cm)
+			e.store.deleted(cm)
+			return true, cm.DeepCopy(), nil
+		})
+		got, err := e.store.Create(ctx, testID, d)
+		if err != nil || got.ID != testID || got.Data.Name != "second" {
+			t.Errorf("Create gives %+v, %v", got, err)
+		}
+		noTemplate(t, e)
+	})
+	// update makes a store with a template, and an update whose reply
+	// comes after the calls of events.
+	update := func(t *testing.T, events func(s *Store, v1, v2 *corev1.ConfigMap)) *storeEnv {
+		t.Helper()
+		e := newStoreEnv(t, rulesOf(t, testRules))
+		v1 := configMap(testID, content(t, valid()))
+		e.store.changed(v1)
+		e.client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			v2 := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+			v2.ResourceVersion = "2"
+			events(e.store, v1, v2)
+			return true, v2.DeepCopy(), nil
+		})
+		got, err := e.store.Update(ctx, testID, "1", d)
+		if err != nil || got.ID != testID {
+			t.Errorf("Update gives %+v, %v", got, err)
+		}
+		return e
+	}
+	t.Run("update", func(t *testing.T) {
+		noTemplate(t, update(t, func(s *Store, _, v2 *corev1.ConfigMap) {
+			s.changed(v2)
+			s.deleted(v2)
+		}))
+	})
+	// After the delete, a different writer makes a ConfigMap with the same
+	// name. The write of this store must not hide it.
+	other := configMap(testID, content(t, Data{Name: "other writer", Scope: text("user")}))
+	other.UID, other.ResourceVersion = "uid-new", "9"
+	for name, events := range map[string]func(s *Store, v1, v2 *corev1.ConfigMap){
+		"new object after the delete": func(s *Store, _, v2 *corev1.ConfigMap) {
+			s.changed(v2)
+			s.deleted(v2)
+			s.changed(other)
+		},
+		// A new list after a broken watch shows no delete event.
+		"new object in a new list": func(s *Store, _, _ *corev1.ConfigMap) { s.changed(other) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := update(t, events)
+			if got, _ := e.store.Get(testID); got.Data.Name != "other writer" {
+				t.Errorf("Get gives %q, want the new object", got.Data.Name)
+			}
+		})
+	}
+	// An object that loses its label and gets it again has the same UID.
+	// The next write of this store stays visible.
+	t.Run("label removed and set again", func(t *testing.T) {
+		e := update(t, func(s *Store, v1, _ *corev1.ConfigMap) {
+			s.deleted(v1)
+			s.changed(v1)
+		})
+		if got, _ := e.store.Get(testID); got.Data.Name != "second" {
+			t.Errorf("Get gives %q, want the write of this store", got.Data.Name)
+		}
+	})
+}
+
+// A person deletes the ConfigMap of a template that this store made while
+// the watch is broken. The informer never shows the object. A write or a
+// delete that gets the status "not found" removes the entry.
+func TestStoreNotFoundRemovesAnOwnWrite(t *testing.T) {
+	ctx := context.Background()
+	for name, call := range map[string]func(s *Store) error{
+		"Update":       func(s *Store) error { _, err := s.Update(ctx, testID, "1", valid()); return err },
+		"MarkDeleting": func(s *Store) error { return s.MarkDeleting(ctx, testID) },
+		"Remove":       func(s *Store) error { return s.Remove(ctx, testID) },
+	} {
+		e := newStoreEnv(t, rulesOf(t, testRules))
+		if _, err := e.store.Create(ctx, testID, valid()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.client.CoreV1().ConfigMaps(testNamespace).Delete(ctx, ObjectName(testID), metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := call(e.store); err != nil && !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, ok := e.store.Get(testID); ok {
+			t.Errorf("%s: the entry stays after the status \"not found\"", name)
+		}
+	}
+}
+
 // A write of a different process comes after a write of this store, and a
 // new list after a broken watch gives only the write of the different
 // process. The informer shows it before the call of the write returns. Get
