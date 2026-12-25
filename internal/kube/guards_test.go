@@ -216,3 +216,58 @@ func TestDeleteWaitsForAStartInProgress(t *testing.T) {
 		t.Errorf("after the reset: pods = %d, volumes = %d, want 0 and 0", len(e.pods()), len(e.volumes()))
 	}
 }
+
+// A stop operation during a start in progress must stop the pod of that
+// start. Without the wait, the operation is successful, and the pod starts
+// after it and stays.
+func TestStopDuringAStart(t *testing.T) {
+	e, waiting, release := newHoldEnv(t, "create", "pods")
+	req := userRef("alice")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// With no pod and no start, there is nothing to wait for.
+	if err := e.m.Stop(ctx, req.Ref); err != nil {
+		t.Fatalf("Stop with no pod: %v", err)
+	}
+
+	started := make(chan error, 1)
+	go func() { started <- e.m.Start(ctx, req) }()
+	<-waiting
+	stopped := make(chan error, 1)
+	go func() { stopped <- e.m.Stop(ctx, req.Ref) }()
+	select {
+	case err := <-stopped:
+		t.Errorf("Stop returned %v while the start was in progress", err)
+		stopped <- err
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	if err := <-started; err != nil {
+		t.Errorf("Start: %v", err)
+	}
+	if err := <-stopped; err != nil {
+		t.Errorf("Stop: %v", err)
+	}
+	if n := len(e.pods()); n != 0 {
+		t.Errorf("pods after the stop = %d, want 0", n)
+	}
+}
+
+// If the start in progress makes no pod, the stop operation ends with it.
+func TestStopDuringAStartThatFails(t *testing.T) {
+	e, waiting, release := newHoldEnv(t, "create", "pods")
+	e.client.PrependReactor("create", "pods", forbidden)
+	req := userRef("alice")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- e.m.Start(ctx, req) }()
+	<-waiting
+	time.AfterFunc(20*time.Millisecond, release)
+	if err := e.m.Stop(ctx, req.Ref); err != nil {
+		t.Errorf("Stop: %v", err)
+	}
+	if err := <-started; err == nil {
+		t.Error("no error for a pod that Kubernetes refuses")
+	}
+}

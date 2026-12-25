@@ -2467,17 +2467,38 @@ func (m *Manager) startBy(ctx context.Context, req backend.Request, by string) e
 
 // Stop deletes the pod of a sandbox. The data of the sandbox stays. If a
 // different stop of the pod is in progress, Stop waits until that stop sends
-// its delete request.
+// its delete request. If a start is in progress, Stop waits for its pod.
 func (m *Manager) Stop(ctx context.Context, ref scope.Ref) error {
 	// A stop needs the cache only. When the cluster applies no network
 	// policies, an administrator must be able to stop the sandboxes.
 	if !m.Synced() {
 		return backend.ErrNotReady
 	}
-	if pod := m.pod(ref.Name()); pod != nil {
-		return m.stopFor(ctx, pod, "api", false)
+	name := ref.Name()
+	for {
+		wake := m.waiter()
+		// Read the state before the pod. The pod comes into the cache
+		// before the handler removes the mark of the start.
+		m.mu.Lock()
+		st := m.sandboxes[name]
+		starting := st != nil && (st.starting || (st.creating && m.now().Sub(st.createStart) < createStale))
+		m.mu.Unlock()
+		if pod := m.pod(name); pod != nil {
+			return m.stopFor(ctx, pod, "api", false)
+		}
+		if !starting {
+			return nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
-	return nil
 }
 
 // stopping reports whether warren stops a pod: the pod has a deletion time
