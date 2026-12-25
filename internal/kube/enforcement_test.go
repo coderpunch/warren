@@ -17,10 +17,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/coderpunch/warren/internal/metrics"
 )
 
 var errNoRoute = errors.New("connect: no route to host")
@@ -238,6 +241,49 @@ func TestRemovedPermissionStopsTheSandboxAfterAFailedDelete(t *testing.T) {
 		p := e.m.pod(req.Ref.Name())
 		return p == nil || p.UID != uid
 	})
+}
+
+// A removed network permission must stop the sandbox also when the API server
+// refuses the change of its network policy: the stop needs only the
+// permissions for pods. The next pod gets a new policy with the new settings.
+// With no removed permission, a refused change stops no sandbox.
+func TestRemovedPermissionStopsTheSandboxAfterAFailedUpdate(t *testing.T) {
+	m := metrics.New("test")
+	e := newTestEnv(t, func(c *Config) { c.Metrics = m })
+	req, other := templateRef("quick", "alice"), templateRef("closed", "bob")
+	e.acquire(req).Release()
+	e.acquire(other).Release()
+	if len(e.policyOf(req).Spec.Egress) == 0 {
+		t.Fatal("the test is wrong: the first policy has no egress rules")
+	}
+	var updates atomic.Int32
+	e.client.PrependReactor("update", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+		updates.Add(1)
+		return true, nil, apierrors.NewForbidden(networkingv1.Resource("networkpolicies"), "", errors.New("no verb update"))
+	})
+	e.usePolicies(`
+policies:
+  - {id: quick, name: Quick, scope: user, storage: {type: ephemeral}, network: {egress: none}}
+  - {id: closed, name: Closed, scope: user, storage: {type: ephemeral}, network: {egress: internet}}
+`)
+	e.m.Reap(context.Background())
+	if n := updates.Load(); n != 2 {
+		t.Fatalf("refused update requests = %d, want 2", n)
+	}
+	if n := e.podDeletes(req.Ref.Name()); n != 1 {
+		t.Fatalf("delete requests for the sandbox with the removed permission = %d, want 1", n)
+	}
+	if want := `warren_sandbox_reaps_total{reason="network_changed"} 1`; !strings.Contains(metricsText(m), want) {
+		t.Errorf("the metrics have no line %q:\n%s", want, metricsText(m))
+	}
+	if n := e.podDeletes(other.Ref.Name()); n != 0 {
+		t.Errorf("delete requests for the sandbox with a new permission = %d, want 0", n)
+	}
+	waitFor(t, "end of the pod", func() bool { return e.m.pod(req.Ref.Name()) == nil })
+	e.acquire(req).Release()
+	if np := e.policyOf(req); len(np.Spec.Egress) != 0 {
+		t.Errorf("egress rules of the next pod = %+v, want none", np.Spec.Egress)
+	}
 }
 
 // A node address in a network that the policy refuses already must not be

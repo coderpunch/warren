@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -220,4 +224,76 @@ func TestManagerStartWaitsForTheReaper(t *testing.T) {
 	if !starting && e.m.pod(name) == nil && len(e.pods()) == 0 {
 		t.Error("Start returned no error, and it started nothing")
 	}
+}
+
+// Two warren processes can start the same new sandbox at the same time. If
+// the create request of the first process fails, the volume that it made must
+// stay when the pod of the second process uses it.
+func TestFailedStartKeepsTheVolumeOfADifferentProcess(t *testing.T) {
+	e := newTestEnv(t, nil)
+	other := e.newManager(e.m.cfg)
+	req := templateRef("kept", "alice")
+	name := req.Ref.Name()
+	var once sync.Once
+	first := &createHook{Interface: e.client, before: func() (err error) {
+		once.Do(func() {
+			// The second process does a complete start.
+			res := e.acquireAsync(context.Background(), other, req)
+			waitFor(t, "pod of the second process", func() bool { return len(e.pods()) == 1 })
+			e.makeReady(name)
+			if r := <-res; r.err != nil {
+				t.Errorf("lease of the second process: %v", r.err)
+			}
+			err = apierrors.NewForbidden(podResource.GroupResource(), name, errors.New("exceeded quota"))
+		})
+		return err
+	}}
+	cfg := e.m.cfg
+	cfg.Client = first
+	m := e.newManager(cfg)
+
+	if err := m.start(context.Background(), req, false); err == nil {
+		t.Fatal("no error for a pod that Kubernetes refuses")
+	}
+	if v := e.volumeFromAPI(name); v == nil || v.DeletionTimestamp != nil || e.volumeDeletes(name) != 0 {
+		t.Errorf("volume = %v, delete requests = %d, want the volume and no delete request", v, e.volumeDeletes(name))
+	}
+	e.clock.Advance(volumeGoneAfter + time.Second)
+	m.Reap(context.Background())
+	if n := e.podDeletes(name); n != 0 {
+		t.Errorf("delete requests for the pod of the second process = %d, want 0", n)
+	}
+}
+
+// createHook calls before in front of each create request of a pod. An error
+// of before is the reply of the request. It operates outside the simulated
+// client: a reactor holds a lock of that client and cannot do a start.
+type createHook struct {
+	kubernetes.Interface
+	before func() error
+}
+
+func (c *createHook) CoreV1() typedcorev1.CoreV1Interface {
+	return createHookCore{c.Interface.CoreV1(), c.before}
+}
+
+type createHookCore struct {
+	typedcorev1.CoreV1Interface
+	before func() error
+}
+
+func (c createHookCore) Pods(namespace string) typedcorev1.PodInterface {
+	return createHookPods{c.CoreV1Interface.Pods(namespace), c.before}
+}
+
+type createHookPods struct {
+	typedcorev1.PodInterface
+	before func() error
+}
+
+func (p createHookPods) Create(ctx context.Context, pod *corev1.Pod, opts metav1.CreateOptions) (*corev1.Pod, error) {
+	if err := p.before(); err != nil {
+		return nil, err
+	}
+	return p.PodInterface.Create(ctx, pod, opts)
 }

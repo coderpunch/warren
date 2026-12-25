@@ -37,6 +37,11 @@ func (m *Manager) activity(pod *corev1.Pod, st *state) time.Time {
 	last := pod.CreationTimestamp.Time
 	if t, err := time.Parse(timeFormat, pod.Annotations[AnnotationActivity]); err == nil && t.After(last) {
 		last = t
+	} else if t := readySince(pod); t.After(last) {
+		// The pod has no recorded use. No request could use it before it was
+		// ready, thus the time of the start does not count. This is not for a
+		// pod with a recorded use: a container that starts again is not a use.
+		last = t
 	}
 	// Warren has no lease data from before its start. Do not stop a
 	// sandbox immediately after a restart of warren.
@@ -44,6 +49,17 @@ func (m *Manager) activity(pod *corev1.Pod, st *state) time.Time {
 		last = m.started
 	}
 	return last
+}
+
+// readySince returns the time from which a pod is ready, or the zero time if
+// it is not ready.
+func readySince(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
 }
 
 // notReadySince returns the time from which a pod is not ready.
@@ -139,7 +155,18 @@ func (m *Manager) lostVolume(pod *corev1.Pod, now time.Time) bool {
 // The run gives the notice of all its stops first, and then waits one time
 // for all of them. Thus the notice adds a maximum of Config.NoticeWait to one
 // run, for each number of pods.
+//
+// After the call of Drain, Reap does nothing. A process that stops does not
+// read the policy file, and in a rollout it does not know the leases of the
+// new process. It could stop a sandbox that the new process serves. The new
+// process has its own reaper.
 func (m *Manager) Reap(ctx context.Context) {
+	m.mu.Lock()
+	draining := m.draining
+	m.mu.Unlock()
+	if draining {
+		return
+	}
 	now := m.now()
 	// A person or a different program can delete or change the policy that
 	// refuses all connections in the sandbox namespace.
@@ -291,12 +318,13 @@ func (m *Manager) Reap(ctx context.Context) {
 			previous++
 		}
 	}
-	m.reapVolumes(ctx, now)
+	changed := m.reapVolumes(ctx, now)
 	// The volume delete delay does not apply to the delete of a user
 	// template (docs/specs/06-writable-templates.md, section 5.4).
 	m.continueTemplateDeletes(ctx, now)
 	// The scheduled resets come last. The function reads the clock again.
-	m.reapSchedules(ctx)
+	m.reapSchedules(ctx, changed)
+	m.endLostStarts(ctx, now)
 
 	// Remove the records that have nothing behind them.
 	m.mu.Lock()
@@ -319,6 +347,35 @@ func (m *Manager) Reap(ctx context.Context) {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// endLostStarts removes the mark "creating" of the starts whose pod went away
+// before the cache showed it: the pod was made and deleted in a gap of the pod
+// watch. No event comes for such a pod. The mark would hold a place in the
+// limits, and the retention time and the scheduled reset would skip the
+// volume. The API server must confirm that there is no pod, because the cache
+// can be late.
+func (m *Manager) endLostStarts(ctx context.Context, now time.Time) {
+	lost := map[string]time.Time{}
+	m.mu.Lock()
+	for name, st := range m.sandboxes {
+		if st.creating && !st.starting && now.Sub(st.createStart) >= createStale && m.pod(name) == nil {
+			lost[name] = st.createStart
+		}
+	}
+	m.mu.Unlock()
+	for name, at := range lost {
+		if _, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			continue
+		}
+		m.mu.Lock()
+		// A new start of the sandbox has a new time.
+		if st := m.sandboxes[name]; st != nil && !st.starting && st.createStart.Equal(at) {
+			st.creating = false
+			st.coldStart = false
+		}
+		m.mu.Unlock()
+	}
 }
 
 // stuckMargin is the time after the end of the grace period at which warren
@@ -548,7 +605,21 @@ func (m *Manager) startError(pod *corev1.Pod, now time.Time) bool {
 // volume has no pod, and a start removes it before it makes the pod. Thus
 // the time of a volume counts from the stop of its sandbox, and it survives
 // a restart of warren.
-func (m *Manager) reapVolumes(ctx context.Context, now time.Time) {
+//
+// A volume with no usable or blocked policy of its scope has no mark. No
+// person can use the sandbox at that time, thus the time does not count. When
+// the policy comes back, the retention time starts again. If the mark stayed,
+// warren would delete the files of the users immediately after the return.
+//
+// The result has the volumes whose mark this run changed, by their names, as
+// the API server returned them. The cache can have the previous version.
+func (m *Manager) reapVolumes(ctx context.Context, now time.Time) map[string]*corev1.PersistentVolumeClaim {
+	changed := map[string]*corev1.PersistentVolumeClaim{}
+	write := func(pvc *corev1.PersistentVolumeClaim, value string) {
+		if v := m.markVolume(ctx, pvc, value); v != nil {
+			changed[pvc.Name] = v
+		}
+	}
 	pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
 	// For some time after its start and after a change of the policies,
 	// warren deletes no volume. A policy file with a retention time that is
@@ -581,18 +652,22 @@ func (m *Manager) reapVolumes(ctx context.Context, now time.Time) {
 		if busy {
 			if marked && inUse {
 				// A pod uses the volume, thus the mark is wrong.
-				m.markVolume(ctx, pvc, "")
+				write(pvc, "")
 			}
 			continue
 		}
 
+		_, found := m.retentionPolicy(pvc)
 		unused, err := time.Parse(timeFormat, mark)
 		switch {
+		case !found:
+			if marked {
+				write(pvc, "")
+			}
 		case !marked || err != nil || unused.After(now):
-			m.markVolume(ctx, pvc, now.UTC().Format(timeFormat))
+			write(pvc, now.UTC().Format(timeFormat))
 		default:
-			// Use the policy of this time. Warren keeps the volumes of a
-			// policy that is not in the file.
+			// Use the policy of this time.
 			if hold || !m.expired(pvc, unused, now) {
 				break
 			}
@@ -626,20 +701,29 @@ func (m *Manager) reapVolumes(ctx context.Context, now time.Time) {
 		m.wakeLocked()
 		m.mu.Unlock()
 	}
+	return changed
+}
+
+// retentionPolicy returns the policy whose retention time applies to a
+// volume. It returns false for a volume that has no policy: the policy is not
+// in the file, or it has a different scope. Warren keeps such a volume: the
+// retention time of a policy is not for the volumes of its previous scope. It
+// also returns false for a volume of a held template, or of a template in
+// deletion (docs/specs/06-writable-templates.md, section 7.3).
+func (m *Manager) retentionPolicy(pvc *corev1.PersistentVolumeClaim) (policy.Policy, bool) {
+	pol, status := m.cfg.Policies.Lookup(pvc.Labels[LabelTemplate])
+	if (status != policy.StatusUsable && status != policy.StatusBlocked) || string(pol.Scope) != pvc.Labels[LabelScope] {
+		return policy.Policy{}, false
+	}
+	return pol, true
 }
 
 // expired reports whether a volume with no pod is older than the retention
-// time of its policy. Warren keeps the volumes that have no policy: the
-// policy is not in the file, or it has a different scope. The retention
-// time of a policy is not for the volumes of its previous scope. A volume
-// of a held template, or of a template in deletion, is never expired
-// (docs/specs/06-writable-templates.md, section 7.3).
+// time of its policy. A volume with no such policy is never expired: refer to
+// retentionPolicy.
 func (m *Manager) expired(pvc *corev1.PersistentVolumeClaim, since, now time.Time) bool {
-	pol, status := m.cfg.Policies.Lookup(pvc.Labels[LabelTemplate])
-	if (status != policy.StatusUsable && status != policy.StatusBlocked) || string(pol.Scope) != pvc.Labels[LabelScope] {
-		return false
-	}
-	return pol.Storage.Retention != nil && *pol.Storage.Retention > 0 && now.Sub(since) > *pol.Storage.Retention
+	pol, found := m.retentionPolicy(pvc)
+	return found && pol.Storage.Retention != nil && *pol.Storage.Retention > 0 && now.Sub(since) > *pol.Storage.Retention
 }
 
 // volumeInUse reports whether a pod uses the volume of a sandbox.
@@ -727,8 +811,9 @@ func (m *Manager) reportClasses(since time.Time) {
 }
 
 // markVolume sets or removes the "unused-since" annotation of a volume. An
-// empty value removes it.
-func (m *Manager) markVolume(ctx context.Context, pvc *corev1.PersistentVolumeClaim, value string) {
+// empty value removes it. It returns the new version of the volume, or nil if
+// the volume did not change.
+func (m *Manager) markVolume(ctx context.Context, pvc *corev1.PersistentVolumeClaim, value string) *corev1.PersistentVolumeClaim {
 	var v any
 	if value != "" {
 		v = value
@@ -739,10 +824,14 @@ func (m *Manager) markVolume(ctx context.Context, pvc *corev1.PersistentVolumeCl
 		"resourceVersion": pvc.ResourceVersion,
 		"annotations":     map[string]any{AnnotationUnusedSince: v},
 	}})
-	_, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
-	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-		m.cfg.Logger.Debug("cannot write the mark of a volume", "sandbox", pvc.Name, "error", err.Error())
+	patched, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			m.cfg.Logger.Debug("cannot write the mark of a volume", "sandbox", pvc.Name, "error", err.Error())
+		}
+		return nil
 	}
+	return patched
 }
 
 // scheduleObject is an object to which a schedule applies: a volume, or a
@@ -758,7 +847,10 @@ type scheduleObject struct {
 // the marks, and it adds the due sandboxes to the queue of the workers. It
 // never waits for a worker. It also writes the log records about the
 // schedules, and the number of due sandboxes for the metrics.
-func (m *Manager) reapSchedules(ctx context.Context) {
+//
+// changed has the volumes that reapVolumes changed in this run. The cache can
+// have their previous version, and each write to that version gets a conflict.
+func (m *Manager) reapSchedules(ctx context.Context, changed map[string]*corev1.PersistentVolumeClaim) {
 	// Read the policy time first. If the policies change after this read,
 	// the workers drop the entries of this run (condition C2).
 	since := m.policiesSince()
@@ -768,6 +860,9 @@ func (m *Manager) reapSchedules(ctx context.Context) {
 		// A volume in deletion goes away. reapVolumes also does not
 		// examine it.
 		if pvc.DeletionTimestamp == nil {
+			if v := changed[pvc.Name]; v != nil && v.UID == pvc.UID {
+				pvc = v
+			}
 			groups[pvc.Labels[LabelTemplate]] = append(groups[pvc.Labels[LabelTemplate]], scheduleObject{pvc, true})
 		}
 	}

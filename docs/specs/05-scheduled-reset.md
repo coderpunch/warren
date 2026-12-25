@@ -238,7 +238,8 @@ After a time with no warren process, `D` is after `M` for each object that misse
 The patch of rule 1 and of rule 2:
 
 - The patch has the resource version of the object in the cache, as `markVolume` does. A conflict is not an error. The next run applies the rule again.
-- A conflict is usual when `reapVolumes` or `persistActivity` changed the object in the same run. The cache can then have the old version. The mark comes one run later.
+- When `reapVolumes` changed the mark `unused-since` of the volume in the same run, the patch has the resource version after that change. The cache can have the old version. Without this rule, the mark of an orphan stays one run longer (section 4.5).
+- A conflict is usual when `persistActivity` changed the object in the same run. The cache can then have the old version. The mark comes one run later.
 - A late mark is safe: an object with no correct mark is never due.
 - `reapSchedules` calculates `Prev(now)` one time for each policy in a run, and not for each object (step 3 of the sequence).
 - `resetDue` of section 4.3.2 uses the same limit of 1 minute for the time of a mark. Its `now` is the value of `m.now()` at its call.
@@ -379,11 +380,12 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error
 ```
 
-`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time, with one exception:
+`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time, with these differences:
 
 - While a scheduled reset of the sandbox holds `resetting`, `clear` with no entry waits for the end of that reset, as `startBy` waits after `errWait`. It then continues. The name of the sandbox in `resetActive` shows a scheduled reset.
 - A scheduled reset can hold `resetting` for a maximum of 70 seconds (section 4.3.4). Without the wait, the delete operation of a person gets an error in that time, and the scheduled reset then makes a new volume.
 - A different reset of the management API that is in progress still gives an error, as at this time.
+- The delete request of the management API has the UID only. After an error of that request, `remove` reads the volume again, as in step 8: if the request deleted the volume, the operation continues. The reads have a maximum of 10 seconds.
 
 - `hadPod` is `true` when the pod loop of step 6 found a pod for which `usesVolume` returns `true`. `reapVolumes` uses the same rule for a volume in use.
 - `unusedSince` is the text of the annotation `unused-since` for the new volume. With an empty text, the new volume has no such annotation.
@@ -401,7 +403,7 @@ The worker calls the function `scheduledReset(ctx, item)`. For an entry of a vol
 | 5 | `remove`, before the first stop of a pod | Read the volume from the API server with `Get`. Return `errNotDue` if the volume is absent, if warren did not make it, or if `resetDue` is false. Return `errNotDue` if a pod of the sandbox has a deletion time. |
 | 6 | `remove`, the loop for the pods | Stop each pod of the sandbox for which `usesVolume` returns `true`, with the reason `scheduled_reset`. This includes a pod that started after the reaper run. Stop a pod that has its home directory in the pod only when `resetDue` is true for that pod with its own mark. If not, the pod continues, and `remove` does not wait for its end. `deletePod` gives the notice of specification 04, section 3.7. |
 | 7 | `remove`, the read before the delete request of the volume | Call `resetDue` again for the volume of this read. Return `errNotDue` if it is false. A volume that is in deletion at this read is not the work of this reset (C3). |
-| 8 | `remove`, the delete request of the volume | The request has the UID and the resource version of the read of step 7. On a conflict, do step 7 again. If the volume is absent, return `errNotDue`. After a successful request, write the record and the metric of section 4.7 with the time `D` of step 7. On a different error, read the volume again: the API server can delete the volume and still give an error. If the volume is absent, in deletion, or has a different UID, the request deleted it, and the reset continues as after a successful request. If not, or if the read gives an error, the entry fails. |
+| 8 | `remove`, the delete request of the volume | The request has the UID and the resource version of the read of step 7. On a conflict, do step 7 again. If the volume is absent, return `errNotDue`. After a successful request, write the record and the metric of section 4.7 with the time `D` of step 7. On a different error, read the volume again: the API server can delete the volume and still give an error. If the volume is absent, in deletion, or has a different UID, the request deleted it, and the reset continues as after a successful request. If not, the entry fails. A read that gives an error tells nothing: `remove` reads again each second until the end of `Config.ResetVolumeWait`. If no read is successful in that time, the entry fails. |
 | 9 | `remove` and `emptyVolume` | Wait for the removal of the old volume. Make the new volume. No examination comes after step 8: the reset must then complete (section 4.3.4). |
 
 A pod that has its home directory in the pod, in step 6:
@@ -460,6 +462,7 @@ Thus each scheduled reset has two time limits. They are new fields of `kube.Conf
 
 - The worker calls `scheduledReset` with a context that ends after `Config.ResetPodWait`. `remove` already returns at the end of its context before the delete request of the volume.
 - For an entry, `remove` makes one new context at step 8: `context.WithTimeout(context.WithoutCancel(ctx), Config.ResetVolumeWait)`. This replaces the rule for the management API, which continues for `resetWait` after the client goes away.
+- After the delete request, one failed read of the volume, or one failed stop of a pod, does not end the reset: `remove` tries again each second until the end of that context. For the reset operation of the management API, it tries again for `resetWait` from the first error in sequence. A pass with no error ends the sequence.
 - `remove` waits for the removal of the old volume with that context. It returns the deadline of that context. For the management API, the deadline is the zero time.
 - `emptyVolume` gets the deadline as a parameter. With a deadline, it uses `context.WithDeadline` in place of its own time of `resetWait`. With the zero time, it does what it does at this time.
 - Thus one reset holds a worker for a maximum of 70 seconds.
@@ -494,7 +497,7 @@ A reset first deletes the old volume and then makes the new one. Without a wait,
 
 ```go
 // Drain stops the scheduled resets and the test of the network plugin for
-// the stop of warren. From its call, the reaper adds no entry and a worker
+// the stop of warren. From its call, the reaper starts no run and a worker
 // takes no entry. Drain ends each reset that did not send the delete request
 // of its volume. It also ends the test in progress, which then deletes its
 // pod and its network policy, and no more test starts. Drain returns nil
@@ -504,6 +507,7 @@ func (m *Manager) Drain(ctx context.Context) error
 ```
 
 - `Drain` sets the field `draining` of the Manager in a hold of `m.mu`. Condition C1 reads that field.
+- `Reap` reads that field also, and it then does nothing (specification 02, section 4.6). `reapSchedules` reads it for a run that started before the call of `Drain`.
 - `Drain` cancels the context of each `scheduledReset` call: it calls each function of `resetActive` in the same hold of `m.mu` (section 4.3.1).
 - A reset before step 8 then returns with no delete request. Its result is `dropped`, and its mark stays in Kubernetes.
 - `Drain` then waits until `resetActive` is empty. It waits with the function `waiter`, and a worker calls `wakeLocked` at the end of each entry.
@@ -529,6 +533,7 @@ Open item O5 applies to this section.
 ### 4.4 The delete delay
 
 `reapVolumes` deletes no volume for the time of `--volume-delete-delay` after the start of warren and after a change of the policy file.
+After a start, the delay counts from the time at which the caches are complete: the first run of the reaper comes at that time, and it writes the log records.
 The scheduled reset uses the same rule and the same function `policiesSince`.
 In that time, the reaper puts no sandbox into the queue. A worker drops an entry of a run from before the change (condition C2 of section 4.3.2).
 
@@ -769,7 +774,7 @@ The simulated API server examines the resource version of a volume (`strictVolum
 | Two managers find one sandbox due. The result is one reset. A file that the user writes to the new volume stays after the second manager ends its entry. | Section 4.3.2, R4 |
 | The annotation `unused-since` of the volume changes between step 7 and step 8: the delete request gets a conflict, and the second request deletes the volume. | Section 4.3.2, step 8 |
 | The annotation `reset-schedule` of the volume changes between step 5 and step 7: the volume stays. | Section 4.3.2, C4 |
-| The delete request of the volume gives an error, and the API server deleted the volume: the log has the audit record, the new volume is there, and the result is `done`. The delete request gives an error, and the volume stays: the result is `failed` with no file deleted. | Section 4.3.2, step 8 |
+| The delete request of the volume gives an error, and the API server deleted the volume: the log has the audit record, the new volume is there, and the result is `done`. The delete request gives an error, and the volume stays: the result is `failed` with no file deleted. One failed read of the volume after the error does not change the two results. | Section 4.3.2, step 8 |
 | The delete operation of the management API during a scheduled reset waits for the end of that reset. It then deletes the sandbox, and the sandbox is not in the instance list. | Section 4.3.2: the exception for `clear` |
 | An administrator removes the schedule while 20 sandboxes are in the queue: no more reset starts, and the marks go away in the next run. | R5, C2 |
 | An administrator changes the schedule while sandboxes are in the queue: no more reset starts, and each volume gets a new mark. | R5, C2 |

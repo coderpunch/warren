@@ -269,6 +269,7 @@ What a person and a client see:
 
 - A blocked template gets the network setting of its profile. If its profile name is not in `networkProfiles`, the setting is `egress: none` with no DNS (section 3.4).
 - The scheduled reset applies to a blocked template. It does not apply to a held template and to a template in deletion.
+- The retention time of the volumes applies to a blocked template. It does not apply to a held template. When a person repairs a held template, or makes a removed ConfigMap again, the retention time starts again ([policies.md](policies.md), section 7.1).
 - The warning record of a blocked template has the ID and the name of the field. Warren writes it when the template becomes blocked.
 
 ## 7. The management API

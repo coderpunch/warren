@@ -1268,3 +1268,72 @@ func TestRequestInTheKeyCheckGetsNoLeaseAfterNotReady(t *testing.T) {
 		})
 	}
 }
+
+// A read of the key Secret that fails is not a failed key check: warren did
+// not examine the pod. The pod stays, also when the reads fail for more than
+// 60 seconds, and the log has a maximum of one warning each minute. After
+// the reads are possible again, a request gets a lease on the same pod.
+func TestFailedSecretReadKeepsThePod(t *testing.T) {
+	for name, fault := range map[string]error{
+		"403": apierrors.NewForbidden(corev1.Resource("secrets"), "wr-x", errors.New("the Role changed")),
+		"500": apierrors.NewInternalError(errors.New("the encryption provider does not answer")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			req := userRef("alice")
+			sandbox := req.Ref.Name()
+			e.acquire(req).Release()
+			uid := e.m.pod(sandbox).UID
+
+			// A new warren process does not have the key in memory.
+			logs := &syncBuffer{}
+			cfg := e.m.cfg
+			cfg.Logger = slog.New(slog.NewTextHandler(logs, nil))
+			second := e.newManager(cfg)
+			var fail atomic.Bool
+			fail.Store(true)
+			e.client.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if fail.Load() {
+					return true, nil, fault
+				}
+				return false, nil, nil
+			})
+			e.mu.Lock()
+			checks := len(e.verified)
+			e.mu.Unlock()
+			for i := range 10 {
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				_, err := second.Acquire(ctx, req)
+				cancel()
+				if !errors.Is(err, backend.ErrNotReady) {
+					t.Errorf("request after %d s: %v, want ErrNotReady", i*20, err)
+				}
+				e.clock.Advance(20 * time.Second)
+			}
+			if n := e.podDeletes(sandbox); n != 0 {
+				t.Errorf("delete requests for the pod = %d, want 0", n)
+			}
+			e.mu.Lock()
+			if n := len(e.verified) - checks; n != 0 {
+				t.Errorf("key checks = %d, want 0", n)
+			}
+			e.mu.Unlock()
+			// The requests came in the seconds 0 to 180.
+			if n := strings.Count(logs.String(), "level=WARN msg=\"warren cannot read the Secret"); n != 4 {
+				t.Errorf("warnings = %d, want 4:\n%s", n, logs)
+			}
+
+			fail.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			l, err := second.Acquire(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Release()
+			if p := second.pod(sandbox); p == nil || p.UID != uid {
+				t.Error("warren replaced a pod that it did not examine")
+			}
+		})
+	}
+}

@@ -88,7 +88,7 @@ The file has three keys at the top level: `defaults` (section 4.1), `policies` (
 | `resources` | No | Refer to section 6 | Requests and limits for `cpu`, `memory`, and `ephemeral-storage`. |
 | `storage` | No | Refer to section 7 | The home directory of the sandbox. |
 | `env` | No | None | Environment variables. Refer to section 8. |
-| `idleTimeout` | No | The flag `--idle-timeout` | Warren stops a sandbox after this time with no use. `0` means never. |
+| `idleTimeout` | No | The flag `--idle-timeout` | Warren stops a sandbox after this time with no use. The time of the start does not count: for a sandbox with no use, the idle time starts when its pod is ready. `0` means never. |
 | `maxLifetime` | No | The flag `--max-lifetime` | Warren stops the pod of a sandbox at this age, also during use. `0` means no maximum lifetime. Refer to section 4.2. |
 | `reset` | No | None | A schedule. At each time of the schedule, warren deletes the files of all sandboxes of the policy. Refer to section 4.3. |
 | `nodeSelector` | No | None | Node labels that the pod of the sandbox requires. |
@@ -408,16 +408,18 @@ Warren deletes a volume in these conditions only:
 
 - A person deletes the instance in Open WebUI, or a client sends the reset operation. Refer to section 10.
 - No sandbox used the volume for the retention time of its policy.
-- A start made the volume, and the same start did not make the pod. That volume is empty.
+- A start made the volume, and the same start did not make the pod. That volume is empty. In a rollout, a second warren process can make a pod that uses the volume at the same time. The volume then stays.
 - The volume never got storage, and its storage class or size is different from the policy. That volume is empty. Warren deletes it at the next start, and makes a new volume with the settings of the policy.
 - A time of the reset schedule of the policy comes. Refer to section 4.3.
 - A person deletes a user template. Warren deletes the volumes of the template in each scope. Refer to section 4.4.
 
 The retention time starts when warren finds that the volume has no pod. Warren writes that time to the annotation `warren.coderpunch.io/unused-since` of the volume. A start of the sandbox removes the annotation.
 
+The time in which no person can use the sandboxes of a policy does not count. This is the time in which the policy is not in the file or has a different scope, or in which warren cannot read a user template. In that time, warren removes the annotation. When the policy comes back, the retention time starts again. Thus the return of a policy deletes no volume before a full retention time.
+
 Warren uses the retention time of the policy file at that moment.
 If you make the retention time shorter, the new time applies immediately to the volumes that are already not in use.
-After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
+After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. After a start, the delay counts from the first run of the reaper, which comes when the caches of warren are complete. Section 4.3.4 gives the log records of the scheduled reset.
 
 ### 7.2 Requirements for the StorageClass
 
@@ -567,7 +569,8 @@ The two operations do not start the sandbox.
 - A scheduled reset (section 4.3) has the result of the reset operation. When the sandbox had no pod at the time of the reset, the new volume also keeps the `unused-since` value of the old volume. Thus the retention time continues to count.
 - A reset and a scheduled reset first delete the old volume, then make the new volume. If the warren process stops between the two steps, the result is that of a delete: the sandbox is not in the instance list. Warren has no second record to repair this.
 - At a stop signal, warren waits a maximum of 45 seconds for each scheduled reset that deleted a volume (section 4.3.5). Thus for a scheduled reset, this result occurs only when the process stops with no warning.
-- The result is also that of a delete, and the operation gets an error, in two conditions. Kubernetes refuses the new volume for 30 seconds. Or the client goes away, and Kubernetes does not remove the old volume in 30 seconds.
+- The result is also that of a delete, and the operation gets an error, in three conditions. Kubernetes refuses the new volume for 30 seconds. Or the client goes away, and Kubernetes does not remove the old volume in 30 seconds. Or the Kubernetes API gives only errors for 30 seconds while warren waits for the removal of the old volume.
+- Kubernetes can delete the volume and still give an error for the delete request, for example when the time for the reply ends. Warren then reads the volume again. If a read fails, warren tries again each second, for a maximum of 10 seconds. If the volume is gone or in deletion, a delete or a reset operation continues. If all reads fail, the operation gets an error, and the volume can be gone.
 
 Open WebUI 0.13.4 has no control for the reset operation. A client of the management API can send it.
 
@@ -575,8 +578,9 @@ The instance list shows a sandbox that has a volume and no pod as stopped.
 A sandbox stays on the account of the user that started it first, also when a different person starts it again.
 If a manager starts a new sandbox of the scope `chat`, `model`, or `shared`, the sandbox is on the account of no user. It does not count for the limits of a user.
 A start or restart operation waits while warren deletes the volume of the sandbox.
+A stop operation waits while a start of the sandbox is in progress. It then stops the pod of that start.
 A start or restart operation needs the proof of the runtime class of the policy ([isolation.md](isolation.md), section 4.3). Without it, the operation gets the status 503, and warren deletes no pod. A restart thus does not stop a sandbox whose runtime class has no proof.
-A start or restart operation in the wait after 2 start failures gets the status 502 with the text `The sandbox did not start. Examine the log of warren.` Warren then makes no pod. A restart operation examines the wait before it stops the pod: in the wait, warren stops no pod ([isolation.md](isolation.md), section 7.3). A restart thus does not stop a sandbox that cannot start again.
+A start or restart operation in the wait after 2 start failures gets the status 502 with the text `The sandbox did not start. Examine the log of warren.` Warren then makes no pod. A restart operation examines the wait before it stops the pod: in the wait, warren stops no pod ([isolation.md](isolation.md), section 7.3). For the same reason, a restart operation examines the network policies of a different owner ([isolation.md](isolation.md), section 3.6) and the limits `--max-sandboxes` and `--max-volumes` before it stops the pod. If one of them refuses the start, the pod continues. The status is 502 for a network policy and 503 for a limit. A restart thus does not stop a sandbox that cannot start again.
 A delete or reset operation waits while a scheduled reset of the sandbox is in progress, a maximum of 70 seconds (section 4.3.5). It then operates on the new volume of that reset.
 
 The stop, restart, delete, and reset operations give a notice to the open connections of the sandbox before warren deletes the pod ([isolation.md](isolation.md), section 7.2).
@@ -619,7 +623,7 @@ This rule applies to a file policy. The delete of a user template deletes its vo
 
 Warren keeps the volumes that have no policy, and writes their number to its log after each change of the file.
 The retention time does not apply to these volumes. Open WebUI does not show them, because the template does not exist.
-If you put the policy back, its sandboxes find their volumes again.
+If you put the policy back, its sandboxes find their volumes again. The retention time then starts again (section 7.1).
 
 Warren removes the mark of the scheduled reset (section 4.3.3) from a volume and a pod that have no policy. The same applies when the scope of the policy is different from the scope of the object.
 Thus a policy that comes back into the file adds its schedule again as a new schedule. Warren does not reset its volumes before the first time of the schedule after the return. It does not do the resets that were due while the policy was not in the file.

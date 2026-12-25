@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,6 +174,60 @@ func TestRefusedKeyHasALimit(t *testing.T) {
 	defer e.m.mu.Unlock()
 	if len(e.m.badKeys) != 0 {
 		t.Error("the record of refused keys stays after a successful key check")
+	}
+}
+
+// One pod that refuses its key counts one time, also when several requests
+// examine it at the same time. Warren replaces it immediately, and each
+// request gets a lease on the second pod.
+func TestRefusedKeyCountsEachPodOneTime(t *testing.T) {
+	const callers = 8
+	var mu sync.Mutex
+	first := ""
+	e := newTestEnv(t, func(c *Config) {
+		c.Verify = func(_ context.Context, target backend.Target) error {
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			if first == "" {
+				first = target.APIKey
+			}
+			if target.APIKey == first {
+				return errBadKey
+			}
+			return nil
+		}
+	})
+	req := userRef("alice")
+	name := req.Ref.Name()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var results []<-chan acquireResult
+	for range callers {
+		results = append(results, e.acquireAsync(ctx, e.m, req))
+	}
+	waitFor(t, "first pod", func() bool { return e.m.pod(name) != nil })
+	uid := e.m.pod(name).UID
+	e.makeReady(name)
+	// With a wrong count, no second pod starts and each request gets an error.
+	waitFor(t, "second pod", func() bool { p := e.m.pod(name); return p != nil && p.UID != uid })
+	e.m.mu.Lock()
+	count := e.m.badKeys[name].count
+	e.m.mu.Unlock()
+	if count != 1 {
+		t.Errorf("count of one pod that refused its key = %d, want 1", count)
+	}
+	e.makeReady(name)
+	for i, res := range results {
+		r := <-res
+		if r.err != nil {
+			t.Errorf("request %d: %v, want a lease", i, r.err)
+			continue
+		}
+		r.lease.Release()
+	}
+	if n := e.podDeletes(name); n != 1 {
+		t.Errorf("delete requests = %d, want 1", n)
 	}
 }
 

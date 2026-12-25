@@ -338,6 +338,7 @@ Thus the decision to stop a pod is also a record in Kubernetes, and each process
 - The Role needs no new permission. The verb `patch` on `pods` is in the list (`policies.md`, section 12).
 - `podChanged` gets a new rule. The rule applies when an event shows a pod with this annotation, a pod with a deletion time, or the removal of a pod. The handler then calls `announceLocked` for the UID of that pod, with the reason of the annotation.
 - Thus a process gives the notice also for a stop that a different process decided. It gives the notice also for a stop that warren did not decide, for example a delete by a person or by Kubernetes.
+- After a gap in the pod watch, one update event can replace a pod with a new pod of the same name. The UID then changes, and no delete event comes. The handler does for the old pod what it does for the removal of a pod.
 - `tryAcquire` gives no lease on a pod that has the annotation. The caller waits, as it does for a pod in deletion. The rule is in the first `switch` of `tryAcquire` and in its last hold of `m.mu`.
 - `startBy` handles a pod that has the annotation as it handles a pod in deletion. It does not return at its first test. It calls `waitGone` for the UID of the pod, and then it starts the sandbox.
 - `startBy` does not call `deletePod` for such a pod. The process that decided the stop sends the delete request. After a delete request that failed, the next run of the reaper sends it (section 3.7.6).
@@ -365,9 +366,12 @@ Limit of the notice for a lease of a different process:
 - The annotation stays on the pod after a delete request that failed. No request gets a lease on that pod, and a start operation waits for it. The next run of the reaper sends the delete request again (section 3.7.5).
 - A request that waits for such a pod gets the result of a pod in deletion. That is the status 503 with a `Retry-After` header, or the close code 1013, at the time limit of the start.
 - If the write of the annotation fails, warren writes a log record, and the stop continues with step 3. The notice to the leases of this process does not depend on the annotation.
-- Kubernetes refuses the write of the annotation for a pod with a different UID. The status is 409 or 422. That refusal, or a status "not found", means that the pod is gone. The stop ends with no error, and `beginStop` removes the delete mark.
-- `beginStop` then returns no record of a stop. Thus no wait and no delete request follow, as for a status "not found" of the delete request.
+- Kubernetes refuses the write of the annotation for a pod with a different UID. The status is 409 or 422. An admission policy that a pod violates can also refuse the write with the status 422. Thus after one of these statuses, `beginStop` reads the pod from the API server.
+- The pod is gone when the status of the write or of the read is "not found", or when the pod has a different UID. The stop ends with no error, and `beginStop` removes the delete mark. If the pod cache still shows the pod, the mark stays until the event that removes the pod from the cache, as after a successful delete request. The same applies to a status "not found" of the delete request. Thus a caller that waits for the cache does not send the same request again with no pause.
+- If the pod has the same UID, or if the read fails, the write of the annotation failed: warren writes the log record, and the stop continues with step 3. The delete request has the UID of the pod.
+- For a pod that is gone, `beginStop` returns no record of a stop. Thus no wait and no delete request follow, as for a status "not found" of the delete request.
 - If the write of the annotation and the delete request fail, the pod has no mark and no annotation. A client can then connect again to the same pod. The next decision gives a new notice to the new leases.
+- A delete request that failed wakes the callers that wait for the sandbox. The caller that sent it, for example a request for a pod with the phase `Failed`, waits for 1 second (`pollInterval`) before its next attempt.
 
 #### 3.7.7 Reasons and texts
 
@@ -492,6 +496,8 @@ The column "Package" gives the package of each test.
 | The idle stop writes no annotation. Each other stop writes it before the delete request. | `internal/kube` | Section 3.7.5 |
 | The write of the annotation fails with a server error. The log has one record, `Done` of the open lease closes, and the delete request follows. | `internal/kube` | Section 3.7.6 |
 | The write of the annotation gets the status "not found", and in a second test the status 422 for a new pod with the same name. No delete request follows, and `deletePod` returns no error. The delete mark is empty after the call, the new pod has no annotation, and `Acquire` on the new pod gives a lease. | `internal/kube` | Sections 3.7.5, 3.7.6 |
+| The API server does not have the pod, and the pod cache still shows it. A stop, restart, reset, or template delete operation and a request for a failed pod send a maximum of 4 requests for the pod in 2.5 seconds. After the end of the pod in the cache, the delete mark is empty. | `internal/kube` | Section 3.7.6 |
+| The write of the annotation gets the status 422 or 409, and the pod has the same UID. The log has one warning, and one delete request follows, for a stop operation and for the stops of the reaper. | `internal/kube` | Section 3.7.6 |
 | The context ends in the wait for the notice. The delete request comes immediately, before the end of `Config.NoticeWait`, and it fails. The pod keeps the annotation, and the next run of the reaper deletes it. | `internal/kube` | Sections 3.7.3, 3.7.6 |
 | A start operation for a pod that has the annotation waits until the pod is gone, and then starts a new pod. It sends no delete request. `podStatus`, `Instances`, and `countLocked` see the pod as a pod that operates before its deletion time. | `internal/kube` | Section 3.7.5 |
 | With specification 06: a limit of the template rules becomes smaller. The pod of a user template that now violates the rules stays for 3 runs of the reaper. It stops at its maximum lifetime with the reason `max_lifetime`. | `internal/kube`, in the work of specification 06 | Section 3.3 |

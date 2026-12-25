@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
 )
@@ -907,6 +909,43 @@ func TestNoVolumeDeleteAfterTheStartOfWarren(t *testing.T) {
 	}
 }
 
+// The delay after the start counts from the first run of the reaper. When the
+// caches need more time than the delay, the first run writes the record and
+// deletes no volume.
+func TestDeleteDelayStartsAfterTheCaches(t *testing.T) {
+	logs := &syncBuffer{}
+	e, tp := templateEnv(t, func(c *Config) {
+		c.VolumeDeleteDelay = 10 * time.Minute
+		c.ReapInterval = 10 * time.Millisecond
+		c.Dial = func(context.Context, string) error { return errTimeout }
+		c.Logger = slog.New(slog.NewTextHandler(logs, nil))
+	})
+	req := templateRef("kept", "alice")
+	name := req.Ref.Name()
+	old := e.m.buildVolume(name, req, e.policy(req))
+	old.Annotations[AnnotationUnusedSince] = e.clock.Now().Add(-100 * time.Hour).UTC().Format(timeFormat)
+	if _, err := e.client.CoreV1().PersistentVolumeClaims(testNamespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "volume in the cache", func() bool { return e.m.volume(name) != nil })
+
+	tp.synced.Store(false)
+	e.run()
+	e.clock.Advance(15 * time.Minute)
+	tp.synced.Store(true)
+	waitFor(t, "record of the first run", func() bool { return strings.Contains(logs.String(), "past the retention time") })
+	if !strings.Contains(logs.String(), "Warren deletes them after the delay.") {
+		t.Errorf("the first run did not wait for the delay:\n%s", logs.String())
+	}
+	runs := e.reaps()
+	waitFor(t, "two more runs of the reaper", func() bool { return e.reaps() >= runs+3 })
+	if e.storedVolume(name) == nil {
+		t.Fatal("warren deleted a volume in the delay after the first run")
+	}
+	e.clock.Advance(11 * time.Minute)
+	waitFor(t, "delete of the volume after the delay", func() bool { return e.storedVolume(name) == nil })
+}
+
 const onePolicy = "policies:\n  - {id: kept, name: Kept, scope: user, storage: {retention: %s}%s}\n"
 
 // The reaper uses the policy file of this time. A longer retention time
@@ -932,6 +971,99 @@ func TestRetentionComesFromTheCurrentPolicy(t *testing.T) {
 	e.m.Reap(context.Background())
 	if e.volumeFromAPI(name) != nil {
 		t.Error("the reaper did not use the shorter retention time of the new policy file")
+	}
+}
+
+// The retention time does not count the time in which no usable or blocked
+// policy applied to a volume: no request can get to the sandbox in that time.
+// When the policy comes back after more than the retention time, the volume
+// stays, and its retention time starts again.
+func TestRetentionStartsAgainWhenThePolicyComesBack(t *testing.T) {
+	const entry = "{id: tpl-ret, name: Mine, scope: user, storage: {retention: 24h}}"
+	file := func(id, scope string) string {
+		return "policies:\n  - {id: " + id + ", name: Kept, scope: " + scope + ", storage: {retention: 24h}}\n"
+	}
+	useFile := func(e *testEnv, tp *templatePolicies, text string) {
+		e.t.Helper()
+		set, err := policy.Parse([]byte(text))
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		tp.file.Replace(set)
+	}
+	cases := []struct {
+		name, template string
+		// away makes the policy not usable, and back puts it back.
+		away, back func(e *testEnv, tp *templatePolicies)
+	}{
+		{"a file policy goes away and comes back", "kept",
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("different", "user")) },
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "user")) }},
+		{"a scope changes and changes back", "kept",
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "chat")) },
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "user")) }},
+		{"a user template is held and a person repairs it", "tpl-ret",
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", heldPolicy(e.t, ""), policy.StatusHeld)
+			},
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", userTemplate(e.t, entry), policy.StatusUsable)
+			}},
+		{"a ConfigMap goes away and comes back as a blocked template", "tpl-ret",
+			func(_ *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", policy.Policy{}, policy.StatusAbsent)
+			},
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", blocked(userTemplate(e.t, entry)), policy.StatusBlocked)
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, tp := templateEnv(t, nil)
+			tp.set("tpl-ret", userTemplate(t, entry), policy.StatusUsable)
+			ctx := context.Background()
+			reap := func(name string) {
+				e.m.Reap(ctx)
+				e.waitVolumeVersion(name)
+			}
+			// One volume has a mark from before the change, and one volume
+			// loses its pod after the change.
+			marked := e.stoppedVolume(templateRef(c.template, "alice"))
+			reap(marked)
+			if e.storedVolume(marked).Annotations[AnnotationUnusedSince] == "" {
+				t.Fatal("the test is wrong: the stopped volume has no mark")
+			}
+			later := e.stoppedVolume(templateRef(c.template, "bob"))
+			c.away(e, tp)
+			for range 4 {
+				reap(marked)
+				e.waitVolumeVersion(later)
+				for _, name := range []string{marked, later} {
+					if v := e.storedVolume(name); v == nil {
+						t.Fatal("the reaper deleted a volume with no usable policy")
+					} else if mark := v.Annotations[AnnotationUnusedSince]; mark != "" {
+						t.Errorf("mark of a volume with no usable policy = %q, want none", mark)
+					}
+				}
+				e.clock.Advance(24 * time.Hour)
+			}
+
+			c.back(e, tp)
+			for _, wait := range []time.Duration{0, 11 * time.Minute, 23 * time.Hour} {
+				e.clock.Advance(wait)
+				reap(marked)
+				e.waitVolumeVersion(later)
+				if e.storedVolume(marked) == nil || e.storedVolume(later) == nil {
+					t.Fatalf("a run %s after the previous run deleted a volume before the end of a full retention time from the return", wait)
+				}
+			}
+			// The retention time applies again from the return.
+			e.clock.Advance(time.Hour)
+			e.m.Reap(ctx)
+			if e.storedVolume(marked) != nil || e.storedVolume(later) != nil {
+				t.Error("the reaper did not delete the volumes after the full retention time from the return")
+			}
+		})
 	}
 }
 
@@ -1300,5 +1432,39 @@ func TestReservedVariablesAgreeWithThePolicyPackage(t *testing.T) {
 		if !reservedVariables[v.Name] {
 			t.Errorf("the pod sets %s, which is not in reservedVariables", v.Name)
 		}
+	}
+}
+
+// A different writer can change the volume between the read and the change of
+// a start. The start operation of the management API must then try again. It
+// must not report a success with no pod, and the conflict is no failed start.
+func TestStartTriesAgainAfterAVolumeConflict(t *testing.T) {
+	reg := metrics.New("test")
+	e := newTestEnv(t, func(c *Config) { c.Metrics = reg })
+	req := templateRef("kept", "alice")
+	name := e.stoppedVolume(req)
+	e.m.Reap(context.Background())
+	if e.volumeFromAPI(name).Annotations[AnnotationUnusedSince] == "" {
+		t.Fatal("the reaper did not mark the volume")
+	}
+	e.waitVolumeVersion(name)
+	conflicts := e.conflicts.Load()
+	e.beforeVolumeRequest("patch", name, func(v *corev1.PersistentVolumeClaim) {
+		v.Annotations["example.test/change"] = "1"
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.m.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.conflicts.Load() - conflicts; n != 1 {
+		t.Fatalf("conflicts = %d, want 1", n)
+	}
+	if n := len(e.pods()); n != 1 {
+		t.Errorf("pods after a successful start operation = %d, want 1", n)
+	}
+	if out := metricsText(reg); strings.Contains(out, `warren_sandbox_creates_total{result="error"}`) {
+		t.Errorf("the conflict counts as a failed start:\n%s", out)
 	}
 }
