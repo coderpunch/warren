@@ -470,12 +470,22 @@ var reloadInterval = 30 * time.Second
 
 // watchKeys reads the key file again when its content changes. Thus an
 // administrator can replace the connection key with no restart.
+//
+// Warren loaded the keys some time before the start of this function. Thus
+// the function first puts the keys of its first read into use: a change
+// between the two reads is not lost.
 func watchKeys(ctx context.Context, path string, keys *auth.Keys, logger *slog.Logger) {
 	digest := func() ([sha256.Size]byte, []string, error) {
 		list, err := auth.ReadKeyFile(path)
 		return sha256.Sum256([]byte(strings.Join(list, "\n"))), list, err
 	}
-	last, _, _ := digest()
+	last, list, err := digest()
+	if err == nil {
+		err = keys.Replace(list)
+	}
+	if err != nil {
+		logger.Warn("cannot use the key file. The current keys stay.", "error", err.Error())
+	}
 	ticker := time.NewTicker(reloadInterval)
 	defer ticker.Stop()
 	for {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coderpunch/warren/internal/auth"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/template"
 )
@@ -174,6 +175,42 @@ func TestWatchPoliciesReplacesTheSet(t *testing.T) {
 	// A corrected file comes into use.
 	write("policies:\n  - {id: c, name: C, scope: user}\n")
 	eventually("the corrected file", func() bool { return has("c") && !has("a") })
+}
+
+// The key file changes after warren loaded the keys and before watchKeys
+// starts. The new key comes into use, and the removed key goes away.
+func TestWatchKeysFindsAChangeBeforeItsStart(t *testing.T) {
+	old := reloadInterval
+	reloadInterval = 10 * time.Millisecond
+	defer func() { reloadInterval = old }()
+
+	keyA, keyB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	path := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(path, []byte(keyA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := auth.LoadKeyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(keyB+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchKeys(ctx, path, keys, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !keys.Match(keyB) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !keys.Match(keyB) || keys.Match(keyA) {
+		t.Errorf("new key accepted = %v, removed key accepted = %v, want true and false", keys.Match(keyB), keys.Match(keyA))
+	}
 }
 
 // The host name of a pod with hostNetwork is the name of its node, and
