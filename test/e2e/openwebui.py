@@ -34,45 +34,47 @@ import uuid
 import websockets
 
 # Fixed values of the results with the word "Record" (section 5, "Rule for
-# a result that has the word Record"). None means that the first complete
-# run did not give the value yet: the program then prints the value in a
-# RECORD line and does not compare it. Write the value of the first complete
-# run here, in specification 01, and in protocol.md before e2e.yml goes to
-# the default branch. From that time, a different value is a FAIL.
+# a result that has the word Record"). They are the values of the first
+# complete run (2026-12-25, Open WebUI 0.13.4). A different value is a FAIL.
+# None means that no run gave the value yet: the program then prints the
+# value in a RECORD line and does not compare it. Write the value of the
+# first run that gives it here, in specification 01, and in protocol.md.
 EXPECTED = {
-    "E3 terminal list of alice before a share": None,
-    "E4 calls to warren for a share": None,
-    "E5 reply of Open WebUI to PATCH": None,
-    "E5 reply of Open WebUI to DELETE": None,
-    "E5 calls to warren": None,
-    "E5 body has the detail text of warren": None,
-    "E10 instance call in the time of the case (Q6, path A)": None,
-    "E14 reply for the model e2e-private": None,
-    "E18 Location of /c at the client": None,
-    "E20 instance call in the time of the case (Q6, path B)": None,
-    "E22 close code": None,
+    "E3 terminal list of alice before a share": [],
+    "E4 calls to warren for a share": "one GET with the status 200 for each share, and no write call",
+    "E5 reply of Open WebUI to PATCH": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
+    "E5 reply of Open WebUI to DELETE": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
+    "E5 calls to warren": ["GET 200", "PATCH 403", "GET 200", "DELETE 403"],
+    "E5 body has the detail text of warren": [True, True],
+    "E10 instance call in the time of the case (Q6, path A)": False,
+    "E14 reply for the model e2e-private": [403, "Model access denied"],
+    "E18 Location of /c at the client": "/api/v1/terminals/template:warren:personal/proxy/8765/x",
+    "E20 instance call in the time of the case (Q6, path B)": False,
+    "E22 close code": 4003,
+    # Only a slow start gives this value (the row of E23). The first complete
+    # run had no slow start.
     "E23 close code of the first WebSocket": None,
-    "E24 close of the terminal WebSocket": None,
-    "E24 close of the events WebSocket": None,
-    "E24 close of the relay WebSocket": None,
-    "E26 close code": None,
-    "E27 result": None,
-    "E30 instance call in the time of the case (Q6, path C)": None,
-    "E55 step 1 reply": None,
-    "E55 step 1 pod of alice stops": None,
-    "E55 step 2 reply": None,
-    "E55 step 2 call to warren": None,
-    "E62 close at the client": None,
-    "E70 reply for bob": None,
-    "E70 request of bob comes to warren": None,
-    "E80 reply of Open WebUI to POST": None,
-    "E83 reply of Open WebUI to PATCH": None,
-    "E83 body has the detail text of warren": None,
-    "E84 PATCH comes to warren": None,
-    "E84 reply of Open WebUI to PATCH": None,
-    "E85 POST comes to warren": None,
-    "E85 reply of Open WebUI to POST": None,
-    "E86 close at the client": None,
+    "E24 close of the terminal WebSocket": [1012, ""],
+    "E24 close of the events WebSocket": [1012, ""],
+    "E24 close of the relay WebSocket": [1012, ""],
+    "E26 close code": 4004,
+    "E27 result": "Open WebUI closes with 4003 and the text Instance access denied, and warren gets no request",
+    "E30 instance call in the time of the case (Q6, path C)": False,
+    "E55 step 1 reply": [403, "Terminal connection write access required"],
+    "E55 step 1 pod of alice stops": False,
+    "E55 step 2 reply": [403, "Terminal connection write access required"],
+    "E55 step 2 call to warren": False,
+    "E62 close at the client": [1012, ""],
+    "E70 reply for bob": [403, "Instance access denied"],
+    "E70 request of bob comes to warren": False,
+    "E80 reply of Open WebUI to POST": 201,
+    "E83 reply of Open WebUI to PATCH": [422, "memory_limit: the value must be from 16Mi to 1Gi"],
+    "E83 body has the detail text of warren": True,
+    "E84 PATCH comes to warren": True,
+    "E84 reply of Open WebUI to PATCH": [409, "The scope cannot change while the terminal has instances. Delete the instances first."],
+    "E85 POST comes to warren": True,
+    "E85 reply of Open WebUI to POST": [422, "image: the server does not permit this image"],
+    "E86 close at the client": [1012, ""],
 }
 
 # The predictions of the documents for the values above (section 5 and

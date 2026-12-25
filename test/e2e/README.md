@@ -3,8 +3,8 @@
 This test sends each request through a real Open WebUI to warren. It uses the kind cluster of `test/cluster/`, installs warren with the Helm chart of `deploy/helm/warren`, and starts Open WebUI and a simulated model server in the cluster.
 The design is in [docs/specs/01-end-to-end-test.md](../../docs/specs/01-end-to-end-test.md). The text below calls it "the specification".
 
-Status: no run of this test exists yet (2026-12-05). The scripts and the workflow are complete, but no person and no workflow ran them.
-Thus the results with the word "Record" have no fixed value (section 5), and [docs/protocol.md](../../docs/protocol.md) has only the predictions of the source code of Open WebUI for them.
+Status: the first complete run was on 2026-12-25 (run 51797728508 of the workflow), and each case passed.
+The results with the word "Record" have the values of that run (section 5). [docs/protocol.md](../../docs/protocol.md) also has them.
 
 ## 1. What the test covers
 
@@ -92,7 +92,7 @@ PYTHON=/path/to/venv/bin/python test/e2e/run.sh
 
 The script makes a new connection key and new passwords for each run. They are only in the two Secrets and in the environment of the test program. The repository has no fixed key for this test.
 
-No run exists, thus the time of a run is not known. The longest waits are in E60 (a maximum of 150 seconds), in E61 (two waits of a maximum of 200 seconds each), in E62 (a maximum of 240 seconds), and in E86 (a maximum of 60 seconds for the delete call and 240 seconds for the ConfigMap).
+The run of 2026-12-25 needed 14 minutes on a GitHub runner. The longest waits are in E60 (a maximum of 150 seconds), in E61 (two waits of a maximum of 200 seconds each), in E62 (a maximum of 240 seconds), and in E86 (a maximum of 60 seconds for the delete call and 240 seconds for the ConfigMap).
 
 After the run, these files are in this directory:
 
@@ -108,9 +108,8 @@ Git ignores the two files.
 Some results are facts that the documents do not give for Open WebUI 0.13.4 (specification, section 5, "Rule for a result that has the word Record").
 
 - The table `PREDICTED` at the top of `openwebui.py` has the predictions of the documents. A `RECORD` line shows the prediction, but the prediction is not a pass condition.
-- The table `EXPECTED` has the fixed values. At this time each value is `None`: the program prints the value and does not compare it.
-- After the first complete run, write each value into `docs/protocol.md`, into the row of the case in the specification, and into `EXPECTED`. Do this before `e2e.yml` goes to the default branch.
-- From that time, a different value makes the case fail. Thus a nightly run finds a change of Open WebUI.
+- The table `EXPECTED` has the fixed values, from the first complete run. A different value makes the case fail. Thus a nightly run finds a change of Open WebUI.
+- One value is `None`: the close code of E23, which only a slow start gives. The program prints it and does not compare it. After the first run that prints it, write the value into `docs/protocol.md`, into the row of the case in the specification, and into `EXPECTED`.
 
 ## 6. The stop condition
 
