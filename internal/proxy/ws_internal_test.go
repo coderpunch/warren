@@ -44,6 +44,21 @@ func (l *stoppedLease) notified() time.Time {
 	return l.notifiedAt
 }
 
+// wsServer is the server of wsPair.
+func wsServer(t *testing.T) (*httptest.Server, <-chan *websocket.Conn) {
+	accepted := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}))
+	t.Cleanup(srv.Close)
+	return srv, accepted
+}
+
 // wsPair returns the two ends of one WebSocket: the end of the server, as
 // warren has it, and the end of the peer.
 func wsPair(t *testing.T, srv *httptest.Server, accepted <-chan *websocket.Conn) (warren, peer *websocket.Conn) {
@@ -90,16 +105,7 @@ func readClose(conn *websocket.Conn) (int, string, time.Time) {
 // examines Done before it selects the code for the client.
 func TestFinishWhenTheSandboxStopsWhileDoneIsClosed(t *testing.T) {
 	const cause = "The terminal restarts: maximum lifetime"
-	accepted := make(chan *websocket.Conn, 1)
-	upgrader := websocket.Upgrader{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		accepted <- conn
-	}))
-	defer srv.Close()
+	srv, accepted := wsServer(t)
 
 	for i := 0; i < 64; i++ {
 		client, clientPeer := wsPair(t, srv, accepted)
@@ -154,6 +160,68 @@ func TestFinishWhenTheSandboxStopsWhileDoneIsClosed(t *testing.T) {
 		}
 		if at.IsZero() || at.After(sb.at) {
 			t.Errorf("run %d: Notified at %v, close message at the sandbox at %v; want Notified first", i, at, sb.at)
+		}
+	}
+}
+
+// The sandbox closes with the code 1000, and a write of the client pump to
+// the sandbox fails because of that. The client continues to send input, and
+// it reads the output slowly. It gets all the output and the code 1000.
+//
+// The two events are both ready when finish starts. Go selects one of the
+// two at random. Thus the loop runs the two paths.
+func TestFinishReadsTheClientAfterAFailedWriteToTheSandbox(t *testing.T) {
+	const messages = 100
+	srv, accepted := wsServer(t)
+	for i := 0; i < 16; i++ {
+		client, clientPeer := wsPair(t, srv, accepted)
+		sandbox, sandboxPeer := wsPair(t, srv, accepted)
+		s := &session{proxy: &Proxy{closing: make(chan struct{})}, client: client, sandbox: sandbox,
+			lease: &stoppedLease{done: make(chan struct{})}}
+		go func() { _, _, _ = readClose(sandboxPeer) }()
+
+		// The input of the client. It stops when the client answers the
+		// close message.
+		chunk := make([]byte, 4<<10)
+		go func() {
+			for clientPeer.WriteMessage(websocket.BinaryMessage, chunk) == nil {
+			}
+		}()
+		type result struct {
+			messages int
+			err      error
+		}
+		atClient := make(chan result, 1)
+		go func() {
+			_ = clientPeer.SetReadDeadline(time.Now().Add(10 * time.Second))
+			for n := 0; ; n++ {
+				if _, _, err := clientPeer.ReadMessage(); err != nil {
+					atClient <- result{n, err}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		for n := 0; n < messages; n++ {
+			if err := client.WriteMessage(websocket.BinaryMessage, make([]byte, 4<<10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sandboxDone := make(chan closeInfo, 1)
+		sandboxDone <- closeInfo{side: sideSandbox, code: websocket.CloseNormalClosure}
+		clientDone := make(chan closeInfo, 1)
+		clientDone <- closeInfo{side: sideSandbox, code: websocket.CloseAbnormalClosure, writeFailed: true}
+		if audit := s.finish(clientDone, sandboxDone); audit != "closed by sandbox, code 1000" {
+			t.Errorf("run %d: audit text = %q", i, audit)
+		}
+		// ServeWS closes the connections after finish.
+		client.Close()
+		sandbox.Close()
+		got := <-atClient
+		if got.messages != messages || !websocket.IsCloseError(got.err, websocket.CloseNormalClosure) {
+			t.Errorf("run %d: the client got %d of %d messages, then %v; want all messages and the code 1000",
+				i, got.messages, messages, got.err)
 		}
 	}
 }

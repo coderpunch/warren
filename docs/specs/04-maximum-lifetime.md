@@ -261,6 +261,7 @@ Rules for the holder of a lease:
 
 - A WebSocket relay waits for `Done` together with its two connections (`session.finish`). On `Done`, it sends the code 1012 and the text of `Cause` to the client.
 - The relay calls `Notified` immediately after that write returns, with a success or with a failure. Then it sends the code 1001 to the sandbox. It then waits for the close replies, as it does at the stop of warren.
+- After a failed write to the sandbox, the relay continues to read the client and discards its input, until the reply to the close message or the end of the close wait. If not, the client can lose the last output and the close code.
 - Thus the sandbox has no effect on the time of `Notified`. A sandbox that does not answer the close message cannot delay a stop.
 - When the sandbox side of a relay stops first, the relay examines `Done` before it selects the code for the client. If `Done` is closed, the client gets the code 1012 and the text of `Cause`.
 - If `Done` is open at that time and the sandbox gave no close code, the relay waits a maximum of 1 second for `Done`. This is the condition that gives the code 1011 at this time. A real failure of a sandbox thus gets to the client a maximum of 1 second later.

@@ -679,10 +679,32 @@ func (s *session) copyMessages(dst, src *websocket.Conn, fromClient bool, mt int
 func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	var first closeInfo
 	clientRunning, sandboxRunning := true, true
+	// clientEnd gets a value when nothing reads the client any more. After a
+	// failed write to the sandbox, the client pump stops, but the client can
+	// continue to send. If a connection closes with input that nothing read,
+	// Linux discards the output that waits, and the close message with it.
+	// Thus read and discard until the client answers the close message.
+	clientEnd := clientDone
+	pumpStopped := func(info closeInfo) {
+		if !info.writeFailed {
+			clientRunning = false
+			return
+		}
+		drained := make(chan closeInfo, 1)
+		clientEnd = drained
+		go func() {
+			for {
+				if _, _, err := s.client.NextReader(); err != nil {
+					drained <- readFailure(sideClient, err)
+					return
+				}
+			}
+		}()
+	}
 	take := func(info closeInfo, fromClientPump bool) {
 		first = info
 		if fromClientPump {
-			clientRunning = false
+			pumpStopped(info)
 		} else {
 			sandboxRunning = false
 		}
@@ -716,7 +738,7 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 		}
 		select {
 		case info := <-clientDone:
-			clientRunning = false
+			pumpStopped(info)
 			if !info.writeFailed {
 				first = info
 			}
@@ -778,8 +800,8 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	defer closeTimer.Stop()
 	for clientRunning || sandboxRunning {
 		select {
-		case <-clientDone:
-			clientRunning = false
+		case info := <-clientEnd:
+			pumpStopped(info)
 		case <-sandboxDone:
 			sandboxRunning = false
 		case <-closeTimer.C:
@@ -787,7 +809,7 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 			_ = s.client.Close()
 			_ = s.sandbox.Close()
 			if clientRunning {
-				<-clientDone
+				<-clientEnd
 			}
 			if sandboxRunning {
 				<-sandboxDone
