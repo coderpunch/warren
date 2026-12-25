@@ -133,6 +133,28 @@ func (m *Manager) refuseFileVolume(ref scope.Ref) error {
 	return nil
 }
 
+// volumeStaysWithTemplate reads the volume of a new pod of a user template from
+// the API server. It returns backend.ErrStartFailed when the volume is of a
+// file policy. A different warren process with a different policy file can
+// take the volume after ensureVolume read it, use it, and stop its pod before
+// this start makes a pod. The pod of this start has the name of the sandbox,
+// thus no pod of a file policy can use the volume after this check while the
+// pod exists.
+func (m *Manager) volumeStaysWithTemplate(ctx context.Context, ref scope.Ref) error {
+	cur, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Get(ctx, ref.Name(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		// The pod cannot start. The reaper stops it (volumeGone).
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the volume: %w", err)
+	}
+	if mustRefuse(ref, cur.Labels) {
+		return m.refuseFileObject(ref, backend.ErrStartFailed)
+	}
+	return nil
+}
+
 // refuseFileSandbox returns errFileObject when the pod or the volume of the
 // name is of a file policy and the request is of a user template.
 func (m *Manager) refuseFileSandbox(ref scope.Ref) error {

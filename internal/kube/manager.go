@@ -896,6 +896,10 @@ func podTerminal(pod *corev1.Pod) bool {
 // caller waits. The pod events usually wake the caller before that time.
 const pollInterval = time.Second
 
+// newVolumePause is the time between two attempts to delete the new volume of
+// a start that failed, when the volume changed at the same time.
+const newVolumePause = 100 * time.Millisecond
+
 // Acquire gives a lease on a sandbox. It starts the sandbox if it does not
 // exist, and waits until it is ready or until the context ends. When the
 // context ends first, the start continues, and a subsequent call can
@@ -1792,6 +1796,9 @@ func volumeMatches(pvc *corev1.PersistentVolumeClaim, pol policy.Policy) bool {
 // whether it made the pod. It returns errWait if the volume is not usable at
 // this time. If the pod exists already, it returns false with no error.
 //
+// For a start of a user template, it reads the volume again after it made the
+// pod (volumeStaysWithTemplate).
+//
 // It reads the policy again after it made the volume, and again after it
 // made the pod (docs/specs/06-writable-templates.md, section 7.5). If the
 // template is not usable at that time, or its scope is not the scope of the
@@ -1853,26 +1860,40 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		// of the failure.
 		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		switch p, err := pods.Get(c, name, metav1.GetOptions{}); {
-		case err == nil && (secretName == "" || p.Labels[LabelStart] != secretName):
-			return
-		case err != nil && !apierrors.IsNotFound(err):
-			m.cfg.Logger.Warn("cannot delete the empty volume of a start that failed", "sandbox", name, "error", err.Error())
-			return
-		}
 		pvcs := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace)
-		deleted := false
-		var err error
-		if req.Ref.UserTemplate {
+		// remove does one attempt. again is true when the volume changed at
+		// the same time, and the caller must try again.
+		remove := func() (deleted, again bool, err error) {
+			p, err := pods.Get(c, name, metav1.GetOptions{})
+			if err == nil && (secretName == "" || p.Labels[LabelStart] != secretName) {
+				return false, false, nil
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, false, err
+			}
+			if !req.Ref.UserTemplate {
+				err := pvcs.Delete(c, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &newVolume}})
+				return err == nil, false, err
+			}
 			// A start of a file policy in a different process can take the
 			// volume at the same time (adoptVolume). It then stays.
-			var cur *corev1.PersistentVolumeClaim
-			if cur, err = pvcs.Get(c, name, metav1.GetOptions{}); err == nil && cur.UID == newVolume && templateMade(cur.Labels) {
-				deleted, err = m.deleteTemplateVolume(c, cur)
+			cur, err := pvcs.Get(c, name, metav1.GetOptions{})
+			if err != nil || cur.UID != newVolume || cur.DeletionTimestamp != nil || !templateMade(cur.Labels) {
+				return false, false, err
 			}
-		} else {
-			err = pvcs.Delete(c, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &newVolume}})
-			deleted = err == nil
+			deleted, err = m.deleteTemplateVolume(c, cur)
+			return deleted, !deleted && err == nil, err
+		}
+		deleted, again, err := remove()
+		for again {
+			// Kubernetes writes a new volume some times, for example for its
+			// storage class. No later pass deletes this volume.
+			select {
+			case <-c.Done():
+				again, err = false, c.Err()
+			case <-time.After(newVolumePause):
+				deleted, again, err = remove()
+			}
 		}
 		switch {
 		case deleted:
@@ -1970,7 +1991,11 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		}
 		return false, err
 	}
-	if err := readAgain(); err != nil {
+	err = readAgain()
+	if err == nil && pol.Persistent() && req.Ref.UserTemplate {
+		err = m.volumeStaysWithTemplate(ctx, req.Ref)
+	}
+	if err != nil {
 		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		zero := int64(0)
@@ -1979,7 +2004,9 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		// below.
 		if derr := pods.Delete(c, name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pod.UID}}); derr != nil && !apierrors.IsNotFound(derr) {
 			// The reaper stops the pod: it has no policy, or the policy
-			// refuses the start.
+			// refuses the start. If the volume is of a file policy, the pod
+			// has no Secret after removeStartObjects. It then gives no
+			// lease, and the next request stops it.
 			m.cfg.Logger.Warn("cannot delete the pod of a start that the policy refused", "sandbox", name, "error", errorText(derr))
 		}
 		removeStartObjects()

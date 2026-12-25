@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -434,6 +435,9 @@ func TestFilePolicyTakesATemplateVolume(t *testing.T) {
 				waitFor(t, "end of the pod of the template", func() bool { return e.m.pod(name) == nil })
 				e.wantVolume(name, uid, SourceTemplate)
 			}
+			if p := e.m.pod(name); by != "request" && p != nil && p.UID == pod {
+				t.Errorf("the pod of the template operates after the %s", by)
+			}
 			res := e.acquireAsync(context.Background(), e.m, file)
 			waitFor(t, "pod of the file policy", func() bool { p := e.m.pod(name); return p != nil && p.UID != pod })
 			e.makeReady(name)
@@ -578,6 +582,133 @@ func TestFailedTemplateStartKeepsAnAdoptedVolume(t *testing.T) {
 	}
 }
 
+// Kubernetes refuses the pod of a user template and writes the new volume of
+// that start at the same time, some times. The volume goes away.
+func TestFailedTemplateStartDeletesAVolumeThatChanges(t *testing.T) {
+	e := newSourceEnv(t, sourceRules, nil)
+	e.makeTemplate(usableData, false, policy.StatusUsable)
+	req := templateRef(sharedID, "alice")
+	name := req.Ref.Name()
+	e.client.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), name, errors.New("test"))
+	})
+	var writes atomic.Int64
+	e.client.PrependReactor("delete", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if v := e.storedVolume(name); v != nil && writes.Add(1) <= 5 {
+			e.storeVolume(v)
+		}
+		return false, nil, nil
+	})
+	if _, err := e.m.Acquire(context.Background(), req); err == nil {
+		t.Fatal("no error of the start")
+	}
+	if v := e.storedVolume(name); v != nil || e.conflicts.Load() != 5 {
+		t.Errorf("volume after the start: %+v, %d conflicts, want 5", v, e.conflicts.Load())
+	}
+	if n := len(withReason(logRecords(t, e.logs, "volume deleted"), "start_failed")); n != 1 {
+		t.Errorf("%d records of the delete, want 1", n)
+	}
+}
+
+// The volume cache does not show the volume of a file policy: the start of a
+// user template finds the source on the API server, before it writes an
+// object.
+func TestTemplateStartReadsTheSourceFromTheAPIServer(t *testing.T) {
+	e := newSourceEnv(t, withFilePolicy(sharedID, ""), nil)
+	name := e.stoppedVolume(fileRef(sharedID, "alice"))
+	e.makeTemplate(usableData, false, policy.StatusUsable)
+	e.file(sourceRules)
+	e.m.Reap(context.Background())
+	e.waitVolumeVersion(name)
+	version := e.storedVolume(name).ResourceVersion
+	req := templateRef(sharedID, "alice")
+	pol, _ := e.source.Lookup(sharedID)
+	e.client.ClearActions()
+	// createObjects does not read the cache. start examines the cache first.
+	if made, err := e.m.createObjects(context.Background(), name, req, pol); made || !errors.Is(err, backend.ErrStartFailed) {
+		t.Errorf("createObjects = %v, %v, want ErrStartFailed", made, err)
+	}
+	for _, a := range e.client.Actions() {
+		if verb := a.GetVerb(); verb != "get" {
+			t.Errorf("the start sent the request %s %s", verb, a.GetResource().Resource)
+		}
+	}
+	if v := e.storedVolume(name); v == nil || v.ResourceVersion != version {
+		t.Errorf("the volume of the file policy changed: %+v", v)
+	}
+}
+
+// A second process has a file policy with the ID. It takes the volume, uses
+// it, and stops its pod between the volume read and the pod create request of
+// a start of the user template. The template gets no lease on the volume, also
+// when the delete request of the new pod fails.
+func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete of the pod fails: %v", fails), func(t *testing.T) {
+			e := newSourceEnv(t, sourceRules, nil)
+			e.makeTemplate(usableData, false, policy.StatusUsable)
+			req, file := templateRef(sharedID, "alice"), fileRef(sharedID, "alice")
+			name := e.stoppedVolume(req)
+			uid := e.volumeUID(name)
+
+			cfg := e.m.cfg
+			cfg.Policies, cfg.Templates = policy.NewStore(parsePolicies(t, withFilePolicy(sharedID, ""))), nil
+			other := e.newManager(cfg)
+			var once sync.Once
+			var refuse atomic.Bool
+			cfg = e.m.cfg
+			cfg.Client = &createHook{Interface: e.client, before: func() error {
+				once.Do(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					res := e.acquireAsync(ctx, other, file)
+					waitFor(t, "pod of the file policy", func() bool { return e.m.pod(name) != nil })
+					e.makeReady(name)
+					r := <-res
+					if r.err != nil {
+						t.Errorf("lease of the file policy: %v", r.err)
+						return
+					}
+					r.lease.Release()
+					if err := other.Stop(ctx, file.Ref); err != nil {
+						t.Error(err)
+					}
+					waitFor(t, "end of the pod of the file policy", func() bool { return len(e.pods()) == 0 })
+					refuse.Store(fails)
+				})
+				return nil
+			}}
+			e.client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if refuse.Swap(false) {
+					return true, nil, errors.New("refused by the test")
+				}
+				return false, nil, nil
+			})
+			m := e.newManager(cfg)
+			if err := m.start(context.Background(), req, false); !errors.Is(err, backend.ErrStartFailed) {
+				t.Errorf("start = %v, want ErrStartFailed", err)
+			}
+			if n := len(e.pods()); n != map[bool]int{false: 0, true: 1}[fails] {
+				t.Fatalf("%d pods after the start", n)
+			}
+			if fails {
+				e.makeReady(name)
+				waitFor(t, "ready pod in the cache", func() bool { p := m.pod(name); return p != nil && podReady(p) })
+				waitFor(t, "source in the cache", func() bool { return !templateMade(m.volume(name).Labels) })
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := m.Acquire(ctx, req); !errors.Is(err, backend.ErrStartFailed) {
+				t.Errorf("Acquire = %v, want ErrStartFailed", err)
+			}
+			if n := len(e.pods()); n != 0 {
+				t.Errorf("%d pods stay", n)
+			}
+			e.wantVolume(name, uid, SourceFile)
+		})
+	}
+}
+
 // The policy of an ID changes between a user template and a file policy
 // after the request got its permission, or in the middle of its start. The
 // request gets ErrNotReady: a new request then gets the rules of the new
@@ -666,6 +797,28 @@ func TestTemplateDeleteStopsForAFilePolicy(t *testing.T) {
 		t.Errorf("DeleteTemplate = %d, %d, %d, %v; want one volume", pods, volumes, starts, err)
 	}
 	e.wantVolume(name, uid, SourceTemplate)
+}
+
+// The delete call of a user template does not stop the pod of a previous file
+// policy, and does not wait for it.
+func TestTemplateDeleteKeepsAFilePod(t *testing.T) {
+	e := newSourceEnv(t, withFilePolicy(sharedID, ""), nil)
+	req := fileRef(sharedID, "alice")
+	name := req.Ref.Name()
+	lease := e.acquire(req)
+	defer lease.Release()
+	e.makeTemplate(usableData, true, policy.StatusDeleting)
+	e.file(sourceRules)
+	uid := e.volumeUID(name)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if pods, volumes, starts, err := e.m.DeleteTemplate(ctx, sharedID); pods+volumes+starts != 0 || err != nil {
+		t.Errorf("DeleteTemplate = %d, %d, %d, %v; want no object", pods, volumes, starts, err)
+	}
+	if p := e.m.pod(name); p == nil || stopDecided(p) || e.podDeletes(name) != 0 || isDone(lease) {
+		t.Errorf("the delete of the template stopped the pod of the file policy: %+v", p)
+	}
+	e.wantVolume(name, uid, SourceFile)
 }
 
 // The normal life of the objects of a user template with no file policy:
