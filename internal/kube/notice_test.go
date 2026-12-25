@@ -1156,4 +1156,23 @@ func TestRefusedPodDeleteHasAPause(t *testing.T) {
 		}
 		check(t, e, req.Ref.Name())
 	})
+	t.Run("request for a pod that refuses its key", func(t *testing.T) {
+		t.Parallel()
+		e := newTestEnv(t, func(c *Config) {
+			c.Verify = func(context.Context, backend.Target) error { return errBadKey }
+		})
+		req := userRef("alice")
+		refuse(e)
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		res := e.acquireAsync(ctx, e.m, req)
+		waitFor(t, "pod", func() bool { return e.m.pod(req.Ref.Name()) != nil })
+		e.makeReady(req.Ref.Name())
+		// The pod counts one time. Thus the request gets no error about the
+		// key, and it waits.
+		if err := (<-res).err; !errors.Is(err, backend.ErrNotReady) {
+			t.Errorf("Acquire = %v, want ErrNotReady", err)
+		}
+		check(t, e, req.Ref.Name())
+	})
 }

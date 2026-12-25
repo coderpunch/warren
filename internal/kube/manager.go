@@ -345,6 +345,9 @@ type Manager struct {
 type badKey struct {
 	count int
 	last  time.Time
+	// uid is the UID of the last pod that counted. Several requests can
+	// examine one pod at the same time, and each pod counts one time.
+	uid types.UID
 }
 
 // unreachableLimit is the time after which warren stops a ready pod that it
@@ -1009,15 +1012,21 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// has no use for warren.
 		m.mu.Lock()
 		bad := m.badKeys[name]
-		bad.count++
-		bad.last = m.now()
-		m.badKeys[name] = bad
+		if bad.uid != pod.UID {
+			bad.count++
+			bad.last = m.now()
+			bad.uid = pod.UID
+			m.badKeys[name] = bad
+		}
 		m.mu.Unlock()
-		_ = m.deletePod(ctx, pod, "bad_key", false)
+		stopErr := m.deletePod(ctx, pod, "bad_key", false)
 		if bad.count >= maxBadKeys {
 			m.cfg.Logger.Warn("a sandbox refuses its key again. Examine the image of the sandbox.",
 				"sandbox", name, "count", bad.count)
 			return nil, fmt.Errorf("the sandbox refused its key %d times", bad.count)
+		}
+		if stopErr != nil {
+			return nil, errStopFailed
 		}
 		return nil, nil
 	}
