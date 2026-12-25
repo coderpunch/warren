@@ -1390,6 +1390,11 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 		}
 		m.mu.Unlock()
 		switch {
+		case errors.Is(err, errWait):
+			// The volume changed after the read of this start, or it is in
+			// deletion. This is not a failure. The caller tries again.
+			done <- err
+			return
 		case errors.Is(err, backend.ErrTemplateRules):
 			// The second read of the policy in createObjects refused
 			// the start.
@@ -1718,7 +1723,8 @@ func volumeMatches(pvc *corev1.PersistentVolumeClaim, pol policy.Policy) bool {
 }
 
 // createObjects makes the volume, the Secret, and the pod. It reports
-// whether it made the pod.
+// whether it made the pod. It returns errWait if the volume is not usable at
+// this time. If the pod exists already, it returns false with no error.
 //
 // It reads the policy again after it made the volume, and again after it
 // made the pod (docs/specs/06-writable-templates.md, section 7.5). If the
@@ -1745,8 +1751,11 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 	var newVolume types.UID
 	if pol.Persistent() {
 		ok, uid, err := m.ensureVolume(ctx, name, req, pol)
-		if err != nil || !ok {
+		if err != nil {
 			return false, err
+		}
+		if !ok {
+			return false, errWait
 		}
 		newVolume = uid
 	}

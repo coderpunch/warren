@@ -17,6 +17,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/scope"
 )
@@ -1431,5 +1432,39 @@ func TestReservedVariablesAgreeWithThePolicyPackage(t *testing.T) {
 		if !reservedVariables[v.Name] {
 			t.Errorf("the pod sets %s, which is not in reservedVariables", v.Name)
 		}
+	}
+}
+
+// A different writer can change the volume between the read and the change of
+// a start. The start operation of the management API must then try again. It
+// must not report a success with no pod, and the conflict is no failed start.
+func TestStartTriesAgainAfterAVolumeConflict(t *testing.T) {
+	reg := metrics.New("test")
+	e := newTestEnv(t, func(c *Config) { c.Metrics = reg })
+	req := templateRef("kept", "alice")
+	name := e.stoppedVolume(req)
+	e.m.Reap(context.Background())
+	if e.volumeFromAPI(name).Annotations[AnnotationUnusedSince] == "" {
+		t.Fatal("the reaper did not mark the volume")
+	}
+	e.waitVolumeVersion(name)
+	conflicts := e.conflicts.Load()
+	e.beforeVolumeRequest("patch", name, func(v *corev1.PersistentVolumeClaim) {
+		v.Annotations["example.test/change"] = "1"
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.m.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.conflicts.Load() - conflicts; n != 1 {
+		t.Fatalf("conflicts = %d, want 1", n)
+	}
+	if n := len(e.pods()); n != 1 {
+		t.Errorf("pods after a successful start operation = %d, want 1", n)
+	}
+	if out := metricsText(reg); strings.Contains(out, `warren_sandbox_creates_total{result="error"}`) {
+		t.Errorf("the conflict counts as a failed start:\n%s", out)
 	}
 }
