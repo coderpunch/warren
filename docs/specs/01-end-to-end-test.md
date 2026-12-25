@@ -560,7 +560,7 @@ The file `renovate.json` of this time does not do this. No manager reads a file 
 Make these two changes to `renovate.json`:
 
 1. Add the manager `kubernetes` with the file pattern `/^test/e2e/manifests\.yaml$/`. Renovate then finds the images of that file, with the tag and the digest.
-2. Add a package rule for `ghcr.io/open-webui/open-webui` with `automerge: false`, as the rule for Open Terminal has. The rule applies to all update types. Put it after the rule that merges digest, patch, and pin updates.
+2. Add a package rule for `ghcr.io/open-webui/open-webui` with `automerge: false`, as the rule for Open Terminal has. The rule applies to all update types. Put it after the rule that merges patch, minor, and pin updates.
 
 After the change, make sure that the dependency list of Renovate has the Open WebUI image, the Python image, and the package `websockets`.
 The Python image and the package follow the general rules of `renovate.json`. Renovate finds `requirements.txt` with its manager `pip_requirements`.

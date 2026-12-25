@@ -6,7 +6,7 @@
 # The build stage operates on the platform of the builder and makes the
 # binary for the platform of the image. Thus a build for a different
 # platform needs no emulator.
-FROM --platform=$BUILDPLATFORM golang:1.27@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH

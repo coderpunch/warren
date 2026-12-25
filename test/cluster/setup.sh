@@ -6,12 +6,12 @@ cd "$(dirname "$0")"
 
 NAME=warren-dev
 NODE="$NAME-control-plane"
-CALICO_VERSION="${CALICO_VERSION:-v3.31.0}"
+CALICO_VERSION="${CALICO_VERSION:-v3.33.1}"
 # The SHA-256 value of manifests/calico.yaml of CALICO_VERSION. The release
 # workflow runs this script, thus the manifest must be the expected file.
 # Change this value together with CALICO_VERSION. For a different version,
 # set the two variables.
-CALICO_SHA256="${CALICO_SHA256:-1990b1cec14002790718bb960b1b8445eb7b896cd16c32e952309f35a9026981}"
+CALICO_SHA256="${CALICO_SHA256:-3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495}"
 # Set CALICO_REGISTRY=docker.io when the network cannot connect to quay.io.
 CALICO_REGISTRY="${CALICO_REGISTRY:-quay.io}"
 K="docker exec -i $NODE kubectl"
