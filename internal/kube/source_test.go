@@ -641,10 +641,10 @@ func TestTemplateStartReadsTheSourceFromTheAPIServer(t *testing.T) {
 // A second process has a file policy with the ID. It takes the volume, uses
 // it, and stops its pod between the volume read and the pod create request of
 // a start of the user template. The template gets no lease on the volume, also
-// when the delete request of the new pod fails.
+// when the delete requests of the new pod and of its Secret fail.
 func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
 	for _, fails := range []bool{false, true} {
-		t.Run(fmt.Sprintf("delete of the pod fails: %v", fails), func(t *testing.T) {
+		t.Run(fmt.Sprintf("the deletes fail: %v", fails), func(t *testing.T) {
 			e := newSourceEnv(t, sourceRules, nil)
 			e.makeTemplate(usableData, false, policy.StatusUsable)
 			req, file := templateRef(sharedID, "alice"), fileRef(sharedID, "alice")
@@ -655,7 +655,7 @@ func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
 			cfg.Policies, cfg.Templates = policy.NewStore(parsePolicies(t, withFilePolicy(sharedID, ""))), nil
 			other := e.newManager(cfg)
 			var once sync.Once
-			var refuse atomic.Bool
+			var refuse, refuseSecret atomic.Bool
 			cfg = e.m.cfg
 			cfg.Client = &createHook{Interface: e.client, before: func() error {
 				once.Do(func() {
@@ -675,11 +675,18 @@ func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
 					}
 					waitFor(t, "end of the pod of the file policy", func() bool { return len(e.pods()) == 0 })
 					refuse.Store(fails)
+					refuseSecret.Store(fails)
 				})
 				return nil
 			}}
 			e.client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 				if refuse.Swap(false) {
+					return true, nil, errors.New("refused by the test")
+				}
+				return false, nil, nil
+			})
+			e.client.PrependReactor("delete", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if refuseSecret.Swap(false) {
 					return true, nil, errors.New("refused by the test")
 				}
 				return false, nil, nil
@@ -707,6 +714,42 @@ func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
 			e.wantVolume(name, uid, SourceFile)
 		})
 	}
+}
+
+// The read of the volume after the pod create request fails. The start does
+// not know the source of the volume, thus it removes its pod and its Secret.
+// The volume stays.
+func TestTemplateStartNeedsTheSecondReadOfTheVolume(t *testing.T) {
+	e := newSourceEnv(t, sourceRules, nil)
+	e.makeTemplate(usableData, false, policy.StatusUsable)
+	req := templateRef(sharedID, "alice")
+	name := e.stoppedVolume(req)
+	uid := e.volumeUID(name)
+	// The Secret of the previous pod stays until a run of the reaper.
+	secrets := len(e.secrets())
+	var fail atomic.Bool
+	e.client.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if fail.Swap(false) {
+			return true, nil, errors.New("refused by the test")
+		}
+		return false, nil, nil
+	})
+	cfg := e.m.cfg
+	cfg.Client = &createHook{Interface: e.client, before: func() error {
+		fail.Store(true)
+		return nil
+	}}
+	m := e.newManager(cfg)
+	if err := m.start(context.Background(), req, false); err == nil || errors.Is(err, errWait) {
+		t.Errorf("start = %v, want the error of the read", err)
+	}
+	if fail.Load() {
+		t.Error("the start did not read the volume again")
+	}
+	if p, s := len(e.pods()), len(e.secrets())-secrets; p != 0 || s != 0 {
+		t.Errorf("%d pods and %d Secrets of the start stay", p, s)
+	}
+	e.wantVolume(name, uid, SourceTemplate)
 }
 
 // The policy of an ID changes between a user template and a file policy

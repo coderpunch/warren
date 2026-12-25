@@ -1006,6 +1006,14 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// A pod that a warren process decided to stop gets no new lease.
 		// The caller waits, as for a pod in deletion.
 		return nil, nil
+	case usesVolume(pod) && m.onFileVolume(req.Ref):
+		// A file policy took the volume in the middle of the start of this
+		// pod, and the start could not delete the pod (refer to
+		// volumeStaysWithTemplate).
+		if m.deletePod(ctx, pod, "no_policy", false) != nil {
+			return nil, errStopFailed
+		}
+		return nil, m.refuseFileObject(req.Ref, backend.ErrStartFailed)
 	case podTerminal(pod):
 		if m.deletePod(ctx, pod, "failed", false) != nil {
 			return nil, errStopFailed
@@ -2004,9 +2012,8 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 		// below.
 		if derr := pods.Delete(c, name, metav1.DeleteOptions{GracePeriodSeconds: &zero, Preconditions: &metav1.Preconditions{UID: &pod.UID}}); derr != nil && !apierrors.IsNotFound(derr) {
 			// The reaper stops the pod: it has no policy, or the policy
-			// refuses the start. If the volume is of a file policy, the pod
-			// has no Secret after removeStartObjects. It then gives no
-			// lease, and the next request stops it.
+			// refuses the start. If the volume is of a file policy,
+			// tryAcquire gives no lease on the pod, and stops it.
 			m.cfg.Logger.Warn("cannot delete the pod of a start that the policy refused", "sandbox", name, "error", errorText(derr))
 		}
 		removeStartObjects()

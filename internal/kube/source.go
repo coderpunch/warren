@@ -121,13 +121,20 @@ func (m *Manager) refuseFileObject(ref scope.Ref, err error) error {
 	return err
 }
 
+// onFileVolume reports whether the request is of a user template and the
+// volume of the name is of a file policy and not in deletion.
+func (m *Manager) onFileVolume(ref scope.Ref) bool {
+	v := m.volume(ref.Name())
+	return v != nil && v.DeletionTimestamp == nil && mustRefuse(ref, v.Labels)
+}
+
 // refuseFileVolume returns backend.ErrStartFailed when the volume of the name
 // is of a file policy and the request is of a user template. The storage of
 // the template has no effect: a sandbox of a user template and a volume of a
 // file policy never have the same name. A volume in deletion does not
 // count: an administrator can delete it to correct the condition.
 func (m *Manager) refuseFileVolume(ref scope.Ref) error {
-	if v := m.volume(ref.Name()); v != nil && v.DeletionTimestamp == nil && mustRefuse(ref, v.Labels) {
+	if m.onFileVolume(ref) {
 		return m.refuseFileObject(ref, backend.ErrStartFailed)
 	}
 	return nil
