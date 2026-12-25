@@ -201,7 +201,7 @@ After `helm uninstall`, these objects stay:
 The chart deletes none of these objects. The removal procedure of the installation document has these steps (section 8.1):
 
 1. Run `helm uninstall`.
-2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away. The same command with the label `warren.coderpunch.io/canary=true` deletes a pod of the network test that stayed after a stop with no warning.
+2. Stop the sandboxes: `kubectl -n <sandbox namespace> delete pod -l app.kubernetes.io/managed-by=warren`. Files that are not on a volume go away. The same command with the label `warren.coderpunch.io/canary=true` deletes a pod of the network test that stayed. Warren tries to delete this pod at a stop. The pod can stay when the stop comes during the create request, when `helm uninstall` removes the Role before the delete request, or when the process stops with no warning.
 3. Delete the ConfigMaps of the user templates, if the namespace does not stay for a later installation: `kubectl -n <sandbox namespace> delete configmap -l warren.coderpunch.io/kind=template`.
 4. Keep the namespace for a later installation, or delete it. A delete of the namespace deletes all volumes of the users.
 

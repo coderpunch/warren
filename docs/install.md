@@ -433,7 +433,7 @@ Do these steps:
    kubectl -n warren-sandboxes delete pod -l warren.coderpunch.io/canary=true
    ```
 
-   The second command deletes a pod of the test of the network plugin. Such a pod can stay when the warren process stopped with no warning during the test.
+   The second command deletes a pod of the test of the network plugin. Such a pod can stay when warren stopped during the test, also after a usual stop.
 
 3. Delete the ConfigMaps of the user templates, if you do not keep the sandbox namespace for a later installation. A delete of the ConfigMaps removes the user templates:
 
