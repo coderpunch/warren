@@ -527,6 +527,7 @@ Open item O5 applies to this section.
 ### 4.4 The delete delay
 
 `reapVolumes` deletes no volume for the time of `--volume-delete-delay` after the start of warren and after a change of the policy file.
+After a start, the delay counts from the time at which the caches are complete: the first run of the reaper comes at that time, and it writes the log records.
 The scheduled reset uses the same rule and the same function `policiesSince`.
 In that time, the reaper puts no sandbox into the queue. A worker drops an entry of a run from before the change (condition C2 of section 4.3.2).
 

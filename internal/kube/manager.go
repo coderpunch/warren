@@ -239,7 +239,9 @@ type state struct {
 
 // Manager implements backend.Backend with Kubernetes pods.
 type Manager struct {
-	cfg     Config
+	cfg Config
+	// started is the time of the start of warren. Run sets it again when the
+	// caches are complete.
 	started time.Time
 
 	informer cache.SharedIndexInformer
@@ -511,6 +513,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced, m.volumes.HasSynced, m.cfg.Policies.Synced) {
 		return errors.New("kube: the cache of the pods, the volumes, and the user templates did not start")
 	}
+	// The caches can need more time than the delete delay. The delay counts
+	// from the first run of the reaper: that run writes the record with the
+	// number of volumes, and an administrator needs the time after it. Only
+	// the reaper and the workers read the field, and they start after this.
+	m.started = m.now()
 	m.startResetWorkers(ctx)
 	// One run of the reaper before the first test: it makes the network
 	// policy of the namespace, and it examines the network policies of the

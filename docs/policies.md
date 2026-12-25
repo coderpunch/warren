@@ -419,7 +419,7 @@ The time in which no person can use the sandboxes of a policy does not count. Th
 
 Warren uses the retention time of the policy file at that moment.
 If you make the retention time shorter, the new time applies immediately to the volumes that are already not in use.
-After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
+After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. After a start, the delay counts from the first run of the reaper, which comes when the caches of warren are complete. Section 4.3.4 gives the log records of the scheduled reset.
 
 ### 7.2 Requirements for the StorageClass
 

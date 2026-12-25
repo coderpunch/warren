@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -905,6 +906,43 @@ func TestNoVolumeDeleteAfterTheStartOfWarren(t *testing.T) {
 	if e.volumeFromAPI(name) != nil {
 		t.Error("warren did not delete the volume after the delay")
 	}
+}
+
+// The delay after the start counts from the first run of the reaper. When the
+// caches need more time than the delay, the first run writes the record and
+// deletes no volume.
+func TestDeleteDelayStartsAfterTheCaches(t *testing.T) {
+	logs := &syncBuffer{}
+	e, tp := templateEnv(t, func(c *Config) {
+		c.VolumeDeleteDelay = 10 * time.Minute
+		c.ReapInterval = 10 * time.Millisecond
+		c.Dial = func(context.Context, string) error { return errTimeout }
+		c.Logger = slog.New(slog.NewTextHandler(logs, nil))
+	})
+	req := templateRef("kept", "alice")
+	name := req.Ref.Name()
+	old := e.m.buildVolume(name, req, e.policy(req))
+	old.Annotations[AnnotationUnusedSince] = e.clock.Now().Add(-100 * time.Hour).UTC().Format(timeFormat)
+	if _, err := e.client.CoreV1().PersistentVolumeClaims(testNamespace).Create(context.Background(), old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "volume in the cache", func() bool { return e.m.volume(name) != nil })
+
+	tp.synced.Store(false)
+	e.run()
+	e.clock.Advance(15 * time.Minute)
+	tp.synced.Store(true)
+	waitFor(t, "record of the first run", func() bool { return strings.Contains(logs.String(), "past the retention time") })
+	if !strings.Contains(logs.String(), "Warren deletes them after the delay.") {
+		t.Errorf("the first run did not wait for the delay:\n%s", logs.String())
+	}
+	runs := e.reaps()
+	waitFor(t, "two more runs of the reaper", func() bool { return e.reaps() >= runs+3 })
+	if e.storedVolume(name) == nil {
+		t.Fatal("warren deleted a volume in the delay after the first run")
+	}
+	e.clock.Advance(11 * time.Minute)
+	waitFor(t, "delete of the volume after the delay", func() bool { return e.storedVolume(name) == nil })
 }
 
 const onePolicy = "policies:\n  - {id: kept, name: Kept, scope: user, storage: {retention: %s}%s}\n"
