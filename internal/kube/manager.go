@@ -2393,14 +2393,21 @@ func (m *Manager) stopping(pod *corev1.Pod) bool {
 	return st != nil && st.deleting == pod.UID
 }
 
+// stopEventWait is the maximum time for which a stop operation waits, after
+// its delete request, until the cache shows the stop.
+const stopEventWait = 2 * time.Second
+
 // stopFor stops a pod for an operation of the management API. A different
 // caller can have the stop of the pod: the reaper, a request, or a second
 // operation. stopFor then waits for that stop. If that stop ends with no
 // delete request, the next look stops the pod. With gone, stopFor returns
-// when the pod is gone. Else it returns after its own delete request, or
-// when the pod has a deletion time.
+// when the pod is gone. Else it returns when the cache shows the pod with a
+// deletion time or shows that it is gone, thus the status after the stop is
+// correct. After its own delete request, the stop is successful, and it waits
+// a maximum of stopEventWait for the cache.
 func (m *Manager) stopFor(ctx context.Context, pod *corev1.Pod, reason string, gone bool) error {
 	sent := false
+	var limit time.Time
 	for {
 		wake := m.waiter()
 		cur := m.pod(pod.Name)
@@ -2412,14 +2419,24 @@ func (m *Manager) stopFor(ctx context.Context, pod *corev1.Pod, reason string, g
 			if sent, err = m.stopPod(ctx, cur, reason, false); err != nil {
 				return fmt.Errorf("stop sandbox: %w", err)
 			}
+			limit = time.Now().Add(stopEventWait)
 		}
-		if !gone && (sent || cur.DeletionTimestamp != nil) {
-			return nil
+		wait := pollInterval
+		if !gone {
+			if cur.DeletionTimestamp != nil || (sent && !time.Now().Before(limit)) {
+				return nil
+			}
+			if sent {
+				wait = min(wait, time.Until(limit))
+			}
 		}
-		timer := time.NewTimer(pollInterval)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if sent && !gone {
+				return nil
+			}
 			return ctx.Err()
 		case <-wake:
 			timer.Stop()
