@@ -1,7 +1,8 @@
 # Isolation checks for a warren deployment, in the kind mode or in the
 # cluster mode (docs/specs/07-kata-microvm.md, section 6.2). Start this
 # script with run.sh. The file README.md gives the procedure.
-import json, subprocess, sys, time
+import asyncio, json, subprocess, sys, time
+import websockets
 import common
 from common import (CLUSTER, IMG, P, PUBLIC_BLOCKED, PUBLIC_OK, RUNTIME_CLASS, SBX, SYS, TGT,
                     by_family, check, family, info, items, kubectl, restart_warren, skip, wait)
@@ -44,6 +45,14 @@ def sandbox_pod(context, template):
             return x
     return None
 
+def ready_pod(user, template="personal"):
+    """The ready pod of a user after one request of that user, or None. The
+    request starts the sandbox again when its idle time stopped it."""
+    s, _ = run("echo ready", user=user, template=template)
+    pod = sandbox_pod("user:" + user, template)
+    ready = pod is not None and any(c.get("type") == "Ready" and c.get("status") == "True" for c in pod["status"].get("conditions") or [])
+    return pod if s == 200 and ready else None
+
 def pod_ips(pod):
     """Each address of a pod (status.podIPs)."""
     return [a["ip"] for a in pod["status"].get("podIPs") or []] or [pod["status"]["podIP"]]
@@ -62,6 +71,27 @@ def each(name, addresses, test, want):
         got = [(a, test(a)) for a in group]
         bad = [f"{a}: {r}" for a, r in got if r != want]
         check(f"{name} ({fam})", not bad, bad)
+
+def cannot_connect_to_bob(name, seconds=0, template="personal"):
+    """The sandbox of alice with this template cannot connect to a sandbox
+    of bob that operates. An address with no pod also gives "timeout". Thus
+    the check fails when bob has no ready pod, or when his pod is not the
+    same pod after the probe. With a value for seconds, the program tries
+    the probe again for that time."""
+    pod = ready_pod("bob")
+    if pod is None:
+        check(name, False, "bob has no ready pod, thus the probe is no proof")
+        return
+    uid = pod["metadata"]["uid"]
+    for fam, group in by_family(pod_ips(pod)).items():
+        got = {}
+        def closed():
+            got.update((a, probe(a, 8000, template=template)) for a in group)
+            return all(r == "timeout" for r in got.values())
+        ok = wait(closed, seconds) if seconds else closed()
+        after = sandbox_pod("user:bob", "personal")
+        same = after is not None and after["metadata"]["uid"] == uid
+        check(f"{name} ({fam})", ok and same, f"the UID of the pod of bob: {uid}; the same pod after the probe: {same}; {got}")
 
 def public(name, address, cond, user="alice", template="personal", variable="PUBLIC_OK_ADDRESS"):
     """A check with a public address. In the cluster mode with no address:
@@ -264,7 +294,7 @@ check("a sandbox with no network starts", s == 200 and "closed-ok" in out, out)
 public("no network: no public address", PUBLIC_OK, "timeout", template="closed")
 r = resolve("kubernetes.default.svc.cluster.local", template="closed")
 check("no network: no DNS", r == "fail", r)
-each("no network: no sandbox of a different user", IPB, lambda a: probe(a, 8000, template="closed"), "timeout")
+cannot_connect_to_bob("no network: no sandbox of a different user", template="closed")
 s, out = run("echo db-ok", template="database")
 check("a sandbox with one permitted destination starts", s == 200 and "db-ok" in out, out)
 each("permitted destination and port: open", TARGET, lambda a: probe(a, 8000, template="database"), "open")
@@ -324,22 +354,74 @@ kubectl("-n", SBX, "delete", "networkpolicy", "warren-default-deny", start)
 names = lambda: [x["metadata"]["name"] for x in items("networkpolicy")]
 check("warren makes deleted network policies again", wait(lambda: "warren-default-deny" in names() and start in names(), 90), names())
 check("after the repair, warren can connect to the sandbox", wait(lambda: call("GET", "/files/cwd")[0] == 200, 30))
-each("after the repair, alice still cannot connect to bob", IPB, lambda a: probe(a, 8000), "timeout")
+cannot_connect_to_bob("after the repair, alice still cannot connect to bob")
 open_all = json.dumps({"spec": {"ingress": [{}], "egress": [{}]}})
 kubectl("-n", SBX, "patch", "networkpolicy", "warren-default-deny", "--type=merge", "-p", open_all)
-check("warren repairs the policy of the namespace", wait(lambda: json.loads(kubectl("-n", SBX, "get", "networkpolicy", "warren-default-deny", "-o", "json"))["spec"].get("egress") in (None, []), 90))
-for fam, group in by_family(IPB).items():
-    check(f"after the repair, alice cannot connect to bob again ({fam})", wait(lambda: all(probe(a, 8000) == "timeout" for a in group), 30))
+def default_deny_repaired():
+    spec = json.loads(kubectl("-n", SBX, "get", "networkpolicy", "warren-default-deny", "-o", "json"))["spec"]
+    return not spec.get("ingress") and not spec.get("egress")
+check("warren repairs the policy of the namespace", wait(default_deny_repaired, 90))
+cannot_connect_to_bob("after the repair, alice cannot connect to bob again", 30)
 
 # ---------- a change of the policy file applies to a running sandbox ----------
 public("before the change, alice can connect to a public address", PUBLIC_OK, "open")
 text = common.policies_text()
 old = "  - id: personal\n    name: Personal sandbox\n    scope: user\n"
 assert text.count(old) == 1, text[:400]
-common.patch_policies(text.replace(old, old + "    network: {egress: none}\n"))
-print("INFO wait until Kubernetes and warren apply the new policy file (up to 4 minutes)", flush=True)
-uid = sandbox_pod("user:alice", "personal")["metadata"]["uid"]
-check("after the change to no network, warren stops the sandbox: an open connection must not continue", wait(lambda: (sandbox_pod("user:alice", "personal") or {"metadata": {"uid": ""}})["metadata"]["uid"] != uid, 260, 5))
+
+async def open_terminal():
+    """A terminal WebSocket of alice whose shell gave an output, or None."""
+    s, b = call("POST", "/api/terminals")
+    if not 200 <= s < 300:
+        print(f"INFO alice cannot make a terminal session: {s}", flush=True)
+        return None
+    path = "/api/terminals/" + json.loads(b)["id"] + "?user_id=alice"
+    hdr = {"X-User-Id": "alice", "X-Terminal-Template-Id": "personal", "X-Session-Id": "s1"}
+    try:
+        c = await websockets.connect(common.ws_url(path), additional_headers=hdr, proxy=None)
+        await c.send(json.dumps({"type": "auth", "token": common.KEY, "chat_id": "s1"}))
+        await c.send(b'echo "open-$((40+2))"\n')
+        buf = b""
+        while b"open-42" not in buf:
+            m = await asyncio.wait_for(c.recv(), 10)
+            buf += m if isinstance(m, bytes) else m.encode()
+        return c
+    except Exception as e:
+        print(f"INFO the terminal of alice did not open: {e!r}", flush=True)
+        return None
+
+async def close_code(c, n):
+    """Read all messages until the close, for a maximum of n seconds. The
+    result is the close code and the text, or None and None."""
+    async def read():
+        try:
+            async for _ in c: pass
+        except websockets.ConnectionClosed: pass
+    try:
+        await asyncio.wait_for(read(), n)
+    except asyncio.TimeoutError:
+        await c.close()
+        return None, None
+    return c.close_code, c.close_reason
+
+async def remove_network():
+    """Change the policy personal to no network while a terminal WebSocket
+    of alice is open. The idle time does not stop a sandbox with an open
+    connection, thus only the change can stop it."""
+    c = await open_terminal()
+    check("before the change, alice has an open terminal", c is not None)
+    pod = sandbox_pod("user:alice", "personal")
+    common.patch_policies(text.replace(old, old + "    network: {egress: none}\n"))
+    if c is None or pod is None:
+        return pod, (None, None)
+    print("INFO wait until Kubernetes and warren apply the new policy file (up to 4 minutes)", flush=True)
+    return pod, await close_code(c, common.seconds(260))
+
+pod, closed = asyncio.run(remove_network())
+uid, name = (pod["metadata"]["uid"], pod["metadata"]["name"]) if pod else ("", "")
+gone = wait(lambda: (sandbox_pod("user:alice", "personal") or {"metadata": {"uid": ""}})["metadata"]["uid"] != uid, 60) if closed[0] == 1012 else False
+check("after the change to no network, warren stops the sandbox: an open connection must not continue", closed[0] == 1012 and gone, closed)
+check("the audit record of the stop has the cause network_changed", closed[0] == 1012 and wait(lambda: any(r.get("sandbox") == name and r.get("reason") == "network_changed" for r in common.records("sandbox deleted")), 30))
 public("the next sandbox of alice cannot connect to a public address", PUBLIC_OK, "timeout")
 
 log = common.log()

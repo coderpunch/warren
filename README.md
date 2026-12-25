@@ -32,7 +32,7 @@ go test -race ./...
 ```
 
 The cluster checks of [test/cluster/](test/cluster/README.md) test warren on a kind cluster. The end-to-end test of [test/e2e/](test/e2e/README.md) tests warren with a real Open WebUI.
-The workflow `e2e.yml` runs the two each night and on a manual start. No run of the end-to-end test exists yet.
+The workflow `e2e.yml` runs the two each night and on a manual start. The first complete run of the end-to-end test was on 2026-12-25, and each case passed.
 
 ## Contributions
 

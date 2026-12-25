@@ -1,7 +1,7 @@
 # Specification 07: sandboxes in Kata microVMs
 
 Status: approved. The owner asked for this specification on 2026-11-28. Open items O1 to O3, O6, O7, and O17 of section 9 record the answers and the decisions of 2026-11-28 and 2026-11-29. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 9 of that date (O9 to O16, and O19 to O22). Open items O4, O5, O8, and O18 are facts that a run must give. Open items O23 to O26 were found on 2026-12-05 during the implementation. The owner decided them on 2026-12-08: option (b) for O23 and O24, and option (a) for O25 and O26. The code uses these options.
-The work is implemented: the code and the unit tests of sections 6.1 and 7, the cluster checks of sections 6.2 and 6.4 in `test/cluster/`, the time of the check `runtimeclass` in the key `timeout-minutes` of `e2e.yml`, and the documents of section 8. No person and no workflow ran the cluster checks of section 6.2, the inspections and the record of section 6.3, and the check `runtimeclass` of section 6.4 yet. `isolation.md`, section 2.3.9, has the record as an empty form. Thus acceptance items 2, 3, 4, 6, 8, and 9 of section 10 need these runs.
+The work is implemented: the code and the unit tests of sections 6.1 and 7, the cluster checks of sections 6.2 and 6.4 in `test/cluster/`, the time of the check `runtimeclass` in the key `timeout-minutes` of `e2e.yml`, and the documents of section 8. The check `runtimeclass` of section 6.4 passed on 2026-12-25 in run 51797728508 of `e2e.yml` (acceptance item 3 of section 10). That run also gave the fact of O18. Kubernetes refused the pod whose RuntimeClass object does not exist. The pod whose handler is not on the node stayed in the phase `Pending`, with the event `FailedCreatePodSandBox`. No person and no workflow ran the cluster checks of section 6.2 on a cluster with Kata, and the inspections and the record of section 6.3 yet. `isolation.md`, section 2.3.9, has the record as an empty form. Thus acceptance items 2, 4, 6, 8, and 9 of section 10 need these runs.
 
 The owner decided on 2026-11-29 that a specification describes the permanent design, and not a temporary one. Thus this document has no configuration that is only for a first test.
 
@@ -852,7 +852,7 @@ The check `kata` is the new program `test/cluster/kata.py`. It needs `RUNTIME_CL
 - It adds its policies to the ConfigMap `warren-test-policies` before the marker of `isolation.py`, as that program does. `policies.yaml` keeps its five policies.
 - Its policies are `kata-small` and `kata-memory`. The two have `scope: user` and ephemeral storage.
 - For row C4, it uses the policy `personal` of `policies.yaml`, which has a persistent home directory. Its user `kata-user` is a user that no other check has.
-- `kata-small` has a home directory of `64Mi`. `kata-memory` has a memory limit and a memory request of `512Mi`.
+- `kata-small` has a home directory of `64Mi` and an idle time of 1 hour. Thus the idle time of the base values does not stop its pod in the wait of row C5. `kata-memory` has a memory limit and a memory request of `512Mi`.
 - With `TIME_FACTOR`, these times of the table become longer: the 30 minutes and the 5 minutes of C5, the 2 minutes of C6, and the 60 seconds of C12.
 - Two times do not change. The limit of 50 seconds of C16 is the time that warren waits for a start before it gives 503, a constant of warren. A longer limit does not examine warren. The interval of 30 seconds of C5 keeps the sandbox in use.
 
@@ -864,7 +864,7 @@ For the check `kata`, `run.sh` installs warren with the base values of specifica
 | C2 | The kernel | `kata.py` | Run `uname -r` in a sandbox. Read `status.nodeInfo.kernelVersion` of the node of its pod. | The two values are different. | The sandbox is in a microVM. |
 | C3 | The network rules | `isolation.py` | The full program, with the probes of section 6.2.3. | No `FAIL` line. This includes the check `alice can use the DNS of the cluster`. | Result 2 of section 3, result 11 of section 3.1, O8, K11, the connections from a sandbox (section 5.2.8) |
 | C4 | A persistent home directory | `storage.py`, `kata.py` | The full program `storage.py`. Then `kata.py` uses the policy `personal` with a user of its own (`kata-user`). That policy has a persistent home directory. `kata.py` writes a file, stops the sandbox, starts it again, and changes the file. | No `FAIL` line. The file has its content after the start, and the change is successful. | F7, result 10 of section 3: the group of the files is correct through `virtio-fs` |
-| C5 | Ephemeral storage with a small size | `kata.py` | Start a sandbox of `kata-small`. Send one request each 30 seconds for 30 minutes, and write no data. Then write 128 MiB to the home directory. | After the 30 minutes, the pod has the same UID. After the write, that pod is gone in 5 minutes or less. | S2, O4 |
+| C5 | Ephemeral storage with a small size | `kata.py` | Start a sandbox of `kata-small`. Send one request each 30 seconds for 30 minutes, and write no data. Then write 128 MiB to the home directory. | After the 30 minutes, the pod has the same UID. After the write, that pod is gone in 5 minutes or less. The cause is the size limit: the pod has the status reason `Evicted`, or the log of warren has the record `sandbox deleted` with the reason `failed`. | S2, O4 |
 | C6 | Annotations | `kata.py` | Make three pods in the sandbox namespace with the class, the "restricted" settings, and the same limits. The second pod has the annotation that asks for 4096 MiB of memory. The third pod has the annotation that asks for no seccomp in the guest. Read `/proc/meminfo` and `/proc/self/status` in each pod. | The second pod has one of two results. It does not start in 2 minutes. Or its `MemTotal` value is different from the value of the first pod by less than 64 MiB. The third pod starts, and it has `Seccomp: 2`. | S3 |
 | C7 | The root file system and `/tmp` | `isolation.py`, lines 166-168 | No change | The `PASS` lines of this time | The security settings apply in the microVM. |
 | C8 | Seccomp in the guest | `isolation.py`, line 169 | No change | A process of the sandbox has `Seccomp: 2`. | S9 |
@@ -907,7 +907,7 @@ The record is in `isolation.md`, in the new section of section 8 (section 2.3.9 
 - The `INFO` facts: each `INFO` line of the five checks that has the text `: ` (section 6.2.4). Examples are the policy `userns`, C4, C5, C10, the memory limit (C12), and the time of a cold start (C16).
 - No address, no host name, and no key.
 
-The command `python3 test/cluster/common.py record` prints the form of the record. It fills in the date, the commit, and the lines of the `.out` files of the five checks. It replaces each address with `<address>`. The person who makes the record adds the facts of the cluster and the results of the inspections.
+The command `python3 test/cluster/common.py record` prints the form of the record. It fills in the date, the commit, and the lines of the `.out` files of the five checks. It does not use a file of the kind mode, a file of a run with no runtime class, and a file with a different commit or a different runtime class than the newest file. It shows a check whose program stopped before its end as not complete. It replaces each address with `<address>`. The person who makes the record adds the facts of the cluster and the results of the inspections.
 
 ### 6.4 The check `runtimeclass`
 
@@ -931,7 +931,7 @@ Part 1, section 5.2.7. The program waits a maximum of 10 minutes for the value 1
 | A request with the policy `class-ok` | The status 200 |
 | A request with the policy `no-class`, and one with `no-handler` | The status 503 with the header `Retry-After`. A WebSocket gets the close code 1013. |
 | The pods of the sandbox namespace | No sandbox pod has one of the two classes. |
-| The log of warren after 15 more minutes | For each of the two classes: 2 records or less with the message `warren cannot test if the cluster applies network policies`. |
+| The log of warren after 15 more minutes | For each of the two classes: 1 or 2 records with the message `warren cannot test if the cluster applies network policies`. |
 | The test pods. The program lists them each 10 seconds in the two wait times. | The program sees 6 different test pods or less for each of the two classes. No test pod is older than 7 minutes. |
 | `INFO`, class `warren-check-absent` | The problem text of the class. It tells if Kubernetes refused the create request. |
 | `INFO`, class `warren-check-no-handler` | The phase of the test pod, the status of its condition `PodReadyToStartContainers`, and the reasons of its events |

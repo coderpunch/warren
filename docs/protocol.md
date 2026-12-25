@@ -28,9 +28,8 @@ Clean-room rules that apply to this document:
 The end-to-end test (2026-12-05):
 
 - `specs/01-end-to-end-test.md` describes a test that sends requests through a real Open WebUI 0.13.4 to warren. Its files are in `test/e2e/`, and the workflow `.github/workflows/e2e.yml` runs it. `test/e2e/README.md` gives the procedure.
-- No run of that test exists yet. Thus each fact in this document comes from the source code or from the public documentation, and not from a test.
-- A statement with the words "source prediction", or with the words "the test gives the proof", waits for the first complete run. The answers to questions Q1 to Q4, Q6, and Q8 of that specification are such statements.
-- After the first complete run, write each result with the word "Record" into this document, and into the table `EXPECTED` of `test/e2e/openwebui.py` (specification 01, section 5).
+- The first complete run was on 2026-12-25 (run 51797728508 of `e2e.yml`). Each case passed. A fact with the words "result of 2026-12-25" comes from that run. Each other fact comes from the source code or from the public documentation.
+- The table `EXPECTED` of `test/e2e/openwebui.py` has the value of each result with the word "Record" (specification 01, section 5). A different value makes the test fail. One value is absent: the close code that a client gets when a sandbox starts too slowly (case E23).
 
 ## 2. Terms
 
@@ -293,7 +292,9 @@ Codes of the terminal server (2026-12-04, `routers/terminals.py:718-729`):
 - The close after a failed handshake (`:762-765`) and the last close (`:777-780`) have no text.
 
 Answer to question Q8 of `specs/01-end-to-end-test.md` from the source (2026-12-04): when warren closes with the code 1012 and a text, the client of Open WebUI gets the code 1012 with no text.
-Not known: the text that Starlette 1.3.1 and uvicorn 0.54.0 send for a close with no reason. These libraries are not a permitted source. Case E24 measures the code and the text.
+Not known: the text that Starlette 1.3.1 and uvicorn 0.54.0 send for a close with no reason. These libraries are not a permitted source. Thus case E24 measured the code and the text.
+Result of 2026-12-25 (cases E24, E62, and E86): the client gets the code 1012 with an empty text.
+The codes 4003 (E22) and 4004 (E26) of warren also go to the client with no change.
 The result for the notice of `specs/04-maximum-lifetime.md` is its open item O10.
 The owner decided it on 2026-12-08: the code 1012 and the text stay (option (a)).
 
@@ -305,7 +306,7 @@ Headers of the upgrade request (question Q4 of `specs/01-end-to-end-test.md`, th
 - `terminal_headers()` gives `X-Terminal-Template-Id` and `X-User-Id` for a template terminal, and `X-Terminal-Chat-Id` and `X-Terminal-Model-Id` when the context has them. For a connection with no template, it gives `X-User-Id` only when an instance user is set, or else no header (`utils/terminals.py:253-266`).
 - `terminal_headers()` never adds the custom `headers` of the connection. Thus no setting can add a header to these upgrade requests.
 - Result: the source of Open WebUI sets no `Origin` header on these upgrade requests. The `Origin` header of the browser stops at Open WebUI.
-- Not known: if aiohttp 3.14.5 (`pyproject.toml:27`) adds an `Origin` header itself when the call gives no `origin` argument. The library is not a permitted source. Case E20 shows the result.
+- Not known: if aiohttp 3.14.5 (`pyproject.toml:27`) adds an `Origin` header itself when the call gives no `origin` argument. The library is not a permitted source. Result of 2026-12-25 (case E20): warren accepts the upgrade request, thus it has no `Origin` header.
 
 #### 4.2.2 The browser view route
 
@@ -325,14 +326,14 @@ Correction of 2026-12-04: the code of the terminal server also goes to the brows
 
 - When the WebSocket to the terminal server ends, `relay_to_browser` closes the browser WebSocket with the code of the terminal server. It changes only 1005, 1006, and 1015 to 1011. It gives no text.
 - A later close with the code 1011 in the `finally` block is inside `suppress(Exception)` (`routers/terminals.py:264-270`).
-- Answer to question Q8 for this route from the source: the code 1012 with no text, if the second close has no effect after the first close. That is a fact of Starlette, and not of the permitted sources. Case E24 measures it.
+- Answer to question Q8 for this route from the source: the code 1012 with no text, if the second close has no effect after the first close. That is a fact of Starlette, and not of the permitted sources. Result of 2026-12-25 (case E24): the code 1012 with an empty text.
 
 Headers of the upgrade request (question Q4, the part of the source, 2026-12-04):
 
 - The headers are `X-User-Id`, `X-Session-Id`, the template headers, and `Authorization` when the data of the browser view token has it (`routers/terminals.py:237-239`).
 - The client session gets only `cookies` and `trust_env` (`routers/terminals.py:242-248`).
 - The call `ws_connect` gives the URL, the headers, `ssl`, and `max_msg_size`. It gives no `origin` argument (`routers/terminals.py:249-254`).
-- Result: the source of Open WebUI sets no `Origin` header on this upgrade request. The aiohttp part is not known (section 4.2.1). Case E25 shows the result.
+- Result: the source of Open WebUI sets no `Origin` header on this upgrade request. Result of 2026-12-25 (case E25): warren accepts the upgrade request, thus aiohttp adds no `Origin` header.
 - The HTTP requests of the browser view are different: they have the `Origin` header of the browser (section 4.1, step 9).
 
 #### 4.2.3 Browser retry rules
@@ -453,7 +454,7 @@ Response rules:
 - If Open WebUI cannot connect, or the time limit ends, it replies with the status 503 and the text "Terminals is unavailable" (`utils/terminals.py:68-69`).
 - Open WebUI has no handler of its own for this error. `main.py:562` is a handler for a different error. Thus the client gets the default form of FastAPI: `{"detail": <text>}`.
 - The time limit is 180 seconds (`utils/terminals.py:51`).
-- Not known: aiohttp 3.14.5 possibly refuses to read a JSON body whose `Content-Type` is not `application/json`. Then a success reply gives the status 503, and an error reply loses its `detail`. The library is not a permitted source. Warren sends `Content-Type: application/json` on each reply of the management API (`internal/httpx/httpx.go`). Case E5 of `specs/01-end-to-end-test.md` and cases E80 to E86 of `specs/06-writable-templates.md`, section 10.2, show the result.
+- Not known: aiohttp 3.14.5 possibly refuses to read a JSON body whose `Content-Type` is not `application/json`. Then a success reply gives the status 503, and an error reply loses its `detail`. The library is not a permitted source. Warren sends `Content-Type: application/json` on each reply of the management API (`internal/httpx/httpx.go`). Result of 2026-12-25 (case E5 of `specs/01-end-to-end-test.md`, and cases E80 to E86 of `specs/06-writable-templates.md`, section 10.2): Open WebUI reads the success replies and the `detail` of the error replies.
 
 Call frequency:
 
@@ -476,6 +477,7 @@ Question Q6 of `specs/01-end-to-end-test.md` (2026-12-04):
 - The menu gives this function to `TerminalItemMenu` only for a terminal that the person manages and that Open WebUI can reach. "Manages" means that the connection is in the reply of `GET /api/v1/terminals/templates/connections`: write access.
 - `TerminalItemMenu` calls the function each time the person opens the menu of the terminal (`src/lib/components/chat/MessageInput/TerminalItemMenu.svelte:18-38`).
 - Thus the answer to Q6 from the source is no. Warren gets `GET api/v1/terminals/templates/{id}/instance` only when a client calls the Open WebUI route, for example when a manager opens the menu of a terminal.
+- Result of 2026-12-25 (cases E10, E20, and E30): the log of warren has no such call in the time of a request of path A, B, or C.
 
 Data rules that the client shows:
 
@@ -608,7 +610,7 @@ Open item O5 of `specs/04-maximum-lifetime.md`, from the source (2026-12-04):
 - `GET /api/v1/terminals/templates/{terminal_id}` gives the template of the orchestrator to the dialog with no change (`routers/templates.py:97-100`). The dialog reads only the eight fields of the table above (`UserTerminalsModal.svelte:191-202`).
 - No other line of `src/` or of `backend/` has the names `idle_timeout` or `max_lifetime`.
 - Thus Open WebUI 0.13.4 operates with the two fields. The user interface does not show them and does not send them back. The two fields are JSON integers, and that has no effect. Only the eight fields of the dialog must keep their JSON types (section 4.6.1, item (a)).
-- Cases E2, E3, and E10 of the end-to-end test give the proof at run time.
+- Cases E2, E3, and E10 of the end-to-end test passed on 2026-12-25.
 
 Open WebUI keeps the access grants for a template in its own database (`routers/templates.py:87-89`, `:131-145`). The orchestrator does not get them. Refer to section 3.3.
 A user cannot call the management API through path A, because Open WebUI blocks the `api/v1/...` prefixes (section 4.1, step 8).
@@ -633,7 +635,7 @@ Headers of the upgrade request (question Q4, the part of the source):
 - The call `ws_connect` gives `headers=self.headers`, `ssl`, `max_msg_size` of 20 MiB, and `heartbeat` of 20 seconds. It gives no `origin` argument (`utils/agents/transport.py:86-92`).
 - `TerminalTransport.resolve` makes `self.headers` with `resolve_terminal_connection` (`utils/agents/transport.py:34-38`, `utils/terminals.py:388-412`). That function calls `build_tool_server_headers` (`utils/terminals.py:400-405`). Then it adds the template headers, `Accept`, `X-User-Id`, and `X-Session-Id` (`utils/terminals.py:406-410`).
 - `build_tool_server_headers` copies each key of the custom `headers` of the connection, with each name, after the template variables (`utils/tools.py:186-189`). The connection model permits the key `headers` (`routers/configs.py:313-329`).
-- Result: with no custom headers, the source of Open WebUI sets no `Origin` header on path G. If an administrator adds a key `Origin` to the custom headers, the upgrade request has that header, and warren refuses it. The aiohttp part is not known (section 4.2.1). Case E40 shows the result.
+- Result: with no custom headers, the source of Open WebUI sets no `Origin` header on path G. If an administrator adds a key `Origin` to the custom headers, the upgrade request has that header, and warren refuses it. Result of 2026-12-25 (case E40, no custom headers): warren accepts the upgrade request, thus aiohttp adds no `Origin` header.
 
 Discovery of the agents:
 
@@ -727,7 +729,7 @@ Rules for `X-User-Id`:
 - On a plain connection, only case 3 is possible. Cases 1 and 2 need a template terminal (`utils/terminals.py:106-111`).
 - A user who is not a manager (2026-12-04): a different instance user in `X-Terminal-User-Id`, or in the field `instance_user_id` of the first WebSocket message, gives the status 403 with "Instance access denied" (`utils/terminals.py:280-293`). The check needs write access on the connection (`has_terminal_write_access`, `utils/terminals.py:106-111`). It sends no call to the orchestrator.
 - On path B, Open WebUI then closes the WebSocket with the code 4003 and that text (`routers/terminals.py:574-577`, `:787-793`).
-- These are the source predictions for cases E70 and E27 of `specs/01-end-to-end-test.md`. The test gives the proof at run time.
+- Result of 2026-12-25 (cases E70 and E27 of `specs/01-end-to-end-test.md`): the status 403 and the close code 4003, each with that text. Warren gets no request.
 
 Rules for the chat ID:
 
@@ -864,6 +866,7 @@ Open WebUI makes a read-only token. The browser then gets `files/serve/{path}` (
 For a path that starts with `proxy/{port}/`:
 
 - Open WebUI changes a `Location` header that points to `http://localhost:{port}` (`routers/terminals.py:447-461`).
+- Result of 2026-12-25 (case E18): for the `Location` value `/x` of warren, the client gets `/api/v1/terminals/template:warren:personal/proxy/8765/x`.
 - Open WebUI changes HTML responses. It changes root-relative links and adds a script (`routers/terminals.py:55-122`, `:496-497`).
 
 ## 9. Results for warren
@@ -924,8 +927,9 @@ The owner of the project made these decisions on 2026-11-25. The rule for all de
 Answers to questions Q1 and Q2 of `specs/01-end-to-end-test.md`, for decision 5: the access grants of a template that the warren configuration defines.
 Open WebUI keeps the access grants of a template in its own database (section 4.6), and Open WebUI did not make such a template.
 
-Status of 2026-12-05: no test result. Cases E3, E4, and E8 of `test/e2e/openwebui.py` examine these access grants. No run of that test exists yet.
-Thus no test proves the access grants for a file policy at this time. The answers below are the predictions of the source of Open WebUI 0.13.4 (2026-12-04, sections 3.3 and 10.4):
+Cases E3, E4, and E8 of `test/e2e/openwebui.py` examine these access grants. Result of 2026-12-25: each of the three cases passed.
+Before a share, the terminal list of a user with only read access is empty. Open WebUI accepts each share, and sends one `GET` with the status 200 to warren for each share and no write call. After the shares, the list of the user has each terminal.
+The answers below come from the source of Open WebUI 0.13.4 (2026-12-04, sections 3.3 and 10.4), and the results agree with them:
 
 - Q1: before a share, a user with only read access on the connection sees no warren policy. A user with write access sees each policy (`utils/terminals.py:151-198`).
 - Q2: an administrator with write access can share a warren policy with users and groups. For a share, Open WebUI sends only `GET api/v1/terminals/templates/{id}` to warren, and no write call (`routers/templates.py:131-145`). Thus the status 403 of `PATCH` has no effect on a share.
@@ -933,8 +937,7 @@ Thus no test proves the access grants for a file policy at this time. The answer
 - A user with read access on the connection and a share of the terminal can use it on paths A, B, and C (section 3.3).
 - E3 records the terminal list of `alice` before a share. E4 shares each terminal with `alice` and `bob`, and records the calls to warren for each share. E8 makes sure that, after the shares, the lists of `alice` and `bob` have each terminal of the policy file.
 - If Open WebUI refuses a share of E4, or a list of E8 does not have each terminal, the stop condition of specification 01, section 3.2, rule 4, is true.
-- After the first complete run, put the results of E3, E4, and E8 in the place of these predictions. Do this also when the stop condition is true.
-- The work of `specs/06-writable-templates.md` uses these predictions (its open item O3). The first green run of `e2e.yml` must confirm Q1 and Q2.
+- The work of `specs/06-writable-templates.md` uses these answers (its open item O3).
 
 Change of decision 6: on 2026-11-28 the owner decided that a user must be able to make a terminal in Open WebUI.
 Warren also implements the `POST`, `PATCH`, and `DELETE` calls of section 4.6 for templates that a user makes. The policies of the warren configuration stay read-only.
@@ -949,7 +952,7 @@ The replies with the function off are these (`internal/api/api.go`, `ServeHTTP`,
 
 Open WebUI sends the ID of a new template in the `POST` call (section 4.6), and warren refuses that call.
 Thus a subsequent `PATCH` or `DELETE` call for that ID gets the status 404, and not 403. Warren gets only the `GET` of the template for that ID.
-Case E5 of `specs/01-end-to-end-test.md` records the real values for `PATCH` and `DELETE` of a file policy. The configuration of the end-to-end test has the user templates on, thus case E9 for the replies with the function off is not in the test. Cases E83, E84, and E85 of `specs/06-writable-templates.md`, section 10.2, record the replies of Open WebUI to a refused `PATCH` and a refused `POST`. No run of that test exists yet.
+Case E5 of `specs/01-end-to-end-test.md` examines `PATCH` and `DELETE` of a file policy. Result of 2026-12-25: the calls and the replies of the second row of the table. The configuration of the end-to-end test has the user templates on, thus case E9 for the replies with the function off is not in the test. Cases E83, E84, and E85 of `specs/06-writable-templates.md`, section 10.2, record the replies of Open WebUI to a refused `PATCH` and a refused `POST`. Result of 2026-12-25: the client gets the status 422 or 409 of warren with the `detail` of warren.
 
 Because the identity is in headers, warren must have these protections:
 

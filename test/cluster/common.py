@@ -240,15 +240,27 @@ def warren_pod():
     return p[-1]["metadata"]["name"] if p else ""
 
 
+def read_log(target):
+    """The log of a warren pod. A failure of kubectl is an error, not an
+    empty log: with an empty log, a check that permits no record passes."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2)
+        r = kube("-n", SYS, "logs", target)
+        if r.returncode == 0:
+            return r.stdout
+    raise RuntimeError(f"kubectl logs {target}: {r.stderr.strip()[:200]}")
+
+
 def log():
     """The log of warren."""
-    return kubectl("-n", SYS, "logs", "deploy/warren")
+    return read_log("deploy/warren")
 
 
 def records(msg=None):
     """The JSON records of the log of the newest warren pod."""
     out = []
-    for line in kubectl("-n", SYS, "logs", warren_pod()).splitlines():
+    for line in read_log(warren_pod()).splitlines():
         try:
             r = json.loads(line)
         except ValueError:
@@ -597,36 +609,67 @@ ADDRESS = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?\b|\[?\b(?:[0-9A-Fa-f]{
 ROWS = ["C%d" % n for n in range(1, 19)] + ["I%d" % n for n in range(1, 7)]
 
 
+def _run_line(out):
+    """The values of the first line of an .out file: RUN time=... mode=...
+    id=... commit=... runtime_class=... (run.sh writes it)."""
+    words = out[0].split() if out else []
+    return dict(w.split("=", 1) for w in words[1:] if "=" in w) if words[:1] == ["RUN"] else {}
+
+
 def _helper_record(*names):
     """Print the form of the record of section 6.3, with the results of the
     .out files of the checks. The text has no address: the helper replaces
     each address with <address>. Give the result to the person who makes
     the record. The person adds the facts of the cluster and the results of
-    the inspections."""
+    the inspections. The helper does not use a file that is not a result of
+    the cluster mode with a runtime class, or that has a different commit or
+    runtime class than the newest file."""
     names = names or ("isolation", "storage", "lifecycle", "kata", "templates")
-    commit = subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    lines, runs, refused = {}, {}, {}
+    for name in names:
+        try:
+            with open(os.path.join(HERE, name + ".out")) as f:
+                lines[name] = f.read().splitlines()
+        except OSError:
+            lines[name] = None
+            continue
+        run = _run_line(lines[name])
+        if run.get("mode") != "cluster":
+            refused[name] = "not used: the file is not a result of the cluster mode"
+        elif run.get("runtime_class", "-") == "-":
+            refused[name] = "not used: the run had no runtime class"
+        else:
+            runs[name] = run
+    newest = max(runs.values(), key=lambda r: r.get("time", ""), default={})
+    for name, run in list(runs.items()):
+        for key in ("commit", "runtime_class"):
+            if run.get(key) != newest.get(key):
+                refused[name] = f"not used: the {key.replace('_', ' ')} is different from the newest file"
+                runs.pop(name, None)
+    for name in refused:
+        lines[name] = None
+    commit = newest.get("commit", "-")
     clean = lambda line: ADDRESS.sub("<address>", line.rstrip())[:300]
     print("# Record of the cluster checks with Kata\n")
     print(f"- Date: {time.strftime('%Y-%m-%d', time.gmtime())}")
-    print(f"- Commit of warren: {commit or '(not known)'}")
+    print(f"- Commit of warren: {commit if commit != '-' else '(not known)'}")
     for item in ("Kata release of the nodes", "Hypervisor", "Name of the runtime class", "Kubernetes version",
                  "Network plugin", "Storage system", "overhead.podFixed", "overhead_memory", "overhead_vcpus"):
         print(f"- {item}: (fill in)")
     print("\n## Checks\n")
     print("| Check | PASS | FAIL | SKIP |\n|---|---|---|---|")
-    lines = {}
     for name in names:
-        path = os.path.join(HERE, name + ".out")
-        try:
-            with open(path) as f:
-                lines[name] = f.read().splitlines()
-        except OSError:
-            lines[name] = None
         out = lines[name]
         if out is None:
-            print(f"| {name} | (no file) | | |")
+            print(f"| {name} | ({refused.get(name, 'no file')}) | | |")
+        elif not any(l.startswith("FAILED: ") for l in out):
+            # Each check program prints this line at its end.
+            print(f"| {name} | (not complete: the program stopped before its end) | | |")
         else:
             print(f"| {name} | {sum(l.startswith('PASS ') for l in out)} | {sum(l.startswith('FAIL ') for l in out)} | {sum(l.startswith('SKIP ') for l in out)} |")
+    ids = {name: run.get("id") for name, run in runs.items()}
+    if len(set(ids.values())) > 1:
+        print("\nThe files are from different runs: " + ", ".join(f"{name} {i}" for name, i in ids.items()))
     print("\n## SKIP lines\n")
     for name, out in lines.items():
         for line in out or []:

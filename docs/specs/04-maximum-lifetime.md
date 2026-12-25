@@ -1,6 +1,6 @@
 # Specification 04: maximum lifetime of a sandbox pod, and notice before a stop
 
-Status: approved. The owner decided on 2026-11-29 to give a notice before each stop (open item O1). The owner approved the design on 2026-12-04, with the recommended option of each open item of section 6. Open item O10 was found later. The owner decided it on 2026-12-08, with option (a). The work is implemented. The parts in the files of specification 01 are also implemented: case E62 and the policy `short-life` in `test/e2e`, and the time of this work in the key `timeout-minutes` of `e2e.yml`. No run of the end-to-end test exists yet. Open items O3 and O5 are facts that the end-to-end test must give.
+Status: approved. The owner decided on 2026-11-29 to give a notice before each stop (open item O1). The owner approved the design on 2026-12-04, with the recommended option of each open item of section 6. Open item O10 was found later. The owner decided it on 2026-12-08, with option (a). The work is implemented. The parts in the files of specification 01 are also implemented: case E62 and the policy `short-life` in `test/e2e`, and the time of this work in the key `timeout-minutes` of `e2e.yml`. The first complete run of the end-to-end test was on 2026-12-25. Case E62 passed (specification 01, section 5).
 
 ## 1. Purpose
 

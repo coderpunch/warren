@@ -34,45 +34,47 @@ import uuid
 import websockets
 
 # Fixed values of the results with the word "Record" (section 5, "Rule for
-# a result that has the word Record"). None means that the first complete
-# run did not give the value yet: the program then prints the value in a
-# RECORD line and does not compare it. Write the value of the first complete
-# run here, in specification 01, and in protocol.md before e2e.yml goes to
-# the default branch. From that time, a different value is a FAIL.
+# a result that has the word Record"). They are the values of the first
+# complete run (2026-12-25, Open WebUI 0.13.4). A different value is a FAIL.
+# None means that no run gave the value yet: the program then prints the
+# value in a RECORD line and does not compare it. Write the value of the
+# first run that gives it here, in specification 01, and in protocol.md.
 EXPECTED = {
-    "E3 terminal list of alice before a share": None,
-    "E4 calls to warren for a share": None,
-    "E5 reply of Open WebUI to PATCH": None,
-    "E5 reply of Open WebUI to DELETE": None,
-    "E5 calls to warren": None,
-    "E5 body has the detail text of warren": None,
-    "E10 instance call in the time of the case (Q6, path A)": None,
-    "E14 reply for the model e2e-private": None,
-    "E18 Location of /c at the client": None,
-    "E20 instance call in the time of the case (Q6, path B)": None,
-    "E22 close code": None,
+    "E3 terminal list of alice before a share": [],
+    "E4 calls to warren for a share": "one GET with the status 200 for each share, and no write call",
+    "E5 reply of Open WebUI to PATCH": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
+    "E5 reply of Open WebUI to DELETE": [403, "Templates are read-only. An administrator defines them in the warren configuration."],
+    "E5 calls to warren": ["GET 200", "PATCH 403", "GET 200", "DELETE 403"],
+    "E5 body has the detail text of warren": [True, True],
+    "E10 instance call in the time of the case (Q6, path A)": False,
+    "E14 reply for the model e2e-private": [403, "Model access denied"],
+    "E18 Location of /c at the client": "/api/v1/terminals/template:warren:personal/proxy/8765/x",
+    "E20 instance call in the time of the case (Q6, path B)": False,
+    "E22 close code": 4003,
+    # Only a slow start gives this value (the row of E23). The first complete
+    # run had no slow start.
     "E23 close code of the first WebSocket": None,
-    "E24 close of the terminal WebSocket": None,
-    "E24 close of the events WebSocket": None,
-    "E24 close of the relay WebSocket": None,
-    "E26 close code": None,
-    "E27 result": None,
-    "E30 instance call in the time of the case (Q6, path C)": None,
-    "E55 step 1 reply": None,
-    "E55 step 1 pod of alice stops": None,
-    "E55 step 2 reply": None,
-    "E55 step 2 call to warren": None,
-    "E62 close at the client": None,
-    "E70 reply for bob": None,
-    "E70 request of bob comes to warren": None,
-    "E80 reply of Open WebUI to POST": None,
-    "E83 reply of Open WebUI to PATCH": None,
-    "E83 body has the detail text of warren": None,
-    "E84 PATCH comes to warren": None,
-    "E84 reply of Open WebUI to PATCH": None,
-    "E85 POST comes to warren": None,
-    "E85 reply of Open WebUI to POST": None,
-    "E86 close at the client": None,
+    "E24 close of the terminal WebSocket": [1012, ""],
+    "E24 close of the events WebSocket": [1012, ""],
+    "E24 close of the relay WebSocket": [1012, ""],
+    "E26 close code": 4004,
+    "E27 result": "Open WebUI closes with 4003 and the text Instance access denied, and warren gets no request",
+    "E30 instance call in the time of the case (Q6, path C)": False,
+    "E55 step 1 reply": [403, "Terminal connection write access required"],
+    "E55 step 1 pod of alice stops": False,
+    "E55 step 2 reply": [403, "Terminal connection write access required"],
+    "E55 step 2 call to warren": False,
+    "E62 close at the client": [1012, ""],
+    "E70 reply for bob": [403, "Instance access denied"],
+    "E70 request of bob comes to warren": False,
+    "E80 reply of Open WebUI to POST": 201,
+    "E83 reply of Open WebUI to PATCH": [422, "memory_limit: the value must be from 16Mi to 1Gi"],
+    "E83 body has the detail text of warren": True,
+    "E84 PATCH comes to warren": True,
+    "E84 reply of Open WebUI to PATCH": [409, "The scope cannot change while the terminal has instances. Delete the instances first."],
+    "E85 POST comes to warren": True,
+    "E85 reply of Open WebUI to POST": [422, "image: the server does not permit this image"],
+    "E86 close at the client": [1012, ""],
 }
 
 # The predictions of the documents for the values above (section 5 and
@@ -906,45 +908,81 @@ def e70(c):
     c.record("E70 request of bob comes to warren", bool(access(recs, path="/files/cwd")))
 
 
+# The minimum time of each transfer of E17. At full speed a transfer needs
+# less than 1 second, and no read of the metric comes in that time.
+TRANSFER_SECONDS = 10
+
+
+def pause_until(start, part, parts):
+    """Wait until the part of the time of a transfer is over."""
+    time.sleep(max(0, start + TRANSFER_SECONDS * part / parts - time.time()))
+
+
 def e17(c):
     data = os.urandom(64 * MIB)
     digest = hashlib.sha256(data).hexdigest()
     body, ctype = multipart("file", "e2e-17.bin", data)
     del data
-    samples, done = [], threading.Event()
     first = metric("process_resident_memory_bytes")
     if not c.check(first is not None, "the metric process_resident_memory_bytes exists"):
         return
 
-    def sample():
-        while not done.is_set():
-            try:
-                v = metric("process_resident_memory_bytes")
-                if v is not None:
-                    samples.append(v)
-            except Exception:
-                pass
-            done.wait(1)
-    t = threading.Thread(target=sample, daemon=True)
-    t.start()
-    try:
+    def read():
+        try:
+            return metric("process_resident_memory_bytes")
+        except Exception:
+            return None
+
+    def measure(name, transfer):
+        """Do one transfer. Read the metric each second in its time, and one
+        time directly after it. The result is all values."""
+        values, done = [], threading.Event()
+
+        def sample():
+            while not done.wait(1):
+                values.append(read())
+        t = threading.Thread(target=sample, daemon=True)
+        t.start()
+        try:
+            transfer()
+        finally:
+            done.set()
+        # Warren gives memory back only some time after its use. Thus this
+        # read also finds a file that warren kept until now.
+        last = next((v for v in (read() for _ in range(3)) if v is not None), None)
+        t.join(5)
+        during = [v for v in values if v is not None]
+        c.check(len(during) >= 3, f"3 reads of the metric or more in the time of the {name}", len(during))
+        c.check(last is not None, f"a read of the metric directly after the {name}")
+        return during + ([] if last is None else [last])
+
+    def upload():
+        def parts():
+            start, count = time.time(), (len(body) + MIB - 1) // MIB
+            for i in range(count):
+                yield body[i * MIB:(i + 1) * MIB]
+                pause_until(start, i + 1, count)
         r = term("alice", "personal", "POST", "files/upload?" + urllib.parse.urlencode({"directory": HOME}),
-                 raw=body, headers={"Content-Type": ctype})
-        del body
+                 raw=parts(), headers={"Content-Type": ctype, "Content-Length": str(len(body))})
         c.check(r.status == 200, "the upload gets 200", r)
-        h = hashlib.sha256()
+
+    h = hashlib.sha256()
+
+    def download():
         req = urllib.request.Request(f"{BASE}/api/v1/terminals/{q(sel('personal'))}/files/view?" +
                                      urllib.parse.urlencode({"path": f"{HOME}/e2e-17.bin"}),
                                      headers={"Authorization": "Bearer " + TOK["alice"]})
         with opener.open(req, timeout=310) as resp:
+            start, size = time.time(), 0
             while True:
                 chunk = resp.read(MIB)
                 if not chunk:
                     break
                 h.update(chunk)
-    finally:
-        done.set()
-        t.join(5)
+                size += len(chunk)
+                pause_until(start, size, 64 * MIB)
+
+    samples = measure("upload", upload) + measure("download", download)
     c.check(h.hexdigest() == digest, "the SHA-256 value of the download is the value of the upload")
     peak = max(samples + [first])
     c.info(f"resident memory: first {first / MIB:.1f} MiB, maximum {peak / MIB:.1f} MiB, {len(samples)} samples")

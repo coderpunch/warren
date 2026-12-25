@@ -152,7 +152,7 @@ observe(15 * 60)
 warnings = records(WARNING)
 for c in (ABSENT, NO_HANDLER):
     n = len([r for r in warnings if r.get("runtime_class") == c])
-    check(f"part 1: 2 warnings or less for the class {c}", n <= 2, n)
+    check(f"part 1: 1 or 2 warnings for the class {c}", 1 <= n <= 2, n)
     check(f"part 1: 6 test pods or less for the class {c}, and no test pod older than 7 minutes", len(seen[c]) <= 6 and oldest[c] <= 7 * 60, (len(seen[c]), round(oldest[c])))
 info("part 1: the class warren-check-no-handler",
      f"phase of the test pod: {no_handler_facts[0]}; PodReadyToStartContainers: {no_handler_facts[1]}; event reasons: {no_handler_facts[2]}" if no_handler_facts else "the program saw no test pod")
