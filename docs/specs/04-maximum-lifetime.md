@@ -275,6 +275,7 @@ Rules for the holder of a lease:
 - A WebSocket handler has its lease before the relay starts. In that time it connects to the sandbox (`dialSandbox`) and sends the first message. The handshake has a limit of 15 seconds, and the sandbox controls its time.
 - Thus `ServeWS` acts on `Done` from the time at which it has the lease. The context of `dialSandbox` ends on `Done`.
 - If `dialSandbox` or the write of the first message fails, the handler examines `Done` before it selects the code. With no HTTP status from the sandbox, it uses the wait of 1 second of the relay.
+- If `dialSandbox` fails because the client went away, there is no wait for `Done`. If `Done` is open, the audit text is `client went away`, and no kind of `warren_proxy_errors_total` counts it.
 - If `Done` is closed, `refuse` sends the code 1012 and the text of `Cause`. The audit text is `sandbox stopped: ` and the text of `Cause`.
 - The handler then counts the kind `stopped` in `warren_proxy_errors_total`, and not the kind `upstream`. This applies to a failure of `dialSandbox` and to a failure of the write of the first message.
 - The handler calls `Notified` immediately after the write of that close message. It does not wait for the reply of the client first.

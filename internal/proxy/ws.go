@@ -247,7 +247,21 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	// starts.
 	sandboxReady := make(chan *websocket.Conn, 1)
 	clientDone := make(chan closeInfo, 1)
-	go func() { clientDone <- s.pumpClient(sandboxReady, cancel) }()
+	// clientGone is true after the client went away before the relay.
+	var clientGone atomic.Bool
+	go func() {
+		clientDone <- s.pumpClient(sandboxReady, func() {
+			clientGone.Store(true)
+			cancel()
+		})
+	}()
+	// left ends the handler of a client that went away. This is not a
+	// failure of warren or of the sandbox, thus no metric counts it.
+	left := func() {
+		info.Detail = "client went away"
+		sandboxReady <- nil
+		<-clientDone
+	}
 
 	// refuseThen stops a connection that has no sandbox connection. It calls
 	// sent, if not nil, after the write of the close message, and before the
@@ -267,6 +281,8 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	lease, err := p.opts.Backend.Acquire(ctx, backend.Request{Ref: rt.ref, UserID: rt.id.UserID, WebSocket: true})
 	if err != nil {
 		switch {
+		case clientGone.Load():
+			left()
 		case errors.Is(err, backend.ErrCapacity):
 			p.opts.Metrics.ProxyError("limit")
 			refuse(websocket.CloseTryAgainLater, "The server has no capacity for a new terminal", "sandbox capacity")
@@ -324,9 +340,15 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	if err != nil {
 		// With no HTTP status from the sandbox, the cause can be the stop
 		// of the pod. A status of the sandbox keeps its code while Done is
-		// open.
-		if stopped(lease.Done(), status == 0) {
+		// open. A client that went away also ends the handshake: then do
+		// not wait for Done.
+		gone := clientGone.Load()
+		if stopped(lease.Done(), status == 0 && !gone) {
 			refuseStopped()
+			return
+		}
+		if gone {
+			left()
 			return
 		}
 		p.opts.Metrics.ProxyError("upstream")
