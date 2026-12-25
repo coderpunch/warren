@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+
 	"github.com/coderpunch/warren/internal/api"
 	"github.com/coderpunch/warren/internal/auth"
 	"github.com/coderpunch/warren/internal/policy"
@@ -240,6 +243,45 @@ func TestPodName(t *testing.T) {
 
 // The flag --max-lifetime has the time form of Go and a minimum of 1m. The
 // flag replaces the variable.
+// The reads that confirm a pod must not wait for a limit of the request rate:
+// each one has a time limit of 2 seconds. With the limit of the other client,
+// 400 requests need 6 seconds.
+func TestConfirmClientHasNoRateLimit(t *testing.T) {
+	const reads = 400
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"Pod","apiVersion":"v1","metadata":{"name":"p","uid":"u"}}`)
+	}))
+	defer srv.Close()
+	restConfig := &rest.Config{Host: srv.URL, UserAgent: "warren-test"}
+	client, confirm, err := kubeClients(restConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client == confirm || restConfig.QPS != 0 {
+		t.Errorf("the clients are the same (%v), or the configuration changed: %+v", client == confirm, restConfig.QPS)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errs := make(chan error, reads)
+	for range reads {
+		go func() {
+			_, err := confirm.CoreV1().Pods("sandboxes").Get(ctx, "p", metav1.GetOptions{})
+			errs <- err
+		}()
+	}
+	failed := 0
+	for range reads {
+		if err := <-errs; err != nil {
+			failed++
+			t.Logf("read: %v", err)
+		}
+	}
+	if failed > 0 {
+		t.Errorf("%d of %d reads failed", failed, reads)
+	}
+}
+
 func TestMaxLifetimeFlag(t *testing.T) {
 	c, err := parseFlags(base)
 	if err != nil || c.maxLifetime != 0 {

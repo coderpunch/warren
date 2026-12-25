@@ -43,6 +43,11 @@ const timeFormat = time.RFC3339
 // Config configures a Manager.
 type Config struct {
 	Client kubernetes.Interface
+	// ConfirmClient reads the pod of a request while the pod watch does not
+	// operate. It must have no limit of the request rate: a read that waits
+	// for its place in a limit looks like an API server that does not answer.
+	// The value nil means Client.
+	ConfirmClient kubernetes.Interface
 	// Namespace is the namespace for all sandboxes.
 	Namespace string
 	// Image is the container image of a sandbox, for a policy that sets no
@@ -178,6 +183,11 @@ type state struct {
 	// restarts is the restart count of the container at the key check. A
 	// container that started again can have a different key.
 	restarts int32
+	// read is the last read of the pod from the API server while the pod
+	// cache was not fresh, and answer is the last such read that showed the
+	// state of the pod. An event of the pod removes the two (refer to
+	// currentPod).
+	read, answer *podRead
 
 	// creating is true from the start request until the informer shows
 	// the pod.
@@ -252,6 +262,12 @@ type state struct {
 	kept map[string]string
 }
 
+// keyOperates reports whether warren examined the key on this pod, and its
+// container did not start again since then.
+func (st *state) keyOperates(pod *corev1.Pod) bool {
+	return st.verified == pod.UID && st.restarts == containerRestarts(pod)
+}
+
 // Manager implements backend.Backend with Kubernetes pods.
 type Manager struct {
 	cfg Config
@@ -260,6 +276,10 @@ type Manager struct {
 	started time.Time
 
 	informer cache.SharedIndexInformer
+	// podWatch knows whether the informer shows each change of a pod.
+	podWatch *podWatch
+	// confirmLimit is the constant confirmLimit. Tests change it.
+	confirmLimit time.Duration
 	// volumes is the cache of the volumes of warren.
 	volumes cache.SharedIndexInformer
 	factory informers.SharedInformerFactory
@@ -267,6 +287,8 @@ type Manager struct {
 	mu        sync.Mutex
 	sandboxes map[string]*state
 	wake      chan struct{}
+	// reads has the common data of the reads of currentPod.
+	reads podReads
 	// badKeys counts, for each sandbox name, the pods that refused their
 	// key. It is not in the state, because the state goes away with a pod.
 	badKeys map[string]badKey
@@ -459,6 +481,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.ConfirmClient == nil {
+		cfg.ConfirmClient = cfg.Client
+	}
 	m := &Manager{
 		cfg:           cfg,
 		started:       cfg.Now(),
@@ -477,11 +502,13 @@ func New(cfg Config) (*Manager, error) {
 		classes:       map[string]*classState{},
 		canaryNow:     time.Now,
 		canaryWait:    canaryStartTimeout,
+		podWatch:      newPodWatch(),
+		confirmLimit:  confirmLimit,
 	}
 	if m.cfg.Verify == nil {
 		m.cfg.Verify = verifyKey
 	}
-	m.factory = informers.NewSharedInformerFactoryWithOptions(cfg.Client, 0,
+	m.factory = informers.NewSharedInformerFactoryWithOptions(podWatchClient{cfg.Client, m.podWatch}, 0,
 		informers.WithNamespace(cfg.Namespace),
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = managedSelector }))
 	m.informer = m.factory.Core().V1().Pods().Informer()
@@ -557,6 +584,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	// number of volumes, and an administrator needs the time after it. Only
 	// the reaper and the workers read the field, and they start after this.
 	m.started = m.now()
+	go m.reportPodWatch(ctx)
 	m.startResetWorkers(ctx)
 	// One run of the reaper before the first test: it makes the network
 	// policy of the namespace, and it examines the network policies of the
@@ -761,12 +789,15 @@ func (m *Manager) podChanged(obj any, deleted bool) {
 	}
 	m.mu.Lock()
 	if st := m.sandboxes[pod.Name]; st != nil {
+		// The cache has a newer state now than the reads from before.
+		st.read, st.answer = nil, nil
 		// The pod stops: a warren process decided it, or a person or
 		// Kubernetes deletes it. Give the notice to the leases of this
 		// process. A lease that has the notice already gets no second one.
 		if _, decided := pod.Annotations[AnnotationStopReason]; decided || deleted || pod.DeletionTimestamp != nil {
 			m.announceLocked(pod.Name, pod.UID, pod.Annotations[AnnotationStopReason])
 		}
+		m.announceMovedLocked(pod)
 		if deleted {
 			if st.deleting == pod.UID {
 				st.deleting = ""
@@ -1026,6 +1057,15 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// the pod, and the next start makes a new volume.
 		return nil, nil
 	}
+	// The cache can be older than the cluster, and the address of the pod can
+	// belong to a different sandbox now. From here, pod is the newest state
+	// that warren can get. Nothing goes to the address before this line. A pod
+	// that the API server does not confirm gives no lease, and warren deletes
+	// nothing because of that: the pod watch gives the correct state later.
+	if pod = m.currentPod(ctx, name, pod.UID); pod == nil {
+		m.cfg.Logger.Debug("sandbox not usable at this time", "sandbox", name, "error", errPodChanged.Error())
+		return nil, nil
+	}
 	// The "internet" mode permits public addresses. If the pods of the
 	// cluster have public addresses, a sandbox could connect to them. On a
 	// cluster with IPv4 and IPv6, a pod has one address of each family, and
@@ -1075,9 +1115,9 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 	}
 	if err != nil {
 		m.cfg.Logger.Debug("sandbox not usable at this time", "sandbox", name, "error", err.Error())
-		if ctx.Err() != nil {
-			// The request ended in the middle of the check. That shows
-			// nothing about the sandbox.
+		if ctx.Err() != nil || errors.Is(err, errPodChanged) {
+			// The request ended in the middle of the check, or the pod
+			// changed. That shows nothing about the sandbox.
 			return nil, nil
 		}
 		if errors.Is(err, errSecretRead) {
@@ -1131,11 +1171,13 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st = m.stateLocked(name)
-	// The pod can be in deletion, or a different pod, since the first look.
-	// A stop of the pod sets the delete mark in a hold of m.mu, and then
-	// gives the notice to the leases in the set. This hold examines the
-	// mark and adds the lease, thus no lease can miss the notice.
-	if cur := m.pod(name); cur == nil || cur.UID != pod.UID || cur.DeletionTimestamp != nil || stopDecided(cur) ||
+	// The pod can be in deletion, a different pod, or at a different address
+	// since the first look. A stop of the pod sets the delete mark in a hold
+	// of m.mu, and then gives the notice to the leases in the set. A new state
+	// of the pod also gives the notice in a hold of m.mu. This hold examines
+	// the mark and the state, and it adds the lease. Thus no lease can miss
+	// the notice.
+	if cur := usablePod(m.knownPodLocked(name, pod.UID), pod.UID); cur == nil || cur.Status.PodIP != pod.Status.PodIP ||
 		st.deleting == pod.UID || st.resetting {
 		return nil, nil
 	}
@@ -1226,17 +1268,25 @@ func (m *Manager) announceLocked(name string, uid types.UID, reason string) []*l
 	}
 	var out []*lease
 	for l := range st.leases {
-		if l.uid != uid || l.announced {
-			continue
+		if l.uid == uid && l.announceLocked(reason) {
+			out = append(out, l)
 		}
-		// The mark makes sure that Done closes one time only. A second
-		// close of a channel stops the process.
-		l.cause = causeText(reason)
-		l.announced = true
-		close(l.done)
-		out = append(out, l)
 	}
 	return out
+}
+
+// announceLocked gives the notice of a stop to one lease. It returns false if
+// the lease got the notice before. The caller must hold m.mu.
+func (l *lease) announceLocked(reason string) bool {
+	if l.announced {
+		return false
+	}
+	// The mark makes sure that Done closes one time only. A second close of a
+	// channel stops the process.
+	l.cause = causeText(reason)
+	l.announced = true
+	close(l.done)
+	return true
 }
 
 // Texts for the client at a stop that warren decides. Each text has a
@@ -2060,16 +2110,16 @@ func (m *Manager) createObjects(ctx context.Context, name string, req backend.Re
 }
 
 // target returns the address and the key of a ready pod. On the first use
-// of a pod, it makes sure that the key operates.
+// of a pod, it makes sure that the key operates. The pod is the result of
+// currentPod.
 func (m *Manager) target(ctx context.Context, pod *corev1.Pod) (backend.Target, error) {
-	restarts := containerRestarts(pod)
 	m.mu.Lock()
 	st := m.stateLocked(pod.Name)
 	key := ""
 	if st.keyUID == pod.UID {
 		key = st.key
 	}
-	verified := st.verified == pod.UID && st.restarts == restarts
+	verified := st.keyOperates(pod)
 	m.mu.Unlock()
 
 	if key == "" || !verified {
@@ -2107,20 +2157,26 @@ func (m *Manager) target(ctx context.Context, pod *corev1.Pod) (backend.Target, 
 		APIKey: key,
 	}
 	if !verified {
+		// The steps before took time, and the check sends the key to the
+		// address. Make sure that the pod still has it.
+		if !m.samePod(ctx, pod) {
+			return backend.Target{}, errPodChanged
+		}
 		// The health route needs no key. A pod with a wrong key is thus
 		// "ready" for Kubernetes (docs/open-terminal-api.md, section 4.1).
-		if err := m.cfg.Verify(ctx, target); err != nil {
-			return backend.Target{}, err
+		err := m.cfg.Verify(ctx, target)
+		// The check took time. Make sure that the pod is the same pod, also
+		// after an error: a different sandbox at the address refuses the key.
+		if !m.samePod(ctx, pod) {
+			return backend.Target{}, errPodChanged
 		}
-		// The check took time. Make sure that the pod is the same pod.
-		if cur := m.pod(pod.Name); cur == nil || cur.UID != pod.UID || cur.DeletionTimestamp != nil ||
-			cur.Status.PodIP != pod.Status.PodIP {
-			return backend.Target{}, errors.New("the pod changed during the key check")
+		if err != nil {
+			return backend.Target{}, err
 		}
 	}
 	m.mu.Lock()
 	st = m.stateLocked(pod.Name)
-	st.key, st.keyUID, st.verified, st.restarts = key, pod.UID, pod.UID, restarts
+	st.key, st.keyUID, st.verified, st.restarts = key, pod.UID, pod.UID, containerRestarts(pod)
 	st.unreachable = ""
 	delete(m.badKeys, pod.Name)
 	m.mu.Unlock()

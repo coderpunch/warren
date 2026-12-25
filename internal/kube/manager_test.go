@@ -52,6 +52,8 @@ type testEnv struct {
 	uid     atomic.Int64
 	// watchers is the number of managers that started a pod watch.
 	watchers int
+	// prepare, if set, changes each new manager before its start.
+	prepare func(*Manager)
 	// version is the last resource version that the simulated API server
 	// gave to a volume or to a network policy.
 	version atomic.Int64
@@ -152,6 +154,12 @@ func (e *testEnv) startManager(cfg Config, workers bool) *Manager {
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	// The pod cache is fresh from the start of its watch, as it is usually in
+	// a cluster. The tests of confirm_test.go stop the watch.
+	m.podWatch.settle = 0
+	if e.prepare != nil {
+		e.prepare(m)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.t.Cleanup(cancel)
 	// Run the pod cache and the workers of the scheduled resets, but not
@@ -182,6 +190,7 @@ func (e *testEnv) startManager(cfg Config, workers bool) *Manager {
 		}
 		return n >= 2*e.watchers
 	})
+	waitFor(e.t, "fresh pod cache", m.podWatch.fresh)
 	time.Sleep(20 * time.Millisecond)
 	return m
 }

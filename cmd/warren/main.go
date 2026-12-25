@@ -286,11 +286,7 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 	if err != nil {
 		return nil, fmt.Errorf("configuration for Kubernetes: %w", err)
 	}
-	// The default of client-go is 5 requests each second for the process.
-	// One start of a sandbox needs 4 requests.
-	restConfig.QPS = 50
-	restConfig.Burst = 100
-	client, err := kubernetes.NewForConfig(restConfig)
+	client, confirmClient, err := kubeClients(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("client for Kubernetes: %w", err)
 	}
@@ -339,6 +335,7 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 	manager, err := kube.New(kube.Config{
 		Network:           network,
 		Client:            client,
+		ConfirmClient:     confirmClient,
 		Namespace:         c.sandboxNamespace,
 		Image:             c.sandboxImage,
 		Policies:          source,
@@ -386,6 +383,30 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 		logger.Warn("warren does not test if the cluster applies network policies. On a cluster that ignores them, the sandboxes have no network isolation.")
 	}
 	return manager, nil
+}
+
+// kubeClients makes the two clients for Kubernetes. The client confirm is only
+// for the reads of a pod before a request, while the pod watch does not
+// operate. It has no limit of the request rate. Such a read has a short time
+// limit, and a read that waits for its place in the limit of the other client
+// would look like an API server that does not answer. The two clients use the
+// same connections.
+func kubeClients(restConfig *rest.Config) (client, confirm kubernetes.Interface, err error) {
+	limited, noLimit := rest.CopyConfig(restConfig), rest.CopyConfig(restConfig)
+	// The default of client-go is 5 requests each second for the process.
+	// One start of a sandbox needs 4 requests.
+	limited.QPS = 50
+	limited.Burst = 100
+	// The value 0 is the default of client-go, and a negative value is no
+	// limit.
+	noLimit.QPS = -1
+	if client, err = kubernetes.NewForConfig(limited); err != nil {
+		return nil, nil, err
+	}
+	if confirm, err = kubernetes.NewForConfig(noLimit); err != nil {
+		return nil, nil, err
+	}
+	return client, confirm, nil
 }
 
 // ownPodName returns the name of the pod of warren. The name from the
