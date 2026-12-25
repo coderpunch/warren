@@ -264,6 +264,7 @@ Helm reads the value and writes it again. Thus the file that warren reads is not
 - A line number in an error of warren is a line of the key `policies.yaml` of the ConfigMap. It is not a line of your values file.
 - Helm writes the keys of each object in the sequence of the alphabet.
 - Helm reads anchors and aliases before warren gets the file. Helm can also accept a key that occurs two times. Warren then cannot refuse these items, although [policies.md](policies.md), section 3, does not permit them.
+- Helm reads a name such as `Y`, `N`, `YES`, `NO`, `ON`, or `OFF` with no quotation marks as true or false. For such a variable name in an `env` map, Helm stops with a message. Put the name in quotation marks, for example `"N": "8"`.
 
 For the strict rules of [policies.md](policies.md), section 3, put the policy file in a ConfigMap of your own, with the key `policies.yaml`. Give its name in `existingPolicyConfigMap`.
 The chart then makes no ConfigMap and does not use the value `policies`.

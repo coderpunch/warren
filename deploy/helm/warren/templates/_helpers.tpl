@@ -194,6 +194,26 @@ true
 {{- end }}
 
 {{/*
+Fail when an env map of the policy file has the name "true" or "false". Helm
+reads a name such as Y, N, ON, or NO with no quotation marks as a boolean
+value, and the sandbox would get a variable with a different name. "place"
+is the place of the map in the message, and "parent" has the key env.
+*/}}
+{{- define "warren.validateEnv" -}}
+{{- if kindIs "map" .parent -}}
+{{- $env := index .parent "env" -}}
+{{- if kindIs "map" $env -}}
+{{- $place := .place -}}
+{{- range $name := list "false" "true" -}}
+{{- if hasKey $env $name -}}
+{{- fail (printf "The env map of %s has a variable with the name %q. Helm reads a name such as Y, N, YES, NO, ON, or OFF with no quotation marks as true or false. Put the name in quotation marks, or use existingPolicyConfigMap." $place $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 All fail conditions of the chart, in a fixed sequence. Thus each render with
 the same values fails with the same message. The Deployment template
 includes this template. The conditions are "fail" calls, and not rules of
@@ -218,6 +238,21 @@ the schema, because the flag --skip-schema-validation turns the schema off.
 {{- $rbac := (.Values.templates | default dict).rbac }}
 {{- if and (not .Values.existingPolicyConfigMap) (eq (include "warren.userTemplates" .) "true") (kindIs "bool" $rbac) (not $rbac) }}
 {{- fail "policies has templates.enabled: true, and templates.rbac is false. Warren needs the permission for the ConfigMaps of the user templates, and it does not start without it. Set templates.rbac to true or null, or remove templates.enabled from policies." }}
+{{- end }}
+{{- if and (not .Values.existingPolicyConfigMap) (kindIs "map" .Values.policies) }}
+{{- include "warren.validateEnv" (dict "place" "policies.defaults" "parent" (index .Values.policies "defaults")) }}
+{{- $items := index .Values.policies "policies" }}
+{{- if kindIs "slice" $items }}
+{{- range $items }}
+{{- if kindIs "map" . }}
+{{- include "warren.validateEnv" (dict "place" (printf "the policy %v" (index . "id")) "parent" .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $templates := index .Values.policies "templates" }}
+{{- if kindIs "map" $templates }}
+{{- include "warren.validateEnv" (dict "place" "policies.templates.base" "parent" (index $templates "base")) }}
+{{- end }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- if not (and (include "warren.hasEntry" .Values.openWebUI.namespaceSelector) (include "warren.hasEntry" .Values.openWebUI.podSelector)) }}
