@@ -240,15 +240,27 @@ def warren_pod():
     return p[-1]["metadata"]["name"] if p else ""
 
 
+def read_log(target):
+    """The log of a warren pod. A failure of kubectl is an error, not an
+    empty log: with an empty log, a check that permits no record passes."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2)
+        r = kube("-n", SYS, "logs", target)
+        if r.returncode == 0:
+            return r.stdout
+    raise RuntimeError(f"kubectl logs {target}: {r.stderr.strip()[:200]}")
+
+
 def log():
     """The log of warren."""
-    return kubectl("-n", SYS, "logs", "deploy/warren")
+    return read_log("deploy/warren")
 
 
 def records(msg=None):
     """The JSON records of the log of the newest warren pod."""
     out = []
-    for line in kubectl("-n", SYS, "logs", warren_pod()).splitlines():
+    for line in read_log(warren_pod()).splitlines():
         try:
             r = json.loads(line)
         except ValueError:

@@ -929,7 +929,7 @@ Part 1, section 5.2.7. The program waits a maximum of 10 minutes for the value 1
 | A request with the policy `class-ok` | The status 200 |
 | A request with the policy `no-class`, and one with `no-handler` | The status 503 with the header `Retry-After`. A WebSocket gets the close code 1013. |
 | The pods of the sandbox namespace | No sandbox pod has one of the two classes. |
-| The log of warren after 15 more minutes | For each of the two classes: 2 records or less with the message `warren cannot test if the cluster applies network policies`. |
+| The log of warren after 15 more minutes | For each of the two classes: 1 or 2 records with the message `warren cannot test if the cluster applies network policies`. |
 | The test pods. The program lists them each 10 seconds in the two wait times. | The program sees 6 different test pods or less for each of the two classes. No test pod is older than 7 minutes. |
 | `INFO`, class `warren-check-absent` | The problem text of the class. It tells if Kubernetes refused the create request. |
 | `INFO`, class `warren-check-no-handler` | The phase of the test pod, the status of its condition `PodReadyToStartContainers`, and the reasons of its events |
