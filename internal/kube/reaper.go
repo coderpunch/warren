@@ -37,6 +37,11 @@ func (m *Manager) activity(pod *corev1.Pod, st *state) time.Time {
 	last := pod.CreationTimestamp.Time
 	if t, err := time.Parse(timeFormat, pod.Annotations[AnnotationActivity]); err == nil && t.After(last) {
 		last = t
+	} else if t := readySince(pod); t.After(last) {
+		// The pod has no recorded use. No request could use it before it was
+		// ready, thus the time of the start does not count. This is not for a
+		// pod with a recorded use: a container that starts again is not a use.
+		last = t
 	}
 	// Warren has no lease data from before its start. Do not stop a
 	// sandbox immediately after a restart of warren.
@@ -44,6 +49,17 @@ func (m *Manager) activity(pod *corev1.Pod, st *state) time.Time {
 		last = m.started
 	}
 	return last
+}
+
+// readySince returns the time from which a pod is ready, or the zero time if
+// it is not ready.
+func readySince(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
 }
 
 // notReadySince returns the time from which a pod is not ready.

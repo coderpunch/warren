@@ -88,7 +88,7 @@ The file has three keys at the top level: `defaults` (section 4.1), `policies` (
 | `resources` | No | Refer to section 6 | Requests and limits for `cpu`, `memory`, and `ephemeral-storage`. |
 | `storage` | No | Refer to section 7 | The home directory of the sandbox. |
 | `env` | No | None | Environment variables. Refer to section 8. |
-| `idleTimeout` | No | The flag `--idle-timeout` | Warren stops a sandbox after this time with no use. `0` means never. |
+| `idleTimeout` | No | The flag `--idle-timeout` | Warren stops a sandbox after this time with no use. The time of the start does not count: for a sandbox with no use, the idle time starts when its pod is ready. `0` means never. |
 | `maxLifetime` | No | The flag `--max-lifetime` | Warren stops the pod of a sandbox at this age, also during use. `0` means no maximum lifetime. Refer to section 4.2. |
 | `reset` | No | None | A schedule. At each time of the schedule, warren deletes the files of all sandboxes of the policy. Refer to section 4.3. |
 | `nodeSelector` | No | None | Node labels that the pod of the sandbox requires. |

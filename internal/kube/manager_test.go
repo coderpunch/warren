@@ -746,6 +746,63 @@ func TestActivityIsWrittenToThePod(t *testing.T) {
 	lease.Release()
 }
 
+// The idle time of a sandbox with no lease starts when its pod is ready. A
+// start can be longer than the idle time, and the requests that wait for it
+// get no lease. A pod with a recorded use gets no more time when its container
+// starts again.
+func TestIdleTimeStartsWhenThePodIsReady(t *testing.T) {
+	e := newTestEnv(t, nil)
+	ctx := context.Background()
+	req := templateRef("quick", "alice") // idleTimeout: 2m
+	name := req.Ref.Name()
+	ready := func() {
+		e.setStatus(name, func(p *corev1.Pod) {
+			readyStatus(p)
+			p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(e.clock.Now())
+		})
+		want := e.clock.Now()
+		waitFor(t, "ready condition in the cache", func() bool {
+			p := e.m.pod(name)
+			return podReady(p) && p.Status.Conditions[0].LastTransitionTime.Time.Equal(want)
+		})
+	}
+	for _, wait := range []time.Duration{0, time.Minute, time.Minute} {
+		e.clock.Advance(wait)
+		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		if _, err := e.m.Acquire(short, req); err == nil {
+			t.Fatal("the test is wrong: a pod that is not ready gave a lease")
+		}
+		cancel()
+		waitFor(t, "pod", func() bool { return e.m.pod(name) != nil })
+		e.m.Reap(ctx)
+	}
+	e.clock.Advance(5 * time.Second)
+	ready()
+	e.m.Reap(ctx)
+	if n := e.podDeletes(name); n != 0 {
+		t.Fatalf("the reaper stopped a pod that is ready for 0 seconds: %d delete requests", n)
+	}
+	e.clock.Advance(2*time.Minute + 30*time.Second)
+	e.m.Reap(ctx)
+	if n := e.podDeletes(name); n != 1 {
+		t.Fatalf("delete requests after the idle time with no request = %d, want 1", n)
+	}
+	waitFor(t, "end of the pod", func() bool { return e.m.pod(name) == nil })
+
+	// The second pod gave a lease after its creation. Its container starts
+	// again one minute later.
+	e.acquire(req).Release()
+	e.clock.Advance(time.Second)
+	e.acquire(req).Release()
+	e.clock.Advance(time.Minute)
+	ready()
+	e.clock.Advance(time.Minute + 30*time.Second)
+	e.m.Reap(ctx)
+	if n := e.podDeletes(name); n != 2 {
+		t.Errorf("delete requests = %d, want 2: a start of the container is not a use of the sandbox", n)
+	}
+}
+
 func TestInstanceOperations(t *testing.T) {
 	e := newTestEnv(t, nil)
 	req := userRef("alice")
