@@ -16,8 +16,8 @@
 # In the kind mode, set WARREN_IMAGE to use a warren image that Docker
 # already has.
 # Necessary programs: kind mode: docker, kind, Helm 4, python3. Cluster
-# mode: kubectl, Helm 4, python3, openssl. The checks lifecycle, lifetime,
-# templates, chart, and runtimeclass also need the Python package
+# mode: kubectl, Helm 4, python3, openssl. The checks isolation, lifecycle,
+# lifetime, templates, chart, and runtimeclass also need the Python package
 # "websockets".
 set -uo pipefail
 cd "$(dirname "$0")"

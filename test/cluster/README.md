@@ -38,7 +38,7 @@ Kind mode:
 - kind 0.33 or later. The workflow `e2e.yml` uses the version of its variable `KIND_VERSION`.
 - Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml` and in `.github/workflows/e2e.yml`.
 - Python 3.11 or later
-- The Python package `websockets`, for `lifecycle.py`, `lifetime.py`, `templates.py`, `chart.py`, and `runtimeclass.py`. The file `test/e2e/requirements.txt` gives the version and the hashes. Install it with `pip install --require-hashes -r test/e2e/requirements.txt`.
+- The Python package `websockets`, for `isolation.py`, `lifecycle.py`, `lifetime.py`, `templates.py`, `chart.py`, and `runtimeclass.py`. The file `test/e2e/requirements.txt` gives the version and the hashes. Install it with `pip install --require-hashes -r test/e2e/requirements.txt`.
 - A network connection to `ghcr.io`, to `raw.githubusercontent.com`, and to the registry of the Calico images
 
 Cluster mode:

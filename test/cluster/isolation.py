@@ -1,7 +1,8 @@
 # Isolation checks for a warren deployment, in the kind mode or in the
 # cluster mode (docs/specs/07-kata-microvm.md, section 6.2). Start this
 # script with run.sh. The file README.md gives the procedure.
-import json, subprocess, sys, time
+import asyncio, json, subprocess, sys, time
+import websockets
 import common
 from common import (CLUSTER, IMG, P, PUBLIC_BLOCKED, PUBLIC_OK, RUNTIME_CLASS, SBX, SYS, TGT,
                     by_family, check, family, info, items, kubectl, restart_warren, skip, wait)
@@ -367,10 +368,60 @@ public("before the change, alice can connect to a public address", PUBLIC_OK, "o
 text = common.policies_text()
 old = "  - id: personal\n    name: Personal sandbox\n    scope: user\n"
 assert text.count(old) == 1, text[:400]
-common.patch_policies(text.replace(old, old + "    network: {egress: none}\n"))
-print("INFO wait until Kubernetes and warren apply the new policy file (up to 4 minutes)", flush=True)
-uid = sandbox_pod("user:alice", "personal")["metadata"]["uid"]
-check("after the change to no network, warren stops the sandbox: an open connection must not continue", wait(lambda: (sandbox_pod("user:alice", "personal") or {"metadata": {"uid": ""}})["metadata"]["uid"] != uid, 260, 5))
+
+async def open_terminal():
+    """A terminal WebSocket of alice whose shell gave an output, or None."""
+    s, b = call("POST", "/api/terminals")
+    if not 200 <= s < 300:
+        print(f"INFO alice cannot make a terminal session: {s}", flush=True)
+        return None
+    path = "/api/terminals/" + json.loads(b)["id"] + "?user_id=alice"
+    hdr = {"X-User-Id": "alice", "X-Terminal-Template-Id": "personal", "X-Session-Id": "s1"}
+    try:
+        c = await websockets.connect(common.ws_url(path), additional_headers=hdr, proxy=None)
+        await c.send(json.dumps({"type": "auth", "token": common.KEY, "chat_id": "s1"}))
+        await c.send(b'echo "open-$((40+2))"\n')
+        buf = b""
+        while b"open-42" not in buf:
+            m = await asyncio.wait_for(c.recv(), 10)
+            buf += m if isinstance(m, bytes) else m.encode()
+        return c
+    except Exception as e:
+        print(f"INFO the terminal of alice did not open: {e!r}", flush=True)
+        return None
+
+async def close_code(c, n):
+    """Read all messages until the close, for a maximum of n seconds. The
+    result is the close code and the text, or None and None."""
+    async def read():
+        try:
+            async for _ in c: pass
+        except websockets.ConnectionClosed: pass
+    try:
+        await asyncio.wait_for(read(), n)
+    except asyncio.TimeoutError:
+        await c.close()
+        return None, None
+    return c.close_code, c.close_reason
+
+async def remove_network():
+    """Change the policy personal to no network while a terminal WebSocket
+    of alice is open. The idle time does not stop a sandbox with an open
+    connection, thus only the change can stop it."""
+    c = await open_terminal()
+    check("before the change, alice has an open terminal", c is not None)
+    pod = sandbox_pod("user:alice", "personal")
+    common.patch_policies(text.replace(old, old + "    network: {egress: none}\n"))
+    if c is None or pod is None:
+        return pod, (None, None)
+    print("INFO wait until Kubernetes and warren apply the new policy file (up to 4 minutes)", flush=True)
+    return pod, await close_code(c, common.seconds(260))
+
+pod, closed = asyncio.run(remove_network())
+uid, name = (pod["metadata"]["uid"], pod["metadata"]["name"]) if pod else ("", "")
+gone = wait(lambda: (sandbox_pod("user:alice", "personal") or {"metadata": {"uid": ""}})["metadata"]["uid"] != uid, 60) if closed[0] == 1012 else False
+check("after the change to no network, warren stops the sandbox: an open connection must not continue", closed[0] == 1012 and gone, closed)
+check("the audit record of the stop has the cause network_changed", closed[0] == 1012 and wait(lambda: any(r.get("sandbox") == name and r.get("reason") == "network_changed" for r in common.records("sandbox deleted")), 30))
 public("the next sandbox of alice cannot connect to a public address", PUBLIC_OK, "timeout")
 
 log = common.log()
