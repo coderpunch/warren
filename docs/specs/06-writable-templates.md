@@ -1351,13 +1351,14 @@ The image of `allowedImages` is the image with the tag `openshift` that `run.sh`
 | 11 | `frank` opens a terminal WebSocket. Send the delete call. | The reply has the status 200 and `"deleted": true`. The WebSocket gets the close code 1012 and the text "The terminal stops: a person deleted it". |
 | 12 | Wait for a maximum of 240 seconds. | No pod, no volume, and no ConfigMap has the ID. The metric `warren_volume_deletes_total{reason="template_deleted"}` has the value 1. The log of the warren pod of this time has the records `template changed`, `template delete started`, and `template deleted`. |
 | 13 | Send the delete call again. Send the delete call for the policy `personal`. | The statuses are 404 and 403. The policy `personal` is in the template list. |
+| 14 | Make a template with a second UUID. `frank` sends a request to it. Add a file policy with that UUID to the policy file, and send requests until the pod has the source `file`. `frank` writes a file. Remove the policy, and send requests until the status is 502. Delete the template, and wait until its ConfigMap goes away. Add the policy again. `frank` reads the file (section 7.3.1). | The pod of the template and the pod of the policy each stop with the reason `no_policy`. The volume has the source `template`, and then `file`. It has the same UID in the complete step, also after the delete of the template. The file is there at the end. |
 
 - Step 5 gets the fact of open item O23 for the default image and the default command of warren. If the file `setup-ran` does not exist, the step prints `FAIL`.
 - Step 12 waits for the hold time of 2 minutes and for one more run of the reaper (section 7.7).
 - Step 8 changes the template rules with no new start of warren (section 4.1). Warren reads the file again in a maximum of 200 seconds, as in the other checks.
 - The requests of step 8 keep the sandbox in use. The idle time of the base values is 90 seconds, and it must not stop the pod in the wait.
 - Step 2 reads the record `template created` before step 6 starts a new warren pod. The log of the new pod does not have it.
-- The check takes approximately 15 minutes. The longest waits are the two new starts of warren, step 8 (a maximum of 200 seconds), and step 12 (a maximum of 240 seconds). This time is an estimate. The first run of `e2e.yml` gives the real time.
+- The check takes approximately 15 minutes. The longest waits are the two new starts of warren, step 8 (a maximum of 200 seconds), step 12 (a maximum of 240 seconds), and step 14 (three reads of the policy file and one hold time). This time is an estimate.
 
 ### 10.2 The end-to-end cases
 

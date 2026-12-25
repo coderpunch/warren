@@ -290,5 +290,73 @@ s2, _ = mgmt("DELETE", "/personal")
 check("step 13: the statuses are 404 and 403", [s1, s2] == [404, 403], [s1, s2])
 check("step 13: the policy personal is in the template list", "personal" in templates(), templates())
 
+# ---- step 14: a file policy with the ID of a user template (section 7.3.1) ----
+TID2 = str(uuid.uuid4())
+NOTE = HOME + "/note-of-the-policy"
+FILE_POLICY = f"  - {{id: {TID2}, name: Same ID, scope: user, storage: {{size: 1Gi}}}}\n"
+
+def source(x):
+    return x["metadata"]["labels"].get(P + "source")
+
+def volumes():
+    """The UID and the source of each volume with the ID, also in deletion."""
+    return [(v["metadata"]["uid"], source(v), "deletionTimestamp" in v["metadata"]) for v in objects("pvc", TID2)]
+
+def use2(path="/files/cwd", seconds=90, body=None):
+    end = time.time() + seconds
+    while True:
+        s, b = call("POST" if body else "GET", path, body=body, template=TID2, timeout=max(5, end - time.time()))
+        if s not in (503, 0) or time.time() >= end: return s, b
+        time.sleep(3)
+
+def use_until(cond, seconds=200):
+    """Send a request of frank each 10 s, thus the idle time stops no pod. Return the last status."""
+    end, s = time.time() + seconds, 0
+    while time.time() < end:
+        s, _ = use2(seconds=60)
+        if cond(s): return True, s
+        time.sleep(10)
+    return False, s
+
+def stops(reason):
+    return [r for r in audit("sandbox deleted", TID2) if r.get("reason") == reason]
+
+s, b = mgmt("POST", body={"id": TID2, "data": DATA})
+s2, b2 = use2()
+check("step 14: a new user template and a request of frank get the status 200", [s, s2] == [200, 200], [(s, b[:200]), (s2, b2[:200])])
+v = volumes()
+check("step 14: the pod and the volume have the source template", [source(x) for x in pods(TID2)] == ["template"] and [x[1] for x in v] == ["template"], v)
+if len(v) != 1:
+    print("FAILED:", fails); sys.exit(1)
+VOLUME = v[0][0]
+
+text = common.policies_text()
+assert text.count("\npolicies:\n") == 1, text[:400]
+common.patch_policies(text.replace("\npolicies:\n", "\npolicies:\n" + FILE_POLICY))
+print("INFO wait until Kubernetes and warren read the new policy file (step 14, up to 200 s)", flush=True)
+ok, s = use_until(lambda s: s == 200 and [source(x) for x in pods(TID2)] == ["file"])
+check("step 14: with a file policy of the same ID, the pod is a pod of the file policy", ok, (s, [source(x) for x in pods(TID2)]))
+check("step 14: the pod of the user template stopped with the reason no_policy", len(stops("no_policy")) == 1, stops("no_policy"))
+check("step 14: the volume is the same, and its source is now file", volumes() == [(VOLUME, "file", False)], volumes())
+s, b = use2("/files/write", body={"path": NOTE, "content": "keep"})
+check("step 14: frank writes a file with the file policy", s == 200, (s, b[:200]))
+
+common.patch_policies(text)
+print("INFO wait until Kubernetes and warren read the policy file with no such policy (step 14, up to 200 s)", flush=True)
+ok, s = use_until(lambda s: s == 502)
+check("step 14: with no file policy, a request for the user template gets the status 502", ok, s)
+check("step 14: the pod of the file policy stops with the reason no_policy", wait(lambda: not objects("pods", TID2) and len(stops("no_policy")) == 2, 120), stops("no_policy"))
+s, b = mgmt("DELETE", "/" + TID2)
+check("step 14: the delete call of the user template gets the status 200", s == 200, (s, b[:300]))
+print("INFO wait for the hold time and one more run of the reaper (step 14, up to 240 s)", flush=True)
+check("step 14: the ConfigMap of the user template goes away", wait(lambda: configmap_absent(TID2), 240, 5))
+check("step 14: the delete of the user template keeps the volume of the file policy", volumes() == [(VOLUME, "file", False)], volumes())
+
+common.patch_policies(text.replace("\npolicies:\n", "\npolicies:\n" + FILE_POLICY))
+print("INFO wait until Kubernetes and warren read the policy file with the policy again (step 14, up to 200 s)", flush=True)
+check("step 14: the file policy is in the template list again", wait(lambda: TID2 in templates(), 200, 5), templates())
+s, b = use2("/files/read?" + urllib.parse.urlencode({"path": NOTE}))
+check("step 14: the file of frank is there", s == 200 and b"keep" in b, (s, b[:300]))
+
 print("FAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)
