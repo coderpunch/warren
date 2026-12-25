@@ -1276,13 +1276,10 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	}
 	// A network policy of a different owner can permit what the policies of
 	// warren refuse.
-	if n := m.otherPolicies.Load(); n != 0 {
+	if err := m.foreignPolicies(); err != nil {
 		m.dropLocked(name)
 		m.mu.Unlock()
-		if n < 0 {
-			return errors.New("warren cannot examine the network policies of the sandbox namespace")
-		}
-		return fmt.Errorf("the sandbox namespace has %d network policies that warren did not make", n)
+		return err
 	}
 	// A reset or the reaper works on the volume. The caller must wait.
 	if st.resetting || st.volumeBusy {
@@ -1399,6 +1396,20 @@ func (m *Manager) start(ctx context.Context, req backend.Request, exempt bool) e
 	case <-ctx.Done():
 		return nil
 	}
+}
+
+// foreignPolicies returns the error of a start while the sandbox namespace
+// has network policies that warren did not make, or while warren did not
+// examine them.
+func (m *Manager) foreignPolicies() error {
+	n := m.otherPolicies.Load()
+	switch {
+	case n < 0:
+		return errors.New("warren cannot examine the network policies of the sandbox namespace")
+	case n > 0:
+		return fmt.Errorf("the sandbox namespace has %d network policies that warren did not make", n)
+	}
+	return nil
 }
 
 // countLocked counts the sandboxes of one owner and all sandboxes. It
@@ -2508,13 +2519,15 @@ func (m *Manager) waitGone(ctx context.Context, name string, uid types.UID) erro
 // For a blocked template, Restart returns an error that wraps
 // backend.ErrTemplateRules, and the pod continues: the pod could not start
 // again. In the wait after start failures, Restart returns
-// backend.ErrStartFailed, and the pod continues.
+// backend.ErrStartFailed, and the pod continues. The pod also continues when
+// restartRefusal gives an error.
 func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 	// The check of the runtime class and the check of the wait after start
 	// failures come before the delete of the pod: a restart must not stop a
 	// sandbox that cannot start again (docs/specs/07-kata-microvm.md,
-	// sections 5.2.5 and 5.3, open item O23). startBy examines the wait
-	// again before each start.
+	// sections 5.2.5 and 5.3, open item O23). The same applies to the
+	// checks of restartRefusal. startBy and start examine all conditions
+	// again: they can change after the stop.
 	if err := m.operationRefusal(req.Ref.TemplateID); err != nil {
 		return err
 	}
@@ -2530,11 +2543,48 @@ func (m *Manager) Restart(ctx context.Context, req backend.Request) error {
 		// For the sandbox of a chat, a model, or a template, Open WebUI
 		// sends the ID of the manager (docs/protocol.md, section 4.6).
 		by = pod.Annotations[AnnotationCreatedBy]
+		if err := m.restartRefusal(pod, req.Ref.TemplateID); err != nil {
+			return err
+		}
 		if err := m.stopFor(ctx, pod, "api_restart", true); err != nil {
 			return err
 		}
 	}
 	return m.startBy(ctx, req, by)
+}
+
+// restartRefusal returns the error that start would give after the stop of
+// the pod of a restart: for a network policy of a different owner, and for
+// the limits of all sandboxes and of all volumes. The place of the pod itself
+// is free after its stop. The limits for each user do not apply to a restart.
+func (m *Manager) restartRefusal(pod *corev1.Pod, templateID string) error {
+	if err := m.foreignPolicies(); err != nil {
+		return err
+	}
+	owner := pod.Labels[LabelOwner]
+	pol, known := m.cfg.Policies.Get(templateID)
+	m.mu.Lock()
+	pods, total := m.countLocked(owner)
+	if pod.DeletionTimestamp == nil && !podTerminal(pod) {
+		pods, total = pods-1, total-1
+	}
+	volumes, totalVolumes := m.volumeCountLocked(owner)
+	// The pod of a previous policy can have no volume.
+	newVolume := known && pol.Persistent() && m.volume(pod.Name) == nil
+	m.mu.Unlock()
+	switch {
+	case m.cfg.MaxTotal > 0 && total >= m.cfg.MaxTotal:
+		m.cfg.Metrics.Create("limit")
+		m.cfg.Logger.Warn("sandbox limit", "log", "audit", "user", pod.Annotations[AnnotationCreatedBy], "sandbox", pod.Name,
+			"user_sandboxes", pods, "total_sandboxes", total)
+		return backend.ErrCapacity
+	case newVolume && m.cfg.MaxVolumes > 0 && totalVolumes >= m.cfg.MaxVolumes:
+		m.cfg.Metrics.Create("volume_limit")
+		m.cfg.Logger.Warn("volume limit", "log", "audit", "user", pod.Annotations[AnnotationCreatedBy], "sandbox", pod.Name,
+			"user_volumes", volumes, "total_volumes", totalVolumes)
+		return backend.ErrCapacity
+	}
+	return nil
 }
 
 // Delete stops a sandbox and deletes its volume. The sandbox is then not in

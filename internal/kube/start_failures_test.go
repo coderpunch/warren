@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +20,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/metrics"
 )
 
 // The tests of the count of start failures (docs/specs/07-kata-microvm.md,
@@ -729,4 +731,72 @@ func TestStartObeysTheWait(t *testing.T) {
 	if kept {
 		t.Error("start in the wait left a state record")
 	}
+}
+
+// A restart operation does not stop a sandbox that cannot start again
+// (docs/specs/07-kata-microvm.md, section 5.3, item 10). A network policy
+// of a different owner, the limit of all sandboxes, and the limit of all
+// volumes refuse the start. Restart examines them before it stops the pod.
+func TestRestartKeepsThePodWhenNoStartIsPossible(t *testing.T) {
+	alice, bob := userRef("alice"), userRef("bob")
+	name := alice.Ref.Name()
+	for _, c := range []struct {
+		name    string
+		prepare func(*testEnv)
+		want    error  // nil: refer to text
+		text    string // a part of the text of the error
+		metric  string
+	}{
+		{name: "foreign policy", text: "network policies that warren did not make", prepare: func(e *testEnv) {
+			foreign := &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "platform", Namespace: testNamespace},
+				Spec:       networkingv1.NetworkPolicySpec{Ingress: []networkingv1.NetworkPolicyIngressRule{{}}},
+			}
+			if _, err := e.client.NetworkingV1().NetworkPolicies(testNamespace).Create(context.Background(), foreign, metav1.CreateOptions{}); err != nil {
+				e.t.Fatal(err)
+			}
+			e.m.Reap(context.Background())
+			if n := e.m.otherPolicies.Load(); n != 1 {
+				e.t.Fatalf("policies of a different owner = %d, want 1", n)
+			}
+		}},
+		{name: "sandbox limit", want: backend.ErrCapacity, metric: "limit", prepare: func(e *testEnv) {
+			e.acquire(bob).Release()
+			e.m.cfg.MaxTotal = 1
+		}},
+		{name: "volume limit", want: backend.ErrCapacity, metric: "volume_limit", prepare: func(e *testEnv) {
+			// The new policy file keeps the files of alice on a volume.
+			e.acquire(templateRef("kept", "bob")).Release()
+			e.m.cfg.MaxVolumes = 1
+			e.usePolicies("policies:\n  - {id: personal, name: Personal, scope: user}\n  - {id: kept, name: Kept, scope: user}\n")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newTestEnv(t, func(cfg *Config) { cfg.Metrics = metrics.New("") })
+			e.acquire(alice).Release()
+			uid := e.m.pod(name).UID
+			c.prepare(e)
+			err := e.m.Restart(context.Background(), alice)
+			if err == nil || (c.want != nil && !errors.Is(err, c.want)) || !strings.Contains(err.Error(), c.text) {
+				t.Errorf("Restart = %v, want %v %s", err, c.want, c.text)
+			}
+			if n := e.podDeletes(name); n != 0 {
+				t.Errorf("delete requests for the pod = %d, want 0", n)
+			}
+			if p := e.m.pod(name); p == nil || p.UID != uid || p.DeletionTimestamp != nil || stopDecided(p) {
+				t.Errorf("pod after the restart = %+v, want the same pod with no stop", p)
+			}
+			if line := `warren_sandbox_creates_total{result="` + c.metric + `"} 1`; c.metric != "" && !strings.Contains(metricsText(e.m.cfg.Metrics), line) {
+				t.Errorf("the metrics do not have the line %s", line)
+			}
+		})
+	}
+	// The place of the sandbox itself is free after its stop.
+	e := newTestEnv(t, func(cfg *Config) { cfg.MaxTotal = 1 })
+	e.acquire(alice).Release()
+	uid := e.m.pod(name).UID
+	if err := e.m.Restart(context.Background(), alice); err != nil {
+		t.Fatalf("Restart at the limit = %v", err)
+	}
+	waitFor(t, "new pod after the restart", func() bool { p := e.m.pod(name); return p != nil && p.UID != uid })
 }

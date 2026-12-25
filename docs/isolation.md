@@ -420,6 +420,7 @@ Some platforms make such policies in each namespace.
 
 Warren examines the namespace each 30 seconds. It looks for policies that it did not make and that have a rule.
 If it finds one, it starts no new sandbox and writes an error to its log.
+A sandbox that operates continues. A restart operation then gets an error and does not stop the pod.
 To accept such a policy, give its name in the flag `--accepted-network-policies`.
 
 Warren cannot see policies that are not NetworkPolicy objects of the namespace, for example the cluster-wide policies of a network plugin.
