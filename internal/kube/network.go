@@ -576,10 +576,15 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 				if _, err := policies.Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
 					m.cfg.Logger.Warn("cannot change the network policy of a sandbox", "sandbox", pod.Name, "error", err.Error())
 					complete = false
-					continue
+					// The stop does not need the change: the next pod gets
+					// a new network policy.
+					if !removed {
+						continue
+					}
+				} else {
+					m.cfg.Logger.Info("network policy of a sandbox changed", "log", "audit", "sandbox", pod.Name, "policy", start,
+						"template", pod.Labels[LabelTemplate], "restart", removed)
 				}
-				m.cfg.Logger.Info("network policy of a sandbox changed", "log", "audit", "sandbox", pod.Name, "policy", start,
-					"template", pod.Labels[LabelTemplate], "restart", removed)
 			}
 			if removed {
 				if s := m.beginStop(ctx, pod, "network_changed", false); s != nil {

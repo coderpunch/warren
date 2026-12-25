@@ -665,7 +665,7 @@ Only these changes are a new permission. A new permission needs no stop. Warren 
 - `egress` changes from `none` to `internet`.
 - `dns` changes from `false` to `true`.
 
-These changes remove a permission. Warren stops the sandboxes of the policy, also when the same change of the file adds a permission.
+These changes remove a permission. Warren stops the sandboxes of the policy, also when the same change of the file adds a permission. It stops them also when Kubernetes refuses the change of the network policy of the pod. The next pod gets a new network policy.
 
 - `egress` changes from `internet` to `none`.
 - `dns` changes from `true` to `false`.
