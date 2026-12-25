@@ -569,7 +569,8 @@ The two operations do not start the sandbox.
 - A scheduled reset (section 4.3) has the result of the reset operation. When the sandbox had no pod at the time of the reset, the new volume also keeps the `unused-since` value of the old volume. Thus the retention time continues to count.
 - A reset and a scheduled reset first delete the old volume, then make the new volume. If the warren process stops between the two steps, the result is that of a delete: the sandbox is not in the instance list. Warren has no second record to repair this.
 - At a stop signal, warren waits a maximum of 45 seconds for each scheduled reset that deleted a volume (section 4.3.5). Thus for a scheduled reset, this result occurs only when the process stops with no warning.
-- The result is also that of a delete, and the operation gets an error, in two conditions. Kubernetes refuses the new volume for 30 seconds. Or the client goes away, and Kubernetes does not remove the old volume in 30 seconds.
+- The result is also that of a delete, and the operation gets an error, in three conditions. Kubernetes refuses the new volume for 30 seconds. Or the client goes away, and Kubernetes does not remove the old volume in 30 seconds. Or the Kubernetes API gives only errors for 30 seconds while warren waits for the removal of the old volume.
+- Kubernetes can delete the volume and still give an error for the delete request, for example when the time for the reply ends. Warren then reads the volume again. If the volume is gone or in deletion, a delete or a reset operation continues.
 
 Open WebUI 0.13.4 has no control for the reset operation. A client of the management API can send it.
 

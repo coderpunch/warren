@@ -380,11 +380,12 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 func (m *Manager) emptyVolume(ctx context.Context, ref scope.Ref, old *corev1.PersistentVolumeClaim, reason string, deadline time.Time, unusedSince string) error
 ```
 
-`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time, with one exception:
+`Delete` gives `clearOptions{reason: "api"}`. `Reset` gives `clearOptions{keep: true, reason: "api"}`. With no entry, the two functions do what they do at this time, with these differences:
 
 - While a scheduled reset of the sandbox holds `resetting`, `clear` with no entry waits for the end of that reset, as `startBy` waits after `errWait`. It then continues. The name of the sandbox in `resetActive` shows a scheduled reset.
 - A scheduled reset can hold `resetting` for a maximum of 70 seconds (section 4.3.4). Without the wait, the delete operation of a person gets an error in that time, and the scheduled reset then makes a new volume.
 - A different reset of the management API that is in progress still gives an error, as at this time.
+- The delete request of the management API has the UID only. After an error of that request, `remove` reads the volume again, as in step 8: if the request deleted the volume, the operation continues.
 
 - `hadPod` is `true` when the pod loop of step 6 found a pod for which `usesVolume` returns `true`. `reapVolumes` uses the same rule for a volume in use.
 - `unusedSince` is the text of the annotation `unused-since` for the new volume. With an empty text, the new volume has no such annotation.
@@ -461,6 +462,7 @@ Thus each scheduled reset has two time limits. They are new fields of `kube.Conf
 
 - The worker calls `scheduledReset` with a context that ends after `Config.ResetPodWait`. `remove` already returns at the end of its context before the delete request of the volume.
 - For an entry, `remove` makes one new context at step 8: `context.WithTimeout(context.WithoutCancel(ctx), Config.ResetVolumeWait)`. This replaces the rule for the management API, which continues for `resetWait` after the client goes away.
+- After the delete request, one failed read of the volume, or one failed stop of a pod, does not end the reset: `remove` tries again each second until the end of that context. For the reset operation of the management API, it tries again for `resetWait` from the first error in sequence.
 - `remove` waits for the removal of the old volume with that context. It returns the deadline of that context. For the management API, the deadline is the zero time.
 - `emptyVolume` gets the deadline as a parameter. With a deadline, it uses `context.WithDeadline` in place of its own time of `resetWait`. With the zero time, it does what it does at this time.
 - Thus one reset holds a worker for a maximum of 70 seconds.

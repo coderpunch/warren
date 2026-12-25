@@ -3,9 +3,13 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -174,5 +178,88 @@ func TestReplacedVolumeKeepsItsAccount(t *testing.T) {
 	}
 	if size := v.Spec.Resources.Requests["storage"]; size.String() != "2Gi" {
 		t.Errorf("size of the replaced volume = %s, want 2Gi", size.String())
+	}
+}
+
+// One failed read of the volume after its delete request must not end a
+// reset. The result would be a delete with an error: the files are gone, and
+// the sandbox is not in the instance list. The same applies to a scheduled
+// reset, which has no second try after the delete request.
+func TestResetAfterOneFailedRead(t *testing.T) {
+	for _, scheduled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scheduled=%t", scheduled), func(t *testing.T) {
+			e, logs := scheduleEnv(t, nil)
+			req := hourlyRef("alice")
+			name := e.stoppedVolume(req)
+			old := e.volumeUID(name)
+			var failed atomic.Int32
+			e.client.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if e.storedVolume(name) == nil && failed.Add(1) == 1 {
+					return true, nil, errors.New("connection refused")
+				}
+				return false, nil, nil
+			})
+			if scheduled {
+				e.setClock(0, 31, 0)
+				e.reapAndSettle(e.m)
+			} else if err := e.m.Reset(context.Background(), req.Ref); err != nil {
+				t.Errorf("reset: %v", err)
+			}
+			if failed.Load() < 2 {
+				t.Errorf("reads after the delete = %d, want a second read", failed.Load())
+			}
+			if got := e.storedVolume(name); got == nil || got.UID == old {
+				t.Errorf("volume after the reset = %v, want a new volume", got)
+			}
+			if list := e.m.Instances("hourly"); len(list) != 1 || list[0].Status != StatusStopped {
+				t.Errorf("instances = %+v, want one stopped instance", list)
+			}
+			if out := logs.String(); strings.Contains(out, `msg="a scheduled reset`) {
+				t.Errorf("the log has a warning or an error of the reset:\n%s", out)
+			}
+		})
+	}
+}
+
+// Kubernetes can delete the volume and give an error for the delete request,
+// for example when the time for the reply ends. A reset and a delete of the
+// management API then continue. If the volume stays, the operation gets the
+// error, and there is no record of a delete.
+func TestResetAfterADeleteThatGaveAnError(t *testing.T) {
+	for _, tc := range []struct{ reset, deleted bool }{{true, true}, {false, true}, {true, false}} {
+		t.Run(fmt.Sprintf("reset=%t deleted=%t", tc.reset, tc.deleted), func(t *testing.T) {
+			e, logs := scheduleEnv(t, nil)
+			req := hourlyRef("alice")
+			name := e.stoppedVolume(req)
+			old := e.volumeUID(name)
+			e.client.PrependReactor("delete", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if tc.deleted {
+					_ = e.client.Tracker().Delete(volumeResource, testNamespace, name)
+				}
+				return true, nil, apierrors.NewTimeoutError("request did not complete", 1)
+			})
+			operation := e.m.Delete
+			if tc.reset {
+				operation = e.m.Reset
+			}
+			err := operation(context.Background(), req.Ref)
+			records := strings.Count(logs.String(), `msg="volume deleted" log=audit sandbox=`+name+" reason=api ")
+			if !tc.deleted {
+				if err == nil || records != 0 || e.volumeUID(name) != old {
+					t.Errorf("error = %v, audit records = %d, volume = %q, want an error, no record, and the old volume", err, records, e.volumeUID(name))
+				}
+				return
+			}
+			if err != nil || records != 1 {
+				t.Errorf("error = %v, audit records of the delete = %d, want no error and 1", err, records)
+			}
+			got := e.storedVolume(name)
+			if tc.reset && (got == nil || got.UID == old || len(e.m.Instances("hourly")) != 1) {
+				t.Errorf("volume after the reset = %v, instances = %d, want a new volume and 1 instance", got, len(e.m.Instances("hourly")))
+			}
+			if !tc.reset && got != nil {
+				t.Errorf("volume after the delete = %v, want no volume", got)
+			}
+		})
 	}
 }

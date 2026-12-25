@@ -2911,6 +2911,27 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 		}
 		return err
 	}
+	// again waits after an error of the Kubernetes API, and reports whether
+	// the reset must try again. After the delete request of the volume, one
+	// failed request must not end a reset: the result would be a delete. A
+	// scheduled reset tries until the end of ctx. A reset of the management
+	// API tries for resetWait from the first error in sequence: its ctx can
+	// have no end while its client waits.
+	var failed time.Time
+	again := func() bool {
+		if gone == "" || !opt.keep {
+			return false
+		}
+		if failed.IsZero() {
+			failed = time.Now()
+		}
+		if opt.item == nil && time.Since(failed) >= resetWait {
+			return false
+		}
+		// A nil channel never wakes the wait: a failed stop wakes all
+		// callers, and the next attempt must not follow immediately.
+		return wait(nil) == nil
+	}
 	for {
 		wake := m.waiter()
 		if gone != "" {
@@ -2925,6 +2946,9 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 				// The volume cannot go away while a pod uses it.
 				if pod := m.pod(name); pod != nil && pod.DeletionTimestamp == nil {
 					if err := stop(pod); err != nil {
+						if again() {
+							continue
+						}
 						return nil, hadPod, deadline, after(err)
 					}
 				}
@@ -2942,8 +2966,12 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 			return old, hadPod, deadline, nil
 		}
 		if err != nil {
+			if again() {
+				continue
+			}
 			return nil, hadPod, deadline, after(fmt.Errorf("read the volume: %w", err))
 		}
+		failed = time.Time{}
 		// d is the time of the schedule of a scheduled reset.
 		var d time.Time
 		if opt.item != nil && gone == "" {
@@ -3011,9 +3039,18 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 		case opt.item == nil:
 			err := pvcs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cur.UID}})
 			if err != nil && !apierrors.IsNotFound(err) {
-				return nil, hadPod, deadline, after(fmt.Errorf("delete the volume: %w", err))
+				// The context of the request can be at its end. That is a
+				// possible cause of the error.
+				readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				stays := apierrors.IsConflict(err) || m.volumeStays(readCtx, name, cur.UID)
+				cancel()
+				if stays {
+					return nil, hadPod, deadline, after(fmt.Errorf("delete the volume: %w", err))
+				}
 			}
-			if err == nil {
+			// As for a scheduled reset, the request deleted the volume also
+			// with an error after which the volume does not stay.
+			if !apierrors.IsNotFound(err) {
 				m.cfg.Metrics.VolumeDelete(opt.reason)
 				m.cfg.Logger.Info("volume deleted", "log", "audit", "sandbox", name, "reason", opt.reason,
 					"template", cur.Labels[LabelTemplate], "context", cur.Annotations[AnnotationContext])
@@ -3032,7 +3069,8 @@ func (m *Manager) remove(ctx context.Context, name string, opt clearOptions) (ol
 // gave an error. The API server can delete the volume and still give an
 // error, for example when the time for the reply ends. A read that gives an
 // error tells nothing, thus the function then also returns true: the next
-// run of the reaper finds the volume due again if it stays.
+// run of the reaper finds the volume due again if it stays, and a person can
+// send the operation again.
 func (m *Manager) volumeStays(ctx context.Context, name string, uid types.UID) bool {
 	v, err := m.cfg.Client.CoreV1().PersistentVolumeClaims(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
