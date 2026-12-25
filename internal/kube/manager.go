@@ -2050,7 +2050,7 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 		_, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Patch(ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		switch {
 		case err == nil:
-		case apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
+		case apierrors.IsNotFound(err) || ((apierrors.IsConflict(err) || apierrors.IsInvalid(err)) && m.replaced(ctx, pod)):
 			// The pod is gone, or the name has a different pod. No delete
 			// request follows, and no delete event comes for this stop.
 			m.mu.Lock()
@@ -2069,6 +2069,19 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 		}
 	}
 	return &podStop{pod: pod, reason: reason, leases: leases}
+}
+
+// replaced reports whether the pod is gone, or a new pod has its name. It
+// reads the pod from the API server. A refused write of the annotation does
+// not show this: the status 409 or 422 is also the reply of an admission
+// policy that the pod violates. After a failed read, the answer is false: the
+// delete request has the UID of the pod, and it cannot delete a new pod.
+func (m *Manager) replaced(ctx context.Context, pod *corev1.Pod) bool {
+	cur, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return apierrors.IsNotFound(err)
+	}
+	return cur.UID != pod.UID
 }
 
 // firstStop reports whether no stop of a pod occurred before: the cache has

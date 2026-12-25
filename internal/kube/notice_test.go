@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
@@ -1053,6 +1054,58 @@ func TestEndToEndCauseTexts(t *testing.T) {
 		line := name + " = " + strconv.Quote(causeText(reason))
 		if !slices.Contains(lines, line) {
 			t.Errorf("test/e2e/openwebui.py does not have the line %s", line)
+		}
+	}
+}
+
+// refusePodPatches makes the simulated API server refuse each patch of a pod
+// with an error, as an admission step does for a pod that violates a rule.
+func (e *testEnv) refusePodPatches(err error) {
+	e.client.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, err
+	})
+}
+
+// An admission policy that a pod violates can refuse the write of the
+// annotation with the status 422, or an API server can give a conflict. The
+// pod with the same UID still exists, thus the stop continues with one
+// delete request, and the log has one warning.
+func TestAnnotationRefusedByAnAdmissionPolicy(t *testing.T) {
+	for name, fault := range map[string]error{
+		"422": apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "x",
+			field.ErrorList{field.Invalid(field.NewPath("spec"), "x", "a rule of the administrator")}),
+		"409": apierrors.NewConflict(corev1.Resource("pods"), "x", errors.New("a rule of the administrator")),
+	} {
+		for _, stop := range []string{"operation", "failed", "no_policy"} {
+			t.Run(name+"/"+stop, func(t *testing.T) {
+				logs := &syncBuffer{}
+				e := newTestEnv(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(logs, nil)) })
+				req := userRef("alice")
+				sandbox := req.Ref.Name()
+				e.acquire(req).Release()
+				e.refusePodPatches(fault)
+				switch stop {
+				case "operation":
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					if err := e.m.Stop(ctx, req.Ref); err != nil {
+						t.Errorf("Stop = %v, want nil", err)
+					}
+				case "failed":
+					e.failPod(sandbox)
+					e.m.Reap(context.Background())
+				case "no_policy":
+					e.usePolicies("policies:\n  - {id: other, name: Other, scope: user}\n")
+					e.m.Reap(context.Background())
+				}
+				if patches, deletes := e.stopPatches(sandbox); len(patches) != 1 || len(deletes) != 1 {
+					t.Errorf("annotation writes = %d, delete requests = %d; want 1 and 1", len(patches), len(deletes))
+				}
+				if n := strings.Count(logs.String(), "cannot write the stop reason to a sandbox"); n != 1 {
+					t.Errorf("warnings = %d, want 1:\n%s", n, logs)
+				}
+				waitFor(t, "stop", func() bool { return e.m.pod(sandbox) == nil })
+			})
 		}
 	}
 }
