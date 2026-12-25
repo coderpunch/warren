@@ -44,6 +44,14 @@ def sandbox_pod(context, template):
             return x
     return None
 
+def ready_pod(user, template="personal"):
+    """The ready pod of a user after one request of that user, or None. The
+    request starts the sandbox again when its idle time stopped it."""
+    s, _ = run("echo ready", user=user, template=template)
+    pod = sandbox_pod("user:" + user, template)
+    ready = pod is not None and any(c.get("type") == "Ready" and c.get("status") == "True" for c in pod["status"].get("conditions") or [])
+    return pod if s == 200 and ready else None
+
 def pod_ips(pod):
     """Each address of a pod (status.podIPs)."""
     return [a["ip"] for a in pod["status"].get("podIPs") or []] or [pod["status"]["podIP"]]
@@ -62,6 +70,27 @@ def each(name, addresses, test, want):
         got = [(a, test(a)) for a in group]
         bad = [f"{a}: {r}" for a, r in got if r != want]
         check(f"{name} ({fam})", not bad, bad)
+
+def cannot_connect_to_bob(name, seconds=0, template="personal"):
+    """The sandbox of alice with this template cannot connect to a sandbox
+    of bob that operates. An address with no pod also gives "timeout". Thus
+    the check fails when bob has no ready pod, or when his pod is not the
+    same pod after the probe. With a value for seconds, the program tries
+    the probe again for that time."""
+    pod = ready_pod("bob")
+    if pod is None:
+        check(name, False, "bob has no ready pod, thus the probe is no proof")
+        return
+    uid = pod["metadata"]["uid"]
+    for fam, group in by_family(pod_ips(pod)).items():
+        got = {}
+        def closed():
+            got.update((a, probe(a, 8000, template=template)) for a in group)
+            return all(r == "timeout" for r in got.values())
+        ok = wait(closed, seconds) if seconds else closed()
+        after = sandbox_pod("user:bob", "personal")
+        same = after is not None and after["metadata"]["uid"] == uid
+        check(f"{name} ({fam})", ok and same, f"the UID of the pod of bob: {uid}; the same pod after the probe: {same}; {got}")
 
 def public(name, address, cond, user="alice", template="personal", variable="PUBLIC_OK_ADDRESS"):
     """A check with a public address. In the cluster mode with no address:
@@ -264,7 +293,7 @@ check("a sandbox with no network starts", s == 200 and "closed-ok" in out, out)
 public("no network: no public address", PUBLIC_OK, "timeout", template="closed")
 r = resolve("kubernetes.default.svc.cluster.local", template="closed")
 check("no network: no DNS", r == "fail", r)
-each("no network: no sandbox of a different user", IPB, lambda a: probe(a, 8000, template="closed"), "timeout")
+cannot_connect_to_bob("no network: no sandbox of a different user", template="closed")
 s, out = run("echo db-ok", template="database")
 check("a sandbox with one permitted destination starts", s == 200 and "db-ok" in out, out)
 each("permitted destination and port: open", TARGET, lambda a: probe(a, 8000, template="database"), "open")
@@ -324,12 +353,14 @@ kubectl("-n", SBX, "delete", "networkpolicy", "warren-default-deny", start)
 names = lambda: [x["metadata"]["name"] for x in items("networkpolicy")]
 check("warren makes deleted network policies again", wait(lambda: "warren-default-deny" in names() and start in names(), 90), names())
 check("after the repair, warren can connect to the sandbox", wait(lambda: call("GET", "/files/cwd")[0] == 200, 30))
-each("after the repair, alice still cannot connect to bob", IPB, lambda a: probe(a, 8000), "timeout")
+cannot_connect_to_bob("after the repair, alice still cannot connect to bob")
 open_all = json.dumps({"spec": {"ingress": [{}], "egress": [{}]}})
 kubectl("-n", SBX, "patch", "networkpolicy", "warren-default-deny", "--type=merge", "-p", open_all)
-check("warren repairs the policy of the namespace", wait(lambda: json.loads(kubectl("-n", SBX, "get", "networkpolicy", "warren-default-deny", "-o", "json"))["spec"].get("egress") in (None, []), 90))
-for fam, group in by_family(IPB).items():
-    check(f"after the repair, alice cannot connect to bob again ({fam})", wait(lambda: all(probe(a, 8000) == "timeout" for a in group), 30))
+def default_deny_repaired():
+    spec = json.loads(kubectl("-n", SBX, "get", "networkpolicy", "warren-default-deny", "-o", "json"))["spec"]
+    return not spec.get("ingress") and not spec.get("egress")
+check("warren repairs the policy of the namespace", wait(default_deny_repaired, 90))
+cannot_connect_to_bob("after the repair, alice cannot connect to bob again", 30)
 
 # ---------- a change of the policy file applies to a running sandbox ----------
 public("before the change, alice can connect to a public address", PUBLIC_OK, "open")
