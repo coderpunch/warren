@@ -324,6 +324,7 @@ func (m *Manager) Reap(ctx context.Context) {
 	m.continueTemplateDeletes(ctx, now)
 	// The scheduled resets come last. The function reads the clock again.
 	m.reapSchedules(ctx, changed)
+	m.endLostStarts(ctx, now)
 
 	// Remove the records that have nothing behind them.
 	m.mu.Lock()
@@ -346,6 +347,35 @@ func (m *Manager) Reap(ctx context.Context) {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// endLostStarts removes the mark "creating" of the starts whose pod went away
+// before the cache showed it: the pod was made and deleted in a gap of the pod
+// watch. No event comes for such a pod. The mark would hold a place in the
+// limits, and the retention time and the scheduled reset would skip the
+// volume. The API server must confirm that there is no pod, because the cache
+// can be late.
+func (m *Manager) endLostStarts(ctx context.Context, now time.Time) {
+	lost := map[string]time.Time{}
+	m.mu.Lock()
+	for name, st := range m.sandboxes {
+		if st.creating && !st.starting && now.Sub(st.createStart) >= createStale && m.pod(name) == nil {
+			lost[name] = st.createStart
+		}
+	}
+	m.mu.Unlock()
+	for name, at := range lost {
+		if _, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			continue
+		}
+		m.mu.Lock()
+		// A new start of the sandbox has a new time.
+		if st := m.sandboxes[name]; st != nil && !st.starting && st.createStart.Equal(at) {
+			st.creating = false
+			st.coldStart = false
+		}
+		m.mu.Unlock()
+	}
 }
 
 // stuckMargin is the time after the end of the grace period at which warren
