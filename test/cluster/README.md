@@ -91,7 +91,7 @@ The script does these steps:
    4. It runs `helm upgrade --install warren` with `values.yaml`, a values file of the run, and the values of the check (table below). The values file of the run has the lists of `EGRESS_BLOCKED_CIDRS` and `ACCEPTED_NETWORK_POLICIES`, when they have a value.
    5. It applies `nodeport.yaml`.
    6. It starts warren again with `kubectl rollout restart`, and waits for the rollout.
-6. It writes the output of each check to a file with the extension `.out` in this directory. It prints one result line for each check, with the numbers of the `PASS` lines and of the `SKIP` lines, and each `FAIL` line.
+6. It writes the output of each check to a file with the extension `.out` in this directory. The first line starts with `RUN`. It gives the time, the mode, the ID of the run, the commit of the repository, and the runtime class. At its start, the script deletes the files of the selected checks from an earlier run. It prints one result line for each check, with the numbers of the `PASS` lines and of the `SKIP` lines, and each `FAIL` line.
 7. When a check fails, it also writes the log of warren to `<check>-warren.out`, and the Kubernetes events to `<check>-events.out`.
 
 | Check | More values |
@@ -271,6 +271,13 @@ The record goes into `docs/isolation.md`, in the section "Runtime class and Kata
 ```bash
 python3 test/cluster/common.py record
 ```
+
+The command examines the first line of each file, and does not use these files. The table of the form gives the cause:
+
+- A file that is not a result of the cluster mode, or whose run had no runtime class.
+- A file with a different commit or a different runtime class than the newest file.
+
+A check whose program stopped before its end gets the text "not complete" in the place of the numbers. If the files are from more than one run, the form gives the ID of the run for each check.
 
 The command replaces each address with `<address>`. The form has these parts. The person who makes the record fills in the parts that the `.out` files do not give:
 

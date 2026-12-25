@@ -905,7 +905,7 @@ The record is in `isolation.md`, in the new section of section 8 (section 2.3.9 
 - The `INFO` facts: each `INFO` line of the five checks that has the text `: ` (section 6.2.4). Examples are the policy `userns`, C4, C5, C10, the memory limit (C12), and the time of a cold start (C16).
 - No address, no host name, and no key.
 
-The command `python3 test/cluster/common.py record` prints the form of the record. It fills in the date, the commit, and the lines of the `.out` files of the five checks. It replaces each address with `<address>`. The person who makes the record adds the facts of the cluster and the results of the inspections.
+The command `python3 test/cluster/common.py record` prints the form of the record. It fills in the date, the commit, and the lines of the `.out` files of the five checks. It does not use a file of the kind mode, a file of a run with no runtime class, and a file with a different commit or a different runtime class than the newest file. It shows a check whose program stopped before its end as not complete. It replaces each address with `<address>`. The person who makes the record adds the facts of the cluster and the results of the inspections.
 
 ### 6.4 The check `runtimeclass`
 

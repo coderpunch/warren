@@ -68,6 +68,13 @@ fi
 "$PYTHON" common.py inputs || exit 2
 rollout_timeout="$("$PYTHON" -c 'import sys; print(int(240 * float(sys.argv[1])))' "$TIME_FACTOR")" || exit 2
 
+# Remove the results of an earlier run. If this run stops before a check, the
+# command "common.py record" must not find an old result of that check.
+for check in "${checks[@]}"; do
+  rm -f "$check.out" "$check-warren.out" "$check-events.out"
+done
+commit="$(git rev-parse HEAD 2>/dev/null)" || commit=""
+
 tmp="$(mktemp -d)"
 result=0
 # made: the run can have made a namespace. The cleanup then deletes each
@@ -268,8 +275,10 @@ for check in "${checks[@]}"; do
     runtimeclass) deploy "$check" ;;
     kata) deploy "$check" ;;
   esac
-  rm -f "$check-warren.out" "$check-events.out"
-  "$PYTHON" "$check.py" > "$check.out" 2>&1 </dev/null
+  # The first line tells "common.py record" which run made the file. The sign
+  # - is an empty value.
+  echo "RUN time=$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=$MODE id=${RUN_ID:--} commit=${commit:--} runtime_class=${RUNTIME_CLASS:--}" > "$check.out"
+  "$PYTHON" "$check.py" >> "$check.out" 2>&1 </dev/null
   code=$?
   # The next check installs warren again. Thus save the cause of a failure
   # now: the log of warren, and the events of the pods. In the cluster mode,
