@@ -2112,15 +2112,8 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 		case err == nil:
 		case apierrors.IsNotFound(err) || ((apierrors.IsConflict(err) || apierrors.IsInvalid(err)) && m.replaced(ctx, pod)):
 			// The pod is gone, or the name has a different pod. No delete
-			// request follows, and no delete event comes for this stop.
-			m.mu.Lock()
-			if st := m.sandboxes[pod.Name]; st != nil && st.deleting == pod.UID {
-				st.deleting = ""
-				m.dropLocked(pod.Name)
-			}
-			// A caller that waits for this stop must see its end.
-			m.wakeLocked()
-			m.mu.Unlock()
+			// request follows.
+			m.endStop(pod, true)
 			return nil
 		default:
 			// The notice to the leases of this process does not depend on
@@ -2129,6 +2122,27 @@ func (m *Manager) beginStop(ctx context.Context, pod *corev1.Pod, reason string,
 		}
 	}
 	return &podStop{pod: pod, reason: reason, leases: leases}
+}
+
+// endStop removes the delete mark of a stop that sent no delete request or
+// whose delete request gave an error, and wakes the callers that wait for the
+// stop. With gone, the API server does not have the pod. If the cache still
+// shows it, the mark stays, as after a successful delete request: the event
+// that removes the pod from the cache also removes the mark. Without this, a
+// caller would wake itself and send the same request again with no pause.
+func (m *Manager) endStop(pod *corev1.Pod, gone bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// The handler of the event takes m.mu after the change of the cache. Thus
+	// it cannot remove the mark before this look at the cache.
+	if cur := m.pod(pod.Name); gone && cur != nil && cur.UID == pod.UID {
+		return
+	}
+	if st := m.sandboxes[pod.Name]; st != nil && st.deleting == pod.UID {
+		st.deleting = ""
+		m.dropLocked(pod.Name)
+	}
+	m.wakeLocked()
 }
 
 // replaced reports whether the pod is gone, or a new pod has its name. It
@@ -2254,8 +2268,8 @@ func (m *Manager) awaitNotice(ctx context.Context, stops []*podStop) {
 }
 
 // sendDelete sends the delete request of a stop, and records the reason. If
-// the request fails, it removes the delete mark. A pod that is gone is not
-// an error.
+// the request fails, it removes the delete mark (refer to endStop). A pod
+// that is gone is not an error.
 func (m *Manager) sendDelete(ctx context.Context, stop *podStop) error {
 	pod, reason := stop.pod, stop.reason
 	// Delete only the pod that warren examined, and not a new pod with the
@@ -2264,15 +2278,7 @@ func (m *Manager) sendDelete(ctx context.Context, stop *podStop) error {
 		Preconditions: &metav1.Preconditions{UID: &pod.UID},
 	})
 	if err != nil {
-		// No delete event comes for this request. A caller that waits for
-		// this stop must see its end.
-		m.mu.Lock()
-		if st := m.sandboxes[pod.Name]; st != nil && st.deleting == pod.UID {
-			st.deleting = ""
-			m.dropLocked(pod.Name)
-		}
-		m.wakeLocked()
-		m.mu.Unlock()
+		m.endStop(pod, apierrors.IsNotFound(err))
 		if apierrors.IsNotFound(err) {
 			return nil
 		}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -167,5 +168,75 @@ func TestReplacedPodGivesTheNotice(t *testing.T) {
 	defer g.m.mu.Unlock()
 	if st := g.m.sandboxes[name]; st == nil || st.keyUID == old || st.verified == old || st.deleting == old {
 		t.Errorf("state = %+v, want no record of the old pod", st)
+	}
+}
+
+// While the cache still shows a pod that is gone in the API server, an
+// operation that must stop the pod waits for the cache. It must not send the
+// same request again and again with no pause.
+func TestStopOfAGonePodHasAPause(t *testing.T) {
+	const wait = 2500 * time.Millisecond
+	request := chatKeptRef("alice", "c1")
+	name := request.Ref.Name()
+	for _, tc := range []struct {
+		name    string
+		prepare func(e *testEnv)
+		operate func(ctx context.Context, m *Manager)
+	}{
+		{"stop", nil, func(ctx context.Context, m *Manager) { _ = m.Stop(ctx, request.Ref) }},
+		{"restart", nil, func(ctx context.Context, m *Manager) { _ = m.Restart(ctx, request) }},
+		{"reset", nil, func(ctx context.Context, m *Manager) { _ = m.Reset(ctx, request.Ref) }},
+		{"request for a failed pod", func(e *testEnv) { e.failPod(name) },
+			func(ctx context.Context, m *Manager) { _, _ = m.Acquire(ctx, request) }},
+		{"delete of a template", nil, func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "chat-kept") }},
+		// The pod has the annotation, thus the delete request gets the status
+		// "not found".
+		{"delete of a template with a decided stop", func(e *testEnv) { e.markPod(e.m, name, "template_deleted") },
+			func(ctx context.Context, m *Manager) { _, _, _, _ = m.DeleteTemplate(ctx, "chat-kept") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			g := newWatchGap(e, e.m.cfg)
+			e.acquire(request).Release()
+			if tc.prepare != nil {
+				tc.prepare(e)
+			}
+			waitFor(t, "current pod in the cache", func() bool {
+				p, want := g.m.pod(name), e.m.pod(name)
+				return p != nil && p.ResourceVersion == want.ResourceVersion && p.Status.Phase == want.Status.Phase && stopDecided(p) == stopDecided(want)
+			})
+			g.begin()
+			if err := e.client.CoreV1().Pods(testNamespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			patches, deletes := e.stopPatches(name)
+			before := len(patches) + len(deletes)
+			for _, verb := range []string{"patch", "delete"} {
+				e.client.PrependReactor(verb, "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					time.Sleep(5 * time.Millisecond)
+					return false, nil, nil
+				})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
+			defer cancel()
+			tc.operate(ctx, g.m)
+			if ctx.Err() == nil {
+				t.Error("the operation ended while the cache showed the pod")
+			}
+			patches, deletes = e.stopPatches(name)
+			if n := len(patches) + len(deletes) - before; n < 1 || n > 4 {
+				t.Errorf("requests for the pod in %v = %d, want 1 to 4", wait, n)
+			}
+			// The cache gets the end of the pod. The sandbox can start again.
+			g.end()
+			waitFor(t, "end of the pod in the cache", func() bool { return g.m.pod(name) == nil })
+			waitFor(t, "no delete mark", func() bool {
+				g.m.mu.Lock()
+				defer g.m.mu.Unlock()
+				st := g.m.sandboxes[name]
+				return st == nil || st.deleting == ""
+			})
+		})
 	}
 }
