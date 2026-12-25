@@ -147,6 +147,11 @@ type Templates interface {
 // wait and try again.
 var errWait = errors.New("the sandbox cannot start at this time")
 
+// errStopFailed means that a delete request of tryAcquire failed. The caller
+// must wait for pollInterval and try again: a failed request also wakes the
+// callers that wait, and thus the caller itself.
+var errStopFailed = errors.New("cannot stop the pod of the sandbox at this time")
+
 // errBadKey means that a sandbox refused the key that warren has for it.
 var errBadKey = errors.New("the sandbox refused its key")
 
@@ -879,6 +884,10 @@ func (m *Manager) Acquire(ctx context.Context, req backend.Request) (backend.Lea
 			return nil, backend.ErrNotReady
 		}
 		l, err := m.tryAcquire(ctx, name, req)
+		if errors.Is(err, errStopFailed) {
+			// A nil channel never wakes the wait.
+			wake, err = nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -919,7 +928,7 @@ func (m *Manager) requestReady(name, templateID string) bool {
 }
 
 // tryAcquire does one step. It returns a lease, or nil if the caller must
-// wait.
+// wait. It returns errStopFailed if the caller must wait with no wake.
 func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Request) (backend.Lease, error) {
 	pod := m.pod(name)
 	m.mu.Lock()
@@ -960,7 +969,9 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 		// The caller waits, as for a pod in deletion.
 		return nil, nil
 	case podTerminal(pod):
-		_ = m.deletePod(ctx, pod, "failed", false)
+		if m.deletePod(ctx, pod, "failed", false) != nil {
+			return nil, errStopFailed
+		}
 		return nil, nil
 	case !podReady(pod):
 		return nil, nil
@@ -3353,12 +3364,13 @@ func (m *Manager) TemplateObjects(id string) (pods, volumes, starts int) {
 // template (docs/specs/06-writable-templates.md, section 7.7). It stops each
 // pod of the template with the reason template_deleted, and it sends the
 // delete request of each volume of the template. It never waits for the end
-// of an object. It returns the objects that stay (TemplateObjects).
+// of an object. It returns the objects that stay (TemplateObjects), and
+// whether a delete request of a pod failed.
 //
 // A pass does not set the marks resetting and volumeBusy: these marks
 // protect a sandbox that continues, and a sandbox of a template in deletion
 // does not continue.
-func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volumes, starts int) {
+func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volumes, starts int, failed bool) {
 	// The stops of a pass are as the stops of a run of the reaper: the
 	// notice to all leases first, then one wait, then the delete requests.
 	var stops []*podStop
@@ -3375,10 +3387,13 @@ func (m *Manager) deleteTemplatePass(ctx context.Context, id string) (pods, volu
 	for _, s := range stops {
 		// sendDelete writes the failure to the log. The next pass tries
 		// again.
-		_ = m.sendDelete(ctx, s)
+		if m.sendDelete(ctx, s) != nil {
+			failed = true
+		}
 	}
 	m.deleteTemplateVolumes(ctx, id)
-	return m.TemplateObjects(id)
+	pods, volumes, starts = m.TemplateObjects(id)
+	return pods, volumes, starts, failed
 }
 
 // deleteTemplateVolumes sends the delete request of each volume of a user
@@ -3468,7 +3483,8 @@ func errorText(err error) string {
 // management API (docs/specs/06-writable-templates.md, sections 5.4 and
 // 7.7). It does passes until no object of the template stays, or until the
 // context ends. Between two passes it waits for an event of a pod or a
-// volume, or for pollInterval. It returns the numbers of the last pass.
+// volume, or for pollInterval. After a delete request of a pod that failed,
+// it always waits for pollInterval. It returns the numbers of the last pass.
 //
 // It needs complete caches. If not, it returns backend.ErrNotReady.
 func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes, starts int, err error) {
@@ -3479,9 +3495,15 @@ func (m *Manager) DeleteTemplate(ctx context.Context, id string) (pods, volumes,
 		// Get the channel before the pass: an event in the pass must wake
 		// the wait.
 		wake := m.waiter()
-		pods, volumes, starts = m.deleteTemplatePass(ctx, id)
+		var failed bool
+		pods, volumes, starts, failed = m.deleteTemplatePass(ctx, id)
 		if pods+volumes+starts == 0 {
 			return 0, 0, 0, nil
+		}
+		if failed {
+			// The failed request closed the channel of this call. A nil
+			// channel never wakes the wait.
+			wake = nil
 		}
 		timer := time.NewTimer(pollInterval)
 		select {

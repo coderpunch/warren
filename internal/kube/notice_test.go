@@ -1109,3 +1109,51 @@ func TestAnnotationRefusedByAnAdmissionPolicy(t *testing.T) {
 		}
 	}
 }
+
+// Kubernetes refuses the write of the annotation and the delete request of a
+// pod quickly. A failed delete wakes the callers that wait, but the caller
+// that failed waits for pollInterval before its next attempt.
+func TestRefusedPodDeleteHasAPause(t *testing.T) {
+	refuse := func(e *testEnv) {
+		fault := apierrors.NewInternalError(errors.New("the webhook does not answer"))
+		e.refusePodPatches(fault)
+		e.client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			time.Sleep(5 * time.Millisecond)
+			return true, nil, fault
+		})
+	}
+	const wait = 2500 * time.Millisecond
+	check := func(t *testing.T, e *testEnv, name string) {
+		t.Helper()
+		// One attempt at the start, and one each second.
+		if n := e.podDeletes(name); n < 2 || n > 4 {
+			t.Errorf("delete requests in %v = %d, want 2 to 4", wait, n)
+		}
+	}
+	t.Run("delete of a template", func(t *testing.T) {
+		t.Parallel()
+		e := newTestEnv(t, nil)
+		e.makeTemplatePod("wr-a", "tpl-a", "user", false)
+		refuse(e)
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		if pods, _, _, err := e.m.DeleteTemplate(ctx, "tpl-a"); pods != 1 || err != nil {
+			t.Errorf("DeleteTemplate = %d pods, %v; want 1 and no error", pods, err)
+		}
+		check(t, e, "wr-a")
+	})
+	t.Run("request for a failed pod", func(t *testing.T) {
+		t.Parallel()
+		e := newTestEnv(t, nil)
+		req := userRef("alice")
+		e.acquire(req).Release()
+		e.failPod(req.Ref.Name())
+		refuse(e)
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		if _, err := e.m.Acquire(ctx, req); !errors.Is(err, backend.ErrNotReady) {
+			t.Errorf("Acquire = %v, want ErrNotReady", err)
+		}
+		check(t, e, req.Ref.Name())
+	})
+}

@@ -1064,7 +1064,7 @@ The API call:
 - It writes that record only when the entry was not in deletion before the call. A second delete call writes no such record.
 - Then it calls `DeleteTemplate` with a context of 60 seconds.
 - That context comes from the context of the request. When the client closes the connection, the passes stop before the 60 seconds. The handler then writes the warning of section 5.4 if objects stay. The reaper continues the delete.
-- `DeleteTemplate` does one pass, then waits for an event of a pod or a volume (`waiter`), or for 1 second (`pollInterval`). It repeats until the sum of the pass is 0.
+- `DeleteTemplate` does one pass, then waits for an event of a pod or a volume (`waiter`), or for 1 second (`pollInterval`). It repeats until the sum of the pass is 0. After a pass in which the delete request of a pod failed, it always waits for 1 second: a failed request wakes the callers that wait.
 - The reply has `"deleted": true` when the sum of the result is 0. If not, the handler writes the warning of section 5.4 with `pods` and `volumes`.
 - It needs complete caches. If not, it returns `backend.ErrNotReady`, and the call gets the status 503.
 

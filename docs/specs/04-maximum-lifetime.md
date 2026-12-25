@@ -370,6 +370,7 @@ Limit of the notice for a lease of a different process:
 - If the pod has the same UID, or if the read fails, the write of the annotation failed: warren writes the log record, and the stop continues with step 3. The delete request has the UID of the pod.
 - For a pod that is gone, `beginStop` returns no record of a stop. Thus no wait and no delete request follow, as for a status "not found" of the delete request.
 - If the write of the annotation and the delete request fail, the pod has no mark and no annotation. A client can then connect again to the same pod. The next decision gives a new notice to the new leases.
+- A delete request that failed wakes the callers that wait for the sandbox. The caller that sent it, for example a request for a pod with the phase `Failed`, waits for 1 second (`pollInterval`) before its next attempt.
 
 #### 3.7.7 Reasons and texts
 
