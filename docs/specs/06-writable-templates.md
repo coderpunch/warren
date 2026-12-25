@@ -883,6 +883,7 @@ For the other states, the code needs a change. Each place that reads a policy mu
 | `maxLifetime(pod)` of specification 04 | The policy | The policy | The policy of `Rules.Base` | Not applicable | `0` | `0` |
 | `reconcileNetworkPolicies` | Follows the policy | Follows the policy. Refer to the rule below. | Keeps the recorded settings, with the node addresses of this run. Refer to the notes. | Stays as it is | Stays as it is | Stays as it is |
 | `expired` (retention time of a volume) | The policy | The policy | `false` | `false`. Section 7.7 deletes the volume. | `false` | `false` |
+| `reapVolumes`, the mark `unused-since` of a volume with no pod | Written | Written | Removed | Removed | Removed | Removed |
 | The scheduled reset of specification 05 | The policy | The policy | Not examined | Not examined | Not examined | No reset. The reaper removes the mark. |
 | `Manager.start`, and `Manager.startBy` for a blocked template (section 7.5) | Starts | `backend.ErrTemplateRules` | `backend.ErrNotReady` | An error, as for an ID with no policy | `backend.ErrNotReady` | An error, as at this time |
 | `emptyVolume` (reset) | Makes the volume | Makes the volume | Makes no volume | Makes no volume | Makes no volume | Makes no volume |
@@ -909,6 +910,7 @@ Notes for the table:
 - Without this rule, a pod of a held template in the `internet` mode can connect to a node that got its first sandbox after the template became held (R12 gives the pod no time limit).
 - If the pod of a held template has no network policy, or warren cannot read the annotation, the function makes no policy and changes none. The policy of the namespace refuses all connections of a pod with no policy.
 - For a template in deletion and for an absent policy, the network policy stays as it is: the same run stops the pod.
+- `reapVolumes` removes the mark `unused-since` from a volume for which `expired` finds no policy: also from a volume whose policy has a different scope. No person can use the sandbox in that time, thus the time does not count. When the template is usable or blocked again, the reaper writes a new mark, and the retention time starts again. If the old mark stayed, the first run after the repair of a held template would delete its volumes with no delay: `ChangedAt` has the time of the file only.
 - The scheduled reset applies to a blocked template (specification 05, section 4.5). The cause of the stop is the schedule, and not the blocked state, thus R12 stays true. Open item O16 applies.
 - For a held template and for a template in deletion, the reaper applies no rule of the schedule. The mark of the volume stays.
 - For an absent policy, the reaper removes the mark of the object, as for a file policy that is gone (specification 05, section 4.5, and its open item O12).

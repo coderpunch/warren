@@ -415,6 +415,8 @@ Warren deletes a volume in these conditions only:
 
 The retention time starts when warren finds that the volume has no pod. Warren writes that time to the annotation `warren.coderpunch.io/unused-since` of the volume. A start of the sandbox removes the annotation.
 
+The time in which no person can use the sandboxes of a policy does not count. This is the time in which the policy is not in the file or has a different scope, or in which warren cannot read a user template. In that time, warren removes the annotation. When the policy comes back, the retention time starts again. Thus the return of a policy deletes no volume before a full retention time.
+
 Warren uses the retention time of the policy file at that moment.
 If you make the retention time shorter, the new time applies immediately to the volumes that are already not in use.
 After its start, and after each change of the policy file, warren deletes no volume and does no scheduled reset for the time of the flag `--volume-delete-delay` (default 10 minutes). This delay does not apply to the delete of a user template, because a person asked for that delete. In that time, a log record gives the number of volumes that are past their retention time. If the number is not correct, change the file back. Section 4.3.4 gives the log records of the scheduled reset.
@@ -619,7 +621,7 @@ This rule applies to a file policy. The delete of a user template deletes its vo
 
 Warren keeps the volumes that have no policy, and writes their number to its log after each change of the file.
 The retention time does not apply to these volumes. Open WebUI does not show them, because the template does not exist.
-If you put the policy back, its sandboxes find their volumes again.
+If you put the policy back, its sandboxes find their volumes again. The retention time then starts again (section 7.1).
 
 Warren removes the mark of the scheduled reset (section 4.3.3) from a volume and a pod that have no policy. The same applies when the scope of the policy is different from the scope of the object.
 Thus a policy that comes back into the file adds its schedule again as a new schedule. Warren does not reset its volumes before the first time of the schedule after the return. It does not do the resets that were due while the policy was not in the file.

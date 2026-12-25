@@ -490,9 +490,9 @@ func TestScheduleTwoManagersWriteOneMark(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		second.reapSchedules(context.Background())
+		second.reapSchedules(context.Background(), nil)
 	}()
-	e.m.reapSchedules(context.Background())
+	e.m.reapSchedules(context.Background(), nil)
 	<-done
 	if n := e.conflicts.Load() - before; n != 1 {
 		t.Errorf("refused patches = %d, want 1", n)

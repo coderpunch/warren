@@ -238,7 +238,8 @@ After a time with no warren process, `D` is after `M` for each object that misse
 The patch of rule 1 and of rule 2:
 
 - The patch has the resource version of the object in the cache, as `markVolume` does. A conflict is not an error. The next run applies the rule again.
-- A conflict is usual when `reapVolumes` or `persistActivity` changed the object in the same run. The cache can then have the old version. The mark comes one run later.
+- When `reapVolumes` changed the mark `unused-since` of the volume in the same run, the patch has the resource version after that change. The cache can have the old version. Without this rule, the mark of an orphan stays one run longer (section 4.5).
+- A conflict is usual when `persistActivity` changed the object in the same run. The cache can then have the old version. The mark comes one run later.
 - A late mark is safe: an object with no correct mark is never due.
 - `reapSchedules` calculates `Prev(now)` one time for each policy in a run, and not for each object (step 3 of the sequence).
 - `resetDue` of section 4.3.2 uses the same limit of 1 minute for the time of a mark. Its `now` is the value of `m.now()` at its call.

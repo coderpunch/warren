@@ -935,6 +935,99 @@ func TestRetentionComesFromTheCurrentPolicy(t *testing.T) {
 	}
 }
 
+// The retention time does not count the time in which no usable or blocked
+// policy applied to a volume: no request can get to the sandbox in that time.
+// When the policy comes back after more than the retention time, the volume
+// stays, and its retention time starts again.
+func TestRetentionStartsAgainWhenThePolicyComesBack(t *testing.T) {
+	const entry = "{id: tpl-ret, name: Mine, scope: user, storage: {retention: 24h}}"
+	file := func(id, scope string) string {
+		return "policies:\n  - {id: " + id + ", name: Kept, scope: " + scope + ", storage: {retention: 24h}}\n"
+	}
+	useFile := func(e *testEnv, tp *templatePolicies, text string) {
+		e.t.Helper()
+		set, err := policy.Parse([]byte(text))
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		tp.file.Replace(set)
+	}
+	cases := []struct {
+		name, template string
+		// away makes the policy not usable, and back puts it back.
+		away, back func(e *testEnv, tp *templatePolicies)
+	}{
+		{"a file policy goes away and comes back", "kept",
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("different", "user")) },
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "user")) }},
+		{"a scope changes and changes back", "kept",
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "chat")) },
+			func(e *testEnv, tp *templatePolicies) { useFile(e, tp, file("kept", "user")) }},
+		{"a user template is held and a person repairs it", "tpl-ret",
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", heldPolicy(e.t, ""), policy.StatusHeld)
+			},
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", userTemplate(e.t, entry), policy.StatusUsable)
+			}},
+		{"a ConfigMap goes away and comes back as a blocked template", "tpl-ret",
+			func(_ *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", policy.Policy{}, policy.StatusAbsent)
+			},
+			func(e *testEnv, tp *templatePolicies) {
+				tp.set("tpl-ret", blocked(userTemplate(e.t, entry)), policy.StatusBlocked)
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e, tp := templateEnv(t, nil)
+			tp.set("tpl-ret", userTemplate(t, entry), policy.StatusUsable)
+			ctx := context.Background()
+			reap := func(name string) {
+				e.m.Reap(ctx)
+				e.waitVolumeVersion(name)
+			}
+			// One volume has a mark from before the change, and one volume
+			// loses its pod after the change.
+			marked := e.stoppedVolume(templateRef(c.template, "alice"))
+			reap(marked)
+			if e.storedVolume(marked).Annotations[AnnotationUnusedSince] == "" {
+				t.Fatal("the test is wrong: the stopped volume has no mark")
+			}
+			later := e.stoppedVolume(templateRef(c.template, "bob"))
+			c.away(e, tp)
+			for range 4 {
+				reap(marked)
+				e.waitVolumeVersion(later)
+				for _, name := range []string{marked, later} {
+					if v := e.storedVolume(name); v == nil {
+						t.Fatal("the reaper deleted a volume with no usable policy")
+					} else if mark := v.Annotations[AnnotationUnusedSince]; mark != "" {
+						t.Errorf("mark of a volume with no usable policy = %q, want none", mark)
+					}
+				}
+				e.clock.Advance(24 * time.Hour)
+			}
+
+			c.back(e, tp)
+			for _, wait := range []time.Duration{0, 11 * time.Minute, 23 * time.Hour} {
+				e.clock.Advance(wait)
+				reap(marked)
+				e.waitVolumeVersion(later)
+				if e.storedVolume(marked) == nil || e.storedVolume(later) == nil {
+					t.Fatalf("a run %s after the previous run deleted a volume before the end of a full retention time from the return", wait)
+				}
+			}
+			// The retention time applies again from the return.
+			e.clock.Advance(time.Hour)
+			e.m.Reap(ctx)
+			if e.storedVolume(marked) != nil || e.storedVolume(later) != nil {
+				t.Error("the reaper did not delete the volumes after the full retention time from the return")
+			}
+		})
+	}
+}
+
 // An object has no policy when its policy is not in the file or has a
 // different scope. No request can get to it.
 func TestObjectsWithNoPolicy(t *testing.T) {
