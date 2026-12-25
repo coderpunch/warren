@@ -247,7 +247,21 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	// starts.
 	sandboxReady := make(chan *websocket.Conn, 1)
 	clientDone := make(chan closeInfo, 1)
-	go func() { clientDone <- s.pumpClient(sandboxReady, cancel) }()
+	// clientGone is true after the client went away before the relay.
+	var clientGone atomic.Bool
+	go func() {
+		clientDone <- s.pumpClient(sandboxReady, func() {
+			clientGone.Store(true)
+			cancel()
+		})
+	}()
+	// left ends the handler of a client that went away. This is not a
+	// failure of warren or of the sandbox, thus no metric counts it.
+	left := func() {
+		info.Detail = "client went away"
+		sandboxReady <- nil
+		<-clientDone
+	}
 
 	// refuseThen stops a connection that has no sandbox connection. It calls
 	// sent, if not nil, after the write of the close message, and before the
@@ -267,6 +281,8 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	lease, err := p.opts.Backend.Acquire(ctx, backend.Request{Ref: rt.ref, UserID: rt.id.UserID, WebSocket: true})
 	if err != nil {
 		switch {
+		case clientGone.Load():
+			left()
 		case errors.Is(err, backend.ErrCapacity):
 			p.opts.Metrics.ProxyError("limit")
 			refuse(websocket.CloseTryAgainLater, "The server has no capacity for a new terminal", "sandbox capacity")
@@ -324,9 +340,15 @@ func (p *Proxy) ServeWS(w http.ResponseWriter, r *http.Request, finished func())
 	if err != nil {
 		// With no HTTP status from the sandbox, the cause can be the stop
 		// of the pod. A status of the sandbox keeps its code while Done is
-		// open.
-		if stopped(lease.Done(), status == 0) {
+		// open. A client that went away also ends the handshake: then do
+		// not wait for Done.
+		gone := clientGone.Load()
+		if stopped(lease.Done(), status == 0 && !gone) {
 			refuseStopped()
+			return
+		}
+		if gone {
+			left()
 			return
 		}
 		p.opts.Metrics.ProxyError("upstream")
@@ -679,10 +701,32 @@ func (s *session) copyMessages(dst, src *websocket.Conn, fromClient bool, mt int
 func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	var first closeInfo
 	clientRunning, sandboxRunning := true, true
+	// clientEnd gets a value when nothing reads the client any more. After a
+	// failed write to the sandbox, the client pump stops, but the client can
+	// continue to send. If a connection closes with input that nothing read,
+	// Linux discards the output that waits, and the close message with it.
+	// Thus read and discard until the client answers the close message.
+	clientEnd := clientDone
+	pumpStopped := func(info closeInfo) {
+		if !info.writeFailed {
+			clientRunning = false
+			return
+		}
+		drained := make(chan closeInfo, 1)
+		clientEnd = drained
+		go func() {
+			for {
+				if _, _, err := s.client.NextReader(); err != nil {
+					drained <- readFailure(sideClient, err)
+					return
+				}
+			}
+		}()
+	}
 	take := func(info closeInfo, fromClientPump bool) {
 		first = info
 		if fromClientPump {
-			clientRunning = false
+			pumpStopped(info)
 		} else {
 			sandboxRunning = false
 		}
@@ -716,7 +760,7 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 		}
 		select {
 		case info := <-clientDone:
-			clientRunning = false
+			pumpStopped(info)
 			if !info.writeFailed {
 				first = info
 			}
@@ -778,8 +822,8 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 	defer closeTimer.Stop()
 	for clientRunning || sandboxRunning {
 		select {
-		case <-clientDone:
-			clientRunning = false
+		case info := <-clientEnd:
+			pumpStopped(info)
 		case <-sandboxDone:
 			sandboxRunning = false
 		case <-closeTimer.C:
@@ -787,7 +831,7 @@ func (s *session) finish(clientDone, sandboxDone <-chan closeInfo) string {
 			_ = s.client.Close()
 			_ = s.sandbox.Close()
 			if clientRunning {
-				<-clientDone
+				<-clientEnd
 			}
 			if sandboxRunning {
 				<-sandboxDone

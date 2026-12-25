@@ -16,6 +16,7 @@ import (
 	"github.com/coderpunch/warren/internal/backend"
 	"github.com/coderpunch/warren/internal/proxy"
 	"github.com/coderpunch/warren/internal/scope"
+	"github.com/coderpunch/warren/internal/server"
 )
 
 // These tests are for defects that an independent review found. Each test
@@ -208,6 +209,12 @@ func TestRedirectRules(t *testing.T) {
 		{view + "/loc", "../../../../other-token/frame/https/x/", ""},
 		{view + "/loc", "https://evil.example/x", ""},
 		{view + "/loc", "//evil.example/x", ""},
+		// A browser reads an encoded ".." as "..".
+		{view + "/loc", strings.Repeat("%2e%2e/", 8) + "api/v1/x", ""},
+		{view + "/loc", ".%2E/%2e./.%2e/%2E./x", ""},
+		{view + "/loc", "%2E%2E/%2E%2E/%2E%2E/%2E%2E/x", ""},
+		{view + "/loc", "%2e%2e/other.example/page", "%2e%2e/other.example/page"},
+		{view + "/loc", "next/page%2Ehtml", "next/page%2Ehtml"},
 	}
 	for _, c := range cases {
 		resp := e.request("DELETE", c.path+"?to="+url.QueryEscape(c.to), "alice", nil)
@@ -256,6 +263,32 @@ func TestInformationalResponsesAndTrailers(t *testing.T) {
 	}
 	if !strings.Contains(e.logs.String(), `"path":"/early","status":200`) {
 		t.Errorf("the audit record of /early has a wrong status:\n%s", e.logs.String())
+	}
+}
+
+// A sandbox answers with a status that HTTP does not permit. The client gets
+// the status 502, and the handler does not stop with a panic.
+func TestInvalidStatusOfTheSandbox(t *testing.T) {
+	e := newEnv(t)
+	for _, status := range []string{"099", "000", "101"} {
+		e.useTarget("raw", rawSandbox(t, func(conn net.Conn) {
+			io.WriteString(conn, "HTTP/1.1 "+status+" x\r\nContent-Length: 2\r\n\r\nok")
+		}))
+		req, _ := http.NewRequest("GET", e.url+"/files/s"+status, nil)
+		req.Header.Set("Authorization", "Bearer "+connectionKey)
+		req.Header.Set("X-User-Id", "raw")
+		req.Header.Set("X-Terminal-Template-Id", "personal")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("status %s: no reply: %v", status, err)
+			continue
+		}
+		text := body(t, resp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(text, `"detail"`) {
+			t.Errorf("status %s: the client got %d %q, want 502 with a detail", status, resp.StatusCode, text)
+		}
+		e.waitLog("audit record with the status 502", `"path":"/files/s`+status+`","status":502`)
 	}
 }
 
@@ -445,6 +478,77 @@ func TestUnauthorizedReplyClosesTheConnection(t *testing.T) {
 	resp := e.request("GET", "/files/list", "alice", func(r *http.Request) { r.Header.Del("Authorization") })
 	if !resp.Close {
 		t.Error("the connection of a client with no key stays open")
+	}
+}
+
+// A client with no key announces a body and does not send it. It gets the
+// refusal, and warren then closes the connection.
+func TestRefusalWithAnAbsentBodyClosesTheConnection(t *testing.T) {
+	server.SetRefusalTimeout(t, 200*time.Millisecond)
+	e := newEnv(t)
+	u, _ := url.Parse(e.url)
+	const upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+		"Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n"
+	cases := []struct {
+		name, line, header string
+		status             int
+	}{
+		{"request with no key", "POST /files/upload", "", 401},
+		{"request with no key, chunked", "POST /files/upload", "Transfer-Encoding: chunked\r\n", 401},
+		{"WebSocket with no route", "GET /files/list", upgrade, 404},
+		{"WebSocket with a bad key", "GET /events", upgrade + "Authorization: Bearer bad\r\n", 401},
+		{"WebSocket with an origin", "GET /events", upgrade + "Origin: https://evil.example\r\n", 403},
+	}
+	for _, c := range cases {
+		conn, err := net.Dial("tcp", u.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		length := "Content-Length: 1000\r\n"
+		if strings.Contains(c.header, "chunked") {
+			length = ""
+		}
+		io.WriteString(conn, c.line+" HTTP/1.1\r\nHost: x\r\n"+length+c.header+"\r\n")
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Errorf("%s: no reply: %v", c.name, err)
+			continue
+		}
+		if resp.StatusCode != c.status {
+			t.Errorf("%s: status = %d, want %d", c.name, resp.StatusCode, c.status)
+		}
+		io.Copy(io.Discard, resp.Body)
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Errorf("%s: read after the reply = %v, want the end of the connection", c.name, err)
+		}
+	}
+}
+
+// The time limit of a refusal does not apply to a client with a key: an
+// upload can be slow, and a WebSocket stays open.
+func TestRefusalLimitDoesNotApplyToAClientWithAKey(t *testing.T) {
+	server.SetRefusalTimeout(t, 100*time.Millisecond)
+	e := newEnv(t)
+	pr, pw := io.Pipe()
+	go func() {
+		for i := 0; i < 4; i++ {
+			io.WriteString(pw, "part")
+			time.Sleep(100 * time.Millisecond)
+		}
+		pw.Close()
+	}()
+	resp := e.request("POST", "/files/upload", "alice", func(r *http.Request) { r.Body, r.ContentLength = pr, 16 })
+	if got := body(t, resp); resp.StatusCode != 200 || got != "partpartpartpart" {
+		t.Errorf("slow upload = %d %q", resp.StatusCode, got)
+	}
+	conn := e.echoSocket(t, "/events")
+	time.Sleep(300 * time.Millisecond)
+	conn.WriteMessage(websocket.TextMessage, []byte("later"))
+	if _, data, err := conn.ReadMessage(); err != nil || string(data) != "echo:later" {
+		t.Errorf("WebSocket after the limit = %q, %v", data, err)
 	}
 }
 

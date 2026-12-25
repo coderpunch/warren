@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -43,6 +44,14 @@ const maxErrorText = 256
 // maxShown is the number of resource versions of an ID that the store keeps
 // in the list shown.
 const maxShown = 16
+
+// maxGone is the number of UIDs of deleted objects that the store keeps in
+// the list gone.
+const maxGone = 1024
+
+// checkTimeout is the maximum time of the read that examines whether a
+// failed write of the annotation AnnotationDeleting is in Kubernetes.
+const checkTimeout = 5 * time.Second
 
 // StoreConfig configures a Store.
 type StoreConfig struct {
@@ -82,6 +91,9 @@ type Store struct {
 	// each ID, in the sequence of the events. It has a maximum of maxShown
 	// versions.
 	shown map[string][]string
+	// gone has the UIDs of the last objects that the informer removed. It
+	// has a maximum of maxGone UIDs.
+	gone []types.UID
 	// entries has the entry of each ID, from the object of own or of seen.
 	entries map[string]Entry
 	// marked has the time when this process saw the annotation
@@ -202,11 +214,16 @@ func (s *Store) changed(obj any) {
 	// A real API server sends a delete event for an object that loses the
 	// label. The simulated cluster of client-go does not filter a watch.
 	if cm.Labels[LabelKind] != KindValue {
-		s.forget(id)
+		s.forget(id, cm.UID)
 		return
 	}
 	s.mu.Lock()
 	prev := s.seen[id]
+	if prev != nil && prev.UID != cm.UID {
+		// A new list after a broken watch shows no delete event for an
+		// object that has a new object with the same name.
+		s.addGone(prev.UID)
+	}
 	s.seen[id] = cm
 	if prev == nil || prev.ResourceVersion != cm.ResourceVersion {
 		shown := append(s.shown[id], cm.ResourceVersion)
@@ -257,17 +274,42 @@ func (s *Store) deleted(obj any) {
 		return
 	}
 	if id, ok := idOf(cm.Name); ok {
-		s.forget(id)
+		s.forget(id, cm.UID)
 	}
 }
 
-// forget removes an ID from the cache.
-func (s *Store) forget(id string) {
+// addGone keeps the UID of an object that the informer removed. The caller
+// holds the lock.
+func (s *Store) addGone(uid types.UID) {
+	s.gone = append(s.gone, uid)
+	if len(s.gone) > maxGone {
+		s.gone = slices.Clone(s.gone[len(s.gone)-maxGone:])
+	}
+}
+
+// forget removes an ID from the cache. uid is the UID of its object.
+func (s *Store) forget(id string, uid types.UID) {
 	s.mu.Lock()
+	s.addGone(uid)
 	delete(s.seen, id)
 	delete(s.own, id)
 	delete(s.shown, id)
 	records := s.rebuild(id)
+	s.mu.Unlock()
+	s.write(records)
+}
+
+// notFound removes the write of this process for an object that the API
+// server does not have. After a gap in the watch, no event of the informer
+// removes it. An object that the informer has goes away with its delete
+// event.
+func (s *Store) notFound(id string, uid types.UID) {
+	s.mu.Lock()
+	var records []record
+	if item := s.own[id]; item != nil && item.object.UID == uid && s.seen[id] == nil {
+		delete(s.own, id)
+		records = s.rebuild(id)
+	}
 	s.mu.Unlock()
 	s.write(records)
 }
@@ -435,17 +477,23 @@ func (s *Store) wrote(id, base string, cm *corev1.ConfigMap) Entry {
 		item.versions = append(item.versions, cm.ResourceVersion)
 	}
 	records := s.rebuild(id)
-	e := s.entries[id].clone()
+	e := s.entries[id]
+	if have := s.object(id); have == nil || have.UID != cm.UID {
+		// The object is gone, or a new object has its name. The caller gets
+		// the data that it wrote.
+		e, _, _ = s.entry(id, cm)
+	}
+	e = e.clone()
 	s.mu.Unlock()
 	s.write(records)
 	return e
 }
 
-// passed reports whether the informer showed a write of this process, or a
-// version of the object after that write. The informer can show them
-// before the call of the write returns. An item of own for such a write
-// would stay with no end: no later event removes it. The caller holds the
-// lock.
+// passed reports whether the informer showed a write of this process, a
+// version of the object after that write, or the delete of the object. The
+// informer can show them before the call of the write returns. An item of
+// own for such a write would stay with no end: no later event removes it.
+// The caller holds the lock.
 //
 // The informer shows the versions of an object in their sequence. A create
 // gives the first version of an object (its UID). A write with the version
@@ -459,6 +507,10 @@ func (s *Store) passed(id, base string, cm *corev1.ConfigMap) bool {
 		return true
 	}
 	seen := s.seen[id]
+	// An object that gets its label again has the UID of a removed object.
+	if cm.UID != "" && (seen == nil || seen.UID != cm.UID) && slices.Contains(s.gone, cm.UID) {
+		return true
+	}
 	if seen == nil || cm.UID == "" || seen.UID != cm.UID || seen.ResourceVersion == base {
 		return false
 	}
@@ -516,6 +568,7 @@ func (s *Store) update(ctx context.Context, id string, cm *corev1.ConfigMap) (En
 	case apierrors.IsConflict(err):
 		return Entry{}, ErrConflict
 	case apierrors.IsNotFound(err):
+		s.notFound(id, cm.UID)
 		return Entry{}, ErrNotFound
 	case err != nil:
 		return Entry{}, err
@@ -527,7 +580,8 @@ func (s *Store) update(ctx context.Context, id string, cm *corev1.ConfigMap) (En
 // this call (step 1 of section 5.4). For a template that has the
 // annotation, it writes nothing and returns ErrDeleting. For a conflict of
 // the resource version, it reads the ConfigMap from Kubernetes again and
-// tries one more time.
+// tries one more time. For a different error of the write, it examines
+// whether Kubernetes stored the annotation.
 func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 	cm := s.current(id)
 	if cm == nil {
@@ -542,6 +596,9 @@ func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 		}
 		cm.Annotations[AnnotationDeleting] = s.now().UTC().Format(time.RFC3339)
 		_, err := s.update(ctx, id, cm)
+		if err != nil && !errors.Is(err, ErrConflict) && !errors.Is(err, ErrNotFound) {
+			return s.examineMark(ctx, id, cm, err)
+		}
 		if !errors.Is(err, ErrConflict) || attempt > 0 {
 			return err
 		}
@@ -552,6 +609,30 @@ func (s *Store) MarkDeleting(ctx context.Context, id string) error {
 			return err
 		}
 	}
+}
+
+// examineMark examines a write of the annotation AnnotationDeleting that
+// returned the error cause. Kubernetes can store a write and answer with an
+// error, for example a timeout. The delete then starts, thus the caller
+// must not report that nothing changed. sent is the object of the write.
+// The read does not depend on the context of the request: a request that
+// ended can be the cause of the error.
+func (s *Store) examineMark(ctx context.Context, id string, sent *corev1.ConfigMap, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkTimeout)
+	defer cancel()
+	cm, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(ctx, sent.Name, metav1.GetOptions{})
+	if err != nil || cm.UID != sent.UID {
+		return cause
+	}
+	switch mark, ok := cm.Annotations[AnnotationDeleting]; {
+	case !ok:
+		return cause
+	case mark != sent.Annotations[AnnotationDeleting]:
+		// A different call wrote the annotation.
+		return ErrDeleting
+	}
+	s.wrote(id, sent.ResourceVersion, cm)
+	return nil
 }
 
 // Remove deletes the ConfigMap of an ID, with the UID of the object in the
@@ -565,7 +646,10 @@ func (s *Store) Remove(ctx context.Context, id string) error {
 	uid := cm.UID
 	err := s.client.CoreV1().ConfigMaps(s.namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 	switch {
-	case err == nil, apierrors.IsNotFound(err):
+	case err == nil:
+		return nil
+	case apierrors.IsNotFound(err):
+		s.notFound(id, uid)
 		return nil
 	case apierrors.IsConflict(err):
 		return ErrConflict

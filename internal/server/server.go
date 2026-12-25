@@ -49,9 +49,20 @@ func (s *Server) Wait(limit time.Duration) bool {
 	return true
 }
 
-// refusalWriteTimeout is the maximum time to send a refusal to a client
-// that has no key. If such a client does not read, its connection stops.
-const refusalWriteTimeout = 10 * time.Second
+// refusalTimeout is the maximum time for a refusal to a client that has no
+// key. If such a client does not read the reply, or does not send the body
+// that it announced, its connection stops.
+var refusalTimeout = 10 * time.Second
+
+// limitRefusal sets the time limits of a refusal. After the reply, the HTTP
+// server reads the remaining request body, with no time limit of its own.
+func limitRefusal(w http.ResponseWriter) {
+	deadline := time.Now().Add(refusalTimeout)
+	conn := http.NewResponseController(w)
+	_ = conn.SetReadDeadline(deadline)
+	_ = conn.SetWriteDeadline(deadline)
+	w.Header().Set("Connection", "close")
+}
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.active.Add(1)
@@ -87,14 +98,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if httpx.IsWebSocketUpgrade(r) {
 		// The proxy does the authentication for WebSockets, because six
 		// routes have the key in the first message. The proxy calls write
-		// before it reports the WebSocket as closed.
+		// before it reports the WebSocket as closed. The limits apply only
+		// to a refusal before the upgrade: the upgrade removes them.
+		limitRefusal(rec)
 		s.Proxy.ServeWS(rec, r, write)
 		return
 	}
 	if !s.Keys.RequestAuthorized(r) {
 		info.Detail = "bad or absent key"
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(refusalWriteTimeout))
-		rec.Header().Set("Connection", "close")
+		limitRefusal(rec)
 		rec.Header().Set("WWW-Authenticate", "Bearer")
 		httpx.Error(rec, http.StatusUnauthorized, "Invalid API key")
 		return

@@ -1631,6 +1631,52 @@ func TestWebSocketHandshakeRefusalWithDoneOpen(t *testing.T) {
 
 const closeNotFoundCode = 4004
 
+// The client goes away while its sandbox starts, or while warren connects
+// to the sandbox. This is not a failure of warren: no metric counts it, and
+// warren releases the lease immediately.
+func TestWebSocketClientGoesAwayBeforeTheRelay(t *testing.T) {
+	for _, phase := range []string{"start", "handshake"} {
+		t.Run(phase, func(t *testing.T) {
+			m := metrics.New("test")
+			e := newEnvWith(t, func(o *proxy.Options) { o.Metrics = m })
+			connected := make(chan struct{}, 1)
+			e.useTarget("raw", rawSandbox(t, func(conn net.Conn) {
+				// No answer. The read ends when warren closes the connection.
+				connected <- struct{}{}
+				_, _ = io.Copy(io.Discard, conn)
+			}))
+			if phase == "start" {
+				e.resolver.mu.Lock()
+				e.resolver.block = make(chan struct{})
+				e.resolver.mu.Unlock()
+			}
+			conn := e.authenticatedSocket(t, "/events", "raw")
+			if phase == "start" {
+				waitFor(t, "start of the backend call", func() bool { return e.resolver.callCount() == 1 })
+			} else {
+				wait(t, "handshake at the sandbox", connected)
+			}
+			start := time.Now()
+			conn.Close()
+			e.waitLog("audit record", `"msg":"access"`)
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Errorf("the handler stopped after %v, want less than 500 ms", d)
+			}
+			if n := e.resolver.openLeases(); n != 0 {
+				t.Errorf("open leases = %d, want 0", n)
+			}
+			if logs := e.logs.String(); !strings.Contains(logs, `"detail":"client went away"`) {
+				t.Errorf("the audit record has a different detail:\n%s", logs)
+			}
+			for _, line := range strings.Split(metricsOf(m), "\n") {
+				if strings.HasPrefix(line, "warren_proxy_errors_total{") {
+					t.Errorf("the metric counts a client that went away: %s", line)
+				}
+			}
+		})
+	}
+}
+
 // sendRequest sends a request of alice in a goroutine.
 func (e *env) sendRequest(ctx context.Context, path string) <-chan *http.Response {
 	out := make(chan *http.Response, 1)

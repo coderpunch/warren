@@ -197,7 +197,7 @@ A user template can set only these eight fields.
 | `network_profile` | A JSON string with a name of `networkProfiles`. | `defaultNetworkProfile` |
 | `env` | An object with text values (section 5). | Only the variables of `defaults` and `base` |
 
-- A size is a quantity of Kubernetes with the rules of [policies.md](policies.md), section 6. A size with no unit is a number of bytes. Thus `512` is less than each minimum, and it is an error.
+- A size is a quantity of Kubernetes with the rules of [policies.md](policies.md), section 6. A size with no unit is a number of bytes. Thus `512` is less than each minimum, and it is an error. The text of a size has a maximum of 64 bytes.
 - The dialog of Open WebUI 0.13.4 accepts some texts that warren refuses with the status 422 (`UserTerminalsModal.svelte:145-161`). These are units in lower-case letters (`2gi`), a space or a `B` (`2 Gi`, `2GB`), `m` for megabytes, and a CPU value such as `.5`. For Kubernetes, `512m` is 0.512 bytes. Use the units `Ki`, `Mi`, `Gi`, `Ti`, `k`, `M`, `G`, or `T`, for example `512Mi`, and a CPU value such as `0.5`.
 - Warren keeps the text of the request for `cpu_limit`, `memory_limit`, and `storage`. A read call gives that text as a JSON string. For example, `0.50` stays `0.50`, and the pod has the CPU limit `500m`.
 - Warren ignores a field that it does not know, and it does not keep it. `idle_timeout_minutes` and `max_lifetime_minutes` are such fields in a request.
