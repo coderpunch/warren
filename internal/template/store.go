@@ -477,9 +477,10 @@ func (s *Store) wrote(id, base string, cm *corev1.ConfigMap) Entry {
 		item.versions = append(item.versions, cm.ResourceVersion)
 	}
 	records := s.rebuild(id)
-	e, ok := s.entries[id]
-	if !ok {
-		// The object is gone. The caller gets the data that it wrote.
+	e := s.entries[id]
+	if have := s.object(id); have == nil || have.UID != cm.UID {
+		// The object is gone, or a new object has its name. The caller gets
+		// the data that it wrote.
 		e, _, _ = s.entry(id, cm)
 	}
 	e = e.clone()

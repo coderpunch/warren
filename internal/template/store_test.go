@@ -523,9 +523,10 @@ func TestStoreWriteThatADeletePassed(t *testing.T) {
 			events(e.store, v1, v2)
 			return true, v2.DeepCopy(), nil
 		})
+		// The caller gets the data of its write, not of a different object.
 		got, err := e.store.Update(ctx, testID, "1", d)
-		if err != nil || got.ID != testID {
-			t.Errorf("Update gives %+v, %v", got, err)
+		if err != nil || got.ID != testID || got.Version != "2" || got.Data.Name != "second" {
+			t.Errorf("Update gives the version %q with the name %q, %v, want the write of this store", got.Version, got.Data.Name, err)
 		}
 		return e
 	}
