@@ -495,13 +495,14 @@ A reset first deletes the old volume and then makes the new one. Without a wait,
 
 ```go
 // Drain stops the scheduled resets for the stop of warren. From its call,
-// the reaper adds no entry and a worker takes no entry. Drain ends each
+// the reaper starts no run and a worker takes no entry. Drain ends each
 // reset that did not send the delete request of its volume. It returns nil
 // when no worker has an entry. It returns the error of ctx when ctx ends first.
 func (m *Manager) Drain(ctx context.Context) error
 ```
 
 - `Drain` sets the field `draining` of the Manager in a hold of `m.mu`. Condition C1 reads that field.
+- `Reap` reads that field also, and it then does nothing (specification 02, section 4.6). `reapSchedules` reads it for a run that started before the call of `Drain`.
 - `Drain` cancels the context of each `scheduledReset` call: it calls each function of `resetActive` in the same hold of `m.mu` (section 4.3.1).
 - A reset before step 8 then returns with no delete request. Its result is `dropped`, and its mark stays in Kubernetes.
 - `Drain` then waits until `resetActive` is empty. It waits with the function `waiter`, and a worker calls `wakeLocked` at the end of each entry.

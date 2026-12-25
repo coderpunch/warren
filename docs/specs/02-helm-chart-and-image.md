@@ -346,6 +346,7 @@ The document `isolation.md`, section 4, covers only the test pods of two process
 
 - The time of the two processes is the start of the new pod, the test of the network plugin, and the stop of the old pod. It is some minutes at most when the new pod becomes ready.
 - At the end of a rollout, the old pod closes all its WebSockets with the code 1012 ("Stop of the pod"). The clients connect again to the new pod.
+- From the stop signal, the reaper of the old process does nothing (`Drain`, specification 05, section 4.3.5). The old process does not read the policy file after the signal, and it does not know the leases of the new process. If its reaper continued, it could stop a sandbox that the new process serves.
 - The installation document tells the administrator to run `helm upgrade` with `--wait` and `--timeout`. Helm then reports a rollout that does not complete.
 - The option `--rollback-on-failure` of Helm goes back to the previous revision in that condition. The installation document names it.
 - The strategy `Recreate` has no time with two processes. But each upgrade then has a time with no warren, and a new pod that cannot start leaves the cluster with no warren and no reaper.

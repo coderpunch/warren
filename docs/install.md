@@ -383,6 +383,7 @@ A change of a value that the pod template uses, for example a `limits` value, st
 
 A change of the pod template makes a new warren pod. The old pod serves until the new pod is ready (`maxUnavailable: 0`).
 At the end of the rollout, the old pod closes its WebSockets with the code 1012. The clients connect again to the new pod. The rollout stops no sandbox.
+After the stop signal, the old process stops no sandbox and deletes no volume because of a time limit or the policy file. Only the new process does this work.
 
 In a rollout, the old process and the new process operate at the same time. This continues until the new pod is ready and the old pod stops. This has these effects:
 

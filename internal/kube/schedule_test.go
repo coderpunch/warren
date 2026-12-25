@@ -2007,6 +2007,8 @@ func TestNoResetAfterDrain(t *testing.T) {
 	}
 	e.setClock(0, 31, 0)
 	m.Reap(context.Background())
+	// The last part of a run that started before Drain.
+	m.reapSchedules(context.Background(), nil)
 	if got := queued(m); len(got) != 0 {
 		t.Fatalf("queue after Drain = %v", got)
 	}
@@ -2027,6 +2029,64 @@ func TestNoResetAfterDrain(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := queued(m); len(got) != 1 || e.volumeUID(name) != uid {
 		t.Errorf("queue after Drain = %v, volume changed = %v; want the entry and no change", got, e.volumeUID(name) != uid)
+	}
+}
+
+// In a rollout, the old process does not read the policy file after the stop
+// signal, and it does not know the leases of the new process. After Drain, its
+// reaper stops no sandbox and changes no volume.
+func TestNoStopAfterDrain(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		req  backend.Request
+		wait time.Duration
+	}{
+		{"a policy that the old process does not know", templateRef("added", "alice"), 0},
+		{"a user who comes back in the new process", userRef("alice"), 31 * time.Minute},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			name := c.req.Ref.Name()
+			cfg := e.m.cfg
+			set, err := policy.Parse([]byte("policies:\n  - {id: personal, name: Personal, scope: user, storage: {type: ephemeral}}\n  - {id: added, name: Added, scope: user, storage: {type: ephemeral}}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Policies = policy.NewStore(set)
+			next := e.newManager(cfg)
+			if c.wait > 0 {
+				// The user is idle in the old process.
+				e.acquire(c.req).Release()
+				e.clock.Advance(time.Second)
+				e.acquire(c.req).Release()
+				e.clock.Advance(c.wait)
+			}
+			short, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			res := e.acquireAsync(short, next, c.req)
+			waitFor(t, "pod in the cache of the old process", func() bool { return e.m.pod(name) != nil })
+			if !podReady(e.m.pod(name)) {
+				e.makeReady(name)
+			}
+			r := <-res
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			defer r.lease.Release()
+			if err := e.m.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			e.m.Reap(ctx)
+			select {
+			case <-r.lease.Done():
+				t.Error("the old process closed the lease of the new process")
+			default:
+			}
+			if n := e.podDeletes(name); n != 0 {
+				t.Errorf("delete requests of the old process = %d, want 0", n)
+			}
+		})
 	}
 }
 

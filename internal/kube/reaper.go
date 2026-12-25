@@ -155,7 +155,18 @@ func (m *Manager) lostVolume(pod *corev1.Pod, now time.Time) bool {
 // The run gives the notice of all its stops first, and then waits one time
 // for all of them. Thus the notice adds a maximum of Config.NoticeWait to one
 // run, for each number of pods.
+//
+// After the call of Drain, Reap does nothing. A process that stops does not
+// read the policy file, and in a rollout it does not know the leases of the
+// new process. It could stop a sandbox that the new process serves. The new
+// process has its own reaper.
 func (m *Manager) Reap(ctx context.Context) {
+	m.mu.Lock()
+	draining := m.draining
+	m.mu.Unlock()
+	if draining {
+		return
+	}
 	now := m.now()
 	// A person or a different program can delete or change the policy that
 	// refuses all connections in the sandbox namespace.

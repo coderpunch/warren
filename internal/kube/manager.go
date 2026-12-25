@@ -3162,7 +3162,7 @@ func (m *Manager) resetDue(item resetItem, obj metav1.Object, now time.Time) (d 
 }
 
 // Drain stops the scheduled resets for the stop of warren. From its call,
-// the reaper adds no entry and a worker takes no entry. Drain ends each
+// the reaper starts no run and a worker takes no entry. Drain ends each
 // reset that did not send the delete request of its volume. It returns nil
 // when no worker has an entry. It returns the error of ctx when ctx ends first.
 func (m *Manager) Drain(ctx context.Context) error {
