@@ -329,7 +329,7 @@ The optional key `templates` at the top of the file has the rules for user templ
 - With `templates.enabled: true`, the management API has three write calls: `POST` makes a user template, `PATCH` changes it, and `DELETE` deletes it ([specs/06-writable-templates.md](specs/06-writable-templates.md), sections 5.2 to 5.4). With `templates.enabled: false`, the make call gets the status 403.
 - A change call or a delete call for the ID of a file policy always gets the status 403. A file policy stays read-only.
 - The body of a write call must be 256 KiB or less. A larger body gets the status 400.
-- The delete of a user template has three steps. Warren writes the annotation `warren.coderpunch.io/deleting` to the ConfigMap. Warren then stops each pod and deletes each volume that has the label `warren.coderpunch.io/template` with the ID, in each scope. Last, the reaper deletes the ConfigMap, 2 minutes after the last pod and the last volume went away.
+- The delete of a user template has three steps. Warren writes the annotation `warren.coderpunch.io/deleting` to the ConfigMap. Warren then stops each pod and deletes each volume of the user template, in each scope. These objects have the label `warren.coderpunch.io/template` with the ID and the label `warren.coderpunch.io/source=template`. An object of a file policy with the ID stays. Last, the reaper deletes the ConfigMap, 2 minutes after the last pod and the last volume went away.
 - The delete call waits a maximum of 60 seconds for the pods and the volumes. If some stay, the reply is the status 200 with `"deleted": false` and `"pending": true`, and the reaper continues the delete at each run. A delete that is not complete after 10 minutes gives a warning in the log.
 - A user template in deletion is not in the template list, and it starts no sandbox. It keeps its ID until the reaper deletes the ConfigMap.
 - If `defaults.network` has `egress: none`, a file with the key `templates` must set `templates.defaultNetworkProfile`.
@@ -614,6 +614,9 @@ If the new file is not valid, warren writes an error to its log and continues wi
 | Reset schedule (`reset`) | Applies at the next run of the reaper, also to the sandboxes that exist. No file goes away before the first time of the new schedule that comes after the change. Refer to section 4.3.3. |
 | You remove a policy | Each chat that uses the terminal gets an error. Warren stops the pods of the policy a maximum of 32 seconds after it reads the file, also a pod with an open terminal. The 2 more seconds are for the notice. An open connection gets the notice ([isolation.md](isolation.md), section 7.2). Warren keeps the volumes. |
 | The scope of a policy changes | Warren does the same as for a removed policy, for the pods and volumes of the previous scope. The retention time of the policy does not apply to the volumes of the previous scope. |
+| The ID of a policy changes | Warren does the same as for a removed policy and a new policy. The volumes keep the old ID, and the sandboxes start with new, empty volumes. |
+| You remove a policy, or change its ID, and a user template has the ID | The same as for each removed policy. The user template never gets the pods and the volumes of the policy ([templates.md](templates.md), section 8.5). |
+| A new policy has the ID of a user template | The policy is in use, and not the user template. Warren stops the pods of the user template with the reason `no_policy`. Its volumes are volumes of the policy. Refer to [templates.md](templates.md), section 8.4. |
 | `templates.enabled` | No effect until the next start of warren. Warren keeps the template rules that it had before, and writes an error to its log: "templates.enabled changed in the policy file. Start warren again to apply the change." The policies and the defaults of the new file apply to the policies of the file. |
 | Other keys of `templates` (the template rules) | Apply at the read of the file, if `templates.enabled` did not change. A user template that violates the new rules becomes blocked: it starts no sandbox, and its pods continue. If its network profile is gone, or permits less, warren stops its pods with the reason `network_changed` ([templates.md](templates.md), sections 3.4 and 6). |
 
@@ -632,8 +635,10 @@ Thus a policy that comes back into the file adds its schedule again as a new sch
 The cleanup operation is a command of the administrator. It deletes all volumes of one policy:
 
 ```bash
-kubectl -n <sandbox namespace> delete pvc -l warren.coderpunch.io/template=<policy id>
+kubectl -n <sandbox namespace> delete pvc -l 'warren.coderpunch.io/template=<policy id>,warren.coderpunch.io/source!=template'
 ```
+
+The label `source` keeps the volumes of a user template with the same ID. The command also deletes a volume with no such label: a version of warren before this label made it.
 
 To see the volumes first, use `get` in place of `delete` in the command.
 Warren stops the pods of a removed policy, thus no pod uses these volumes.
@@ -649,6 +654,7 @@ Warren makes these objects in the sandbox namespace. Each object has the label `
 | PersistentVolumeClaim | The pod name | Refer to section 7.1. |
 
 The labels `warren.coderpunch.io/template`, `/scope`, and `/owner` give the policy, the scope, and a digest of the user ID.
+The label `warren.coderpunch.io/source` tells what made the object: `file` for a policy of the file, and `template` for a user template. The network policy of a pod also has it. An object with no such label, or with a different value, is an object of a file policy. Warren changes the value one time only: from `template` to `file`, when a policy of the file starts a sandbox on a volume of a user template ([templates.md](templates.md), section 8.4). That change gives an audit record (section 13).
 The annotations `warren.coderpunch.io/context-id` and `/created-by` give the context and the user that started the sandbox first.
 The annotation `warren.coderpunch.io/stop-reason` on a pod means that warren decided to stop the pod. The value is the reason of the stop. Warren writes it before the delete request, for each stop that is not an idle stop ([isolation.md](isolation.md), section 7.2). A different warren process reads it and gives the notice to its own connections. Warren gives no new connection to a pod with this annotation.
 The annotation `warren.coderpunch.io/reset-schedule` on a volume, and on a pod that has its home directory in the pod, is the mark of the scheduled reset (section 4.3.3). Warren writes it only for a policy that has a schedule.
@@ -701,6 +707,7 @@ The record of a new volume also has the user and the size. The record of a delet
 - The record `volume deleted` of a scheduled reset also has the field `schedule_time`: the time of the schedule in RFC 3339 form.
 - The record `sandbox deleted` of a pod that a scheduled reset stopped has the reason `scheduled_reset`.
 - The records `sandbox deleted` and `volume deleted` of the delete of a user template have the reason `template_deleted`.
+- The record `a file policy uses the volume of a user template. The volume is now a volume of the file policy.` has the sandbox name, the policy, the context, and the user (section 12).
 
 Warren also writes these audit records for the user templates (section 4.4). A call of the management API has no user identity, thus these records are the only record in warren of a write call.
 

@@ -587,7 +587,7 @@ An administrator who sees a wrong time or a wrong number can correct the file be
 
 ### 4.5 Orphans
 
-An orphan is a volume or a pod whose policy is not in the file. An object whose label `scope` is different from the scope of its policy is also an orphan. The function `orphan` gives this result.
+An orphan is a volume or a pod whose policy is not in the file. An object whose label `scope` is different from the scope of its policy is also an orphan. The function `orphan` gives this result. With specification 06, an object of a file policy is also an orphan when only a user template has its ID, and a pod of a user template is an orphan when a file policy has its ID (specification 06, section 7.3.1).
 
 - The reaper never puts an orphan into the queue, and condition C5 refuses an entry for an orphan (R9).
 - The reaper removes the mark of an orphan, with the patch of rule 1.

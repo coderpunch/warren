@@ -24,7 +24,7 @@ Read these warnings before you turn the function on.
 5. **An image pattern is a trust decision.** Each image that a pattern of `allowedImages` permits is trusted software ([threat-model.md](threat-model.md), section 4.2). A pattern with `*` permits each new tag of a repository. A `*` also agrees with `/`: the pattern `registry.example/team*` permits `registry.example/team-b/x`. A `*` after the tag also agrees with `@sha256:` and a digest: such a pattern permits each image of the repository. Each pattern starts with a registry host, thus the registry of each permitted image is exact (section 3.5). The start command must be correct for each image that the patterns permit ([isolation.md](isolation.md), section 2.1).
 6. **A network profile is for each user.** A person with the Write permission can give each profile of `networkProfiles` to a template. Put only profiles there that each user can have.
 7. **The name of a template is not unique.** Warren does not compare the name of a user template with the names of other templates and policies. A person can give a user template the name of a file policy, or a name with characters that look the same. Open WebUI shows the names.
-8. **Do not give a file policy an ID in the form of a UUID.** Open WebUI makes the ID of each user template as a UUID. A file policy with the same ID has priority, and the user template is then not in use (section 9.3).
+8. **Do not give a file policy an ID in the form of a UUID.** Open WebUI makes the ID of each user template as a UUID. A file policy with the same ID has priority, and the user template is then not in use (section 8.4). When the file policy goes away, the user template cannot use the sandboxes of that policy (section 8.5).
 9. **A schedule of `defaults` or of `templates.base` clears the files of each user template.** The template data does not show it. Section 3.3 gives the rule.
 10. **A template that cannot start uses the sandbox places of its users.** An image or a setup script that never becomes ready holds one place of a user for a maximum of `--start-timeout` at each attempt. The reaper stops such a pod after 2 minutes for a start error, or with the reason `not_ready`. After 2 such start failures of one sandbox, each next start of that sandbox has a wait of 5 seconds to 5 minutes ([isolation.md](isolation.md), section 7.3). The count is for one sandbox. Warren has no count of start failures for each template.
 
@@ -317,11 +317,11 @@ With the function off:
 - A delete that was in progress does not continue. It continues when the function is on again.
 - When the function is on again, the templates, their sandboxes, and their volumes are there again.
 
-To remove the user templates and their files, do this cleanup:
+To remove the user templates and their files, do this cleanup. The label `source` keeps the volumes of a file policy that had the same ID (section 8.5):
 
 ```bash
 kubectl -n <sandbox namespace> get configmap -l warren.coderpunch.io/kind=template
-kubectl -n <sandbox namespace> delete pvc -l warren.coderpunch.io/template=<template id>
+kubectl -n <sandbox namespace> delete pvc -l 'warren.coderpunch.io/template=<template id>,warren.coderpunch.io/source=template'
 kubectl -n <sandbox namespace> delete configmap warren-template-<template id>
 ```
 
@@ -354,15 +354,15 @@ Open WebUI cannot delete a held template (section 7). A client that is not Open 
 ### 8.3 Old objects with the ID of a new template
 
 A make call gets the status 409 with the text "Sandboxes or volumes of a previous terminal with this ID exist. Tell an administrator." when a pod or a volume has the label `warren.coderpunch.io/template` with that ID.
-Such objects can exist after a person removed a ConfigMap with `kubectl`, or after an administrator removed a file policy with that ID. Warren refuses the call, because the users of the new template would get the files of the old objects.
+Such objects can exist after a person removed a ConfigMap with `kubectl`, or after an administrator removed a file policy with that ID. Warren refuses the call for the objects of a user template and for the objects of a file policy. The users of the new template would get the files of an old user template. They could not start a sandbox that has a volume of a file policy (section 8.5).
 
-1. Find the objects:
+1. Find the objects. The column `SOURCE` shows `template` for an object of a user template. Each other value, and no value, is an object of a file policy:
 
    ```bash
-   kubectl -n <sandbox namespace> get pods,pvc -l warren.coderpunch.io/template=<template id>
+   kubectl -n <sandbox namespace> get pods,pvc -L warren.coderpunch.io/source -l warren.coderpunch.io/template=<template id>
    ```
 
-2. Keep the data that you need. Then delete the objects:
+2. Keep the data that you need. A volume of a file policy has the files that its users get again if you put the policy back. Then delete the objects:
 
    ```bash
    kubectl -n <sandbox namespace> delete pods,pvc -l warren.coderpunch.io/template=<template id>
@@ -370,10 +370,62 @@ Such objects can exist after a person removed a ConfigMap with `kubectl`, or aft
 
 3. Send the make call again, or let Open WebUI send a new ID.
 
+The delete of a user template deletes only the objects of the user template. If other objects have the ID, warren writes a warning after the record `template deleted`: "sandboxes or volumes with the ID of a deleted user template stay". The fields `pods` and `volumes` have their numbers. Steps 1 and 2 apply.
+
 ### 8.4 A file policy and a ConfigMap with the same ID
 
-Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of a changed policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. Change the ID of the policy, or delete the ConfigMap."
-The reaper does not continue a delete for such an ID. Thus an annotation on that ConfigMap cannot delete the volumes of the file policy.
+Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of a changed policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. First delete the ConfigMap. Then change the ID of the policy if that is necessary: with a new ID, its sandboxes start with new, empty volumes (docs/templates.md, section 8.4)."
+
+While the file policy has the ID:
+
+- Warren stops the pods of the user template with the reason `no_policy`. Files in a home directory with no volume go away with the pod.
+- The volumes of the user template are volumes of the file policy. When a user of the file policy starts a sandbox that has such a volume, warren changes the label `warren.coderpunch.io/source` of the volume to `file`. The volume then stays when a person deletes the user template. That user gets the files of the volume. A volume that no such user starts keeps the value `template`.
+- The reaper does not continue a delete of the user template. It deletes nothing, and writes one error record.
+
+Do these steps in this sequence:
+
+1. Delete the ConfigMap:
+
+   ```bash
+   kubectl -n <sandbox namespace> delete configmap warren-template-<template id>
+   ```
+
+2. Find the volumes that only the user template used. If they are not necessary, delete them with `delete` in place of `get`:
+
+   ```bash
+   kubectl -n <sandbox namespace> get pvc -l 'warren.coderpunch.io/template=<template id>,warren.coderpunch.io/source=template'
+   ```
+
+3. If it is necessary, change the ID of the policy to a text that is not a UUID. The sandboxes of the policy then start with new, empty volumes. The old volumes keep the old ID ([policies.md](policies.md), section 11.1).
+
+If you change the ID of the policy before step 1, the user template is in use again, or its delete continues. The volumes of the file policy stay in the two cases. Section 8.5 applies to them.
+
+### 8.5 A user template with the ID of a previous file policy
+
+Each pod and each volume has the label `warren.coderpunch.io/source`. The value is `file` for an object of a file policy, and `template` for an object of a user template. Warren reads an object with no such label, or with a different value, as an object of a file policy.
+
+When the file policy goes away, or gets a new ID, a user template with the same ID never gets the objects of that policy:
+
+- Warren stops the pods of the file policy with the reason `no_policy`. It keeps the volumes with no time limit, as for each removed policy ([policies.md](policies.md), section 11.1).
+- The delete, the retention time, and the reset schedule of the user template do not apply to these volumes.
+- A user whose sandbox has such a volume cannot start the sandbox of the user template. The request gets the status 502 with the text `The terminal cannot start. Tell an administrator.` The stop, reset, and delete operations of the management API get the status 502. They change nothing.
+- Warren writes this warning, one time in 10 minutes for each sandbox: "a user template has the ID of a previous file policy, and a sandbox of that policy has this name. Warren refuses the request, and changes no object." The field `sandbox` has the name of the volume, and the field `template` has the ID.
+
+Do one of these procedures:
+
+- Put the policy back into the file with its ID. Its users then find their files. Then do the steps of section 8.4.
+- Make a new template in Open WebUI. It gets a new ID. Then delete the old template. The volumes of the file policy stay.
+- If the files are not necessary, delete the volume: `kubectl -n <sandbox namespace> delete pvc <sandbox>`. The next request makes a new, empty volume.
+- If the files are files of the user template, give the volume back to it: `kubectl -n <sandbox namespace> label --overwrite pvc <sandbox> warren.coderpunch.io/source=template`. An example is a file policy that had the ID for a short time and whose pod did not start (section 8.4). Do this only if you are sure that no user of the file policy wrote a file: the users of the template get the files, and the delete of the template deletes them.
+
+**Volumes with no label.** A development version of warren made volumes with no label `source`. Such a volume of a user template is a volume of a file policy for this version. The user template cannot start its sandbox, and the delete of the template does not delete the volume. An administrator can add the label. Do this only if no file policy had this ID at any time: with the label, the users of the template get the files, and the delete of the template deletes them.
+
+```bash
+kubectl -n <sandbox namespace> get pods,pvc -l 'warren.coderpunch.io/template=<template id>,!warren.coderpunch.io/source'
+kubectl -n <sandbox namespace> label pvc -l 'warren.coderpunch.io/template=<template id>,!warren.coderpunch.io/source' warren.coderpunch.io/source=template
+```
+
+Warren stops the pods with no label one time after the upgrade, with the reason `no_policy`. To prevent that, add the label to the pods with the previous version, before the upgrade: use `pods,pvc` in place of `pvc` in the second command.
 
 ## 9. Storage in Kubernetes
 
@@ -405,8 +457,8 @@ Warren examines the permission only at its start. If an administrator removes th
 ### 9.3 The delete
 
 1. Warren writes the annotation `warren.coderpunch.io/deleting` to the ConfigMap.
-2. Warren stops each pod and deletes each volume that has the label `warren.coderpunch.io/template` with the ID, in each scope. The reason is `template_deleted`. An open terminal gets the close code 1012 with the text "The terminal stops: a person deleted it". The delete delay of the volumes (`--volume-delete-delay`) does not apply.
-3. The reaper deletes the ConfigMap when no pod, no volume, and no start of the template is left, for 2 minutes, and after a list from the API server finds no object.
+2. Warren stops each pod and deletes each volume that has the label `warren.coderpunch.io/template` with the ID and the label `warren.coderpunch.io/source=template`, in each scope. An object of a file policy with the ID stays (section 8.5). The reason is `template_deleted`. An open terminal gets the close code 1012 with the text "The terminal stops: a person deleted it". The delete delay of the volumes (`--volume-delete-delay`) does not apply.
+3. The reaper deletes the ConfigMap when no pod, no volume, and no start of the template is left, for 2 minutes, and after a list from the API server finds no object of the template.
 
 - The delete call waits a maximum of 60 seconds for step 2. The reaper continues step 2 at each run. Thus a stop of warren in the middle loses no step.
 - A pod with a volume on a node that does not answer can hold the delete ([policies.md](policies.md), section 7.5). After 10 minutes, warren writes a warning with the ID and the number of pods and volumes.
@@ -417,5 +469,5 @@ Warren examines the permission only at its start. If an administrator removes th
 - In that time, warren stops no pod and deletes no volume. The reaper does its first run after the read.
 - In that time, the template list, the read of an ID that is not a file policy, each write call, and each instance call get the status 503 with `Retry-After: 5`. The read of a file policy answers.
 - Open WebUI 0.13.4 does not show that error for the template list. It writes a warning and leaves out all templates of the connection, also the file policies. The terminal list of Open WebUI then has the status 200 ([protocol.md](protocol.md), section 4.6).
-- A new start of warren, and a rollout of the chart, stop no sandbox of a user template.
+- A new start of warren, and a rollout of the chart, stop no sandbox of a user template. The exception is a pod of a development version with no label `source` (section 8.5).
 - In a rollout with two warren processes, a read can go to the process that did not get the event of a write yet. A read of a new template can then get the status 404 one time.
