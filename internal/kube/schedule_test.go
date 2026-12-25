@@ -472,7 +472,12 @@ func TestScheduleTwoManagersWriteOneMark(t *testing.T) {
 	name := e.stoppedVolume(hourlyRef("alice"))
 	e.setVolumeAnnotation(name, AnnotationResetSchedule, "")
 	cfg := e.m.cfg
+	atGate := make(chan struct{}, 1)
 	cfg.Policies = gatedPolicies{Store: e.m.cfg.Policies.(*policy.Store), gate: func() {
+		select {
+		case atGate <- struct{}{}:
+		default:
+		}
 		// The second manager read its cache. It continues when the first
 		// manager wrote the mark.
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
@@ -492,6 +497,13 @@ func TestScheduleTwoManagersWriteOneMark(t *testing.T) {
 		defer close(done)
 		second.reapSchedules(context.Background(), nil)
 	}()
+	// If the first manager wrote the mark before the second manager read its
+	// cache, the second manager would see the mark and send no patch.
+	select {
+	case <-atGate:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second manager did not read the policies")
+	}
 	e.m.reapSchedules(context.Background(), nil)
 	<-done
 	if n := e.conflicts.Load() - before; n != 1 {
