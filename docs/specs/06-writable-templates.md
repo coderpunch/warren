@@ -198,7 +198,7 @@ A file that warren reads again can have a different value of `enabled`:
 - The function does not change. Warren keeps all template rules that it had before that read. These rules include the `defaults` of the file of that time (`policy.TemplateRules`, section 7.2).
 - Thus the policies of the user templates do not change at that read.
 - The file policies of the new file apply, with the `defaults` of the new file.
-- Warren writes one log record with the level error for each such read. The text is: "templates.enabled changed in the policy file. Start warren again to apply the change."
+- Warren writes one log record with the level error for each read of a changed file with a different value. A read of a file with no change writes no record. The text is: "templates.enabled changed in the policy file. Start warren again to apply the change."
 - The chart starts warren again when the switch changes in its values (specification 02, section 4.9).
 
 A start with the function off, when user templates exist from before:
@@ -598,7 +598,7 @@ One ConfigMap for each user template, in the sandbox namespace.
 - A template is in deletion when the annotation is present, with each value. The 10-minute warning of section 7.7 needs the time. If the value is not a time, the store uses the time when this process saw the annotation first. `Store.Deleting` gives the time for each ID (section 7.2).
 - A ConfigMap can have the ID of a file policy, after an error of an administrator. The file policy is in use (section 7.3). The store keeps the entry, and it counts for `maxTemplates`.
 - The new method `Source.Conflicts() []string` gives the IDs that a file policy and a ConfigMap have.
-- `cmd/warren/main.go` writes one log record with the level error for each such ID. It does this when the template cache becomes complete, and after each read of the policy file.
+- `cmd/warren/main.go` writes one log record with the level error for each such ID. It does this when the template cache becomes complete, and after each read of a changed policy file.
 - The record has the ID. It tells the administrator to change the ID of the policy or to delete the ConfigMap.
 - The reaper does not continue a delete for such an ID (section 7.7). Thus an annotation on that ConfigMap cannot delete the volumes of a file policy.
 - The ConfigMap does not have the labels `template`, `scope`, and `owner` of a sandbox object (`policies.md`, section 12).

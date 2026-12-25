@@ -67,7 +67,7 @@ Facts from the source code of Open WebUI 0.13.4 (2026-12-05) for the accounts of
 
 With the function on and no permission, warren does not start. The message names each absent verb.
 
-Warren reads the policy file again each 30 seconds ([policies.md](policies.md), section 11). The other keys of `templates` apply at that read. If the read finds a different value of `enabled`, the function does not change, and warren keeps the template rules that it had before that read. Warren writes this error to its log at each such read: "templates.enabled changed in the policy file. Start warren again to apply the change." The file policies and the `defaults` of the new file apply.
+Warren reads the policy file again each 30 seconds ([policies.md](policies.md), section 11). The other keys of `templates` apply at that read. If the read finds a different value of `enabled`, the function does not change, and warren keeps the template rules that it had before that read. Warren writes this error to its log one time for each change of the file that it reads with a different value: "templates.enabled changed in the policy file. Start warren again to apply the change." A read of a file with no change writes no record. The file policies and the `defaults` of the new file apply.
 
 In development mode (`--dev-upstream-url`), the function is always off. If the file has `enabled: true`, warren writes a warning at its start.
 
@@ -371,7 +371,7 @@ Such objects can exist after a person removed a ConfigMap with `kubectl`, or aft
 
 ### 8.4 A file policy and a ConfigMap with the same ID
 
-Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of the policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. Change the ID of the policy, or delete the ConfigMap."
+Warren uses the file policy. The ConfigMap has no effect, but it counts for `maxTemplates`. Warren writes this error when the cache of the templates is complete and after each read of a changed policy file: "a file policy and the ConfigMap of a user template have the same ID. Warren uses the file policy. Change the ID of the policy, or delete the ConfigMap."
 The reaper does not continue a delete for such an ID. Thus an annotation on that ConfigMap cannot delete the volumes of the file policy.
 
 ## 9. Storage in Kubernetes
