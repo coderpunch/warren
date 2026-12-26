@@ -917,6 +917,8 @@ The pod watch can stop:
 Warren then starts a new pod watch. The Kubernetes API first sends the changes that warren did not get. Thus warren uses its cache again 2 seconds after the start of the new pod watch.
 Each pod watch also has a normal end after 5 to 10 minutes. The same 2 seconds then apply.
 
+If the Kubernetes API does not accept the new pod watch or does not answer, warren tries again. After some failed attempts, the time between two attempts is 30 to 60 seconds. Thus after an outage of more than one minute, the pod watch can start up to 60 seconds after the end of the outage. Until then, the sandboxes that operate continue (section 10.1), and a new sandbox waits.
+
 The changes that warren did not get can also come after these 2 seconds. The cache is then old until they come. An example is an instance of the Kubernetes API that is behind the other instances.
 Warren finds this condition only for a sandbox about which it has a newer reply of the Kubernetes API (section 10.1). Warren then does not use the older state in its cache. It reads the pod before each request to that sandbox until its cache has the changes.
 
