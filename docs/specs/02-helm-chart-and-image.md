@@ -344,6 +344,7 @@ The document `isolation.md`, section 4, covers only the test pods of two process
 | T3 | Each process makes the network policies of the sandboxes from its own flags. | If an upgrade changes a `network.*` value, the two processes write the policies in turn, each 30 seconds, until the old pod stops. The policies of the new values stay. |
 | T4 | A stop that the new process decides cannot close a connection of the old process directly. | The notice of specification 04, section 3.7. Refer to the list below. |
 | T5 | If the new pod does not become ready, the two processes operate with no time limit. | The effects T1 to T4 continue until a person corrects the release or goes back. |
+| T6 | The new process does its own tests of the network plugin. It does not have the results of the old process. | While a network policy of a different owner permits warren to connect to the test pod, the new process gets no proof. T5 then applies. Refer to specification 07, section 5.2.9. |
 
 - The time of the two processes is the start of the new pod, the test of the network plugin, and the stop of the old pod. It is some minutes at most when the new pod becomes ready.
 - At the end of a rollout, the old pod closes all its WebSockets with the code 1012 ("Stop of the pod"). The clients connect again to the new pod.
@@ -465,7 +466,7 @@ kubectl -n <release namespace> port-forward deploy/<release> 9090:9090
 curl -i http://127.0.0.1:9090/readyz
 ```
 
-- The file gives the two commands with the names of the release. The reply has the status 200, or the status 503 with the cause.
+- The file gives the two commands with the names of the release. The reply has the status 200, or the status 503 with the cause. With the status 200, a line after `ok` gives a problem of the test of the network plugin (`isolation.md`, section 4.4).
 - These commands operate also with the network policy of section 4.7, because the connection does not come from a different pod.
 - A command in the container is not possible: the image has no shell. The Service has no port 9090.
 - The file also gives the command for the log: `kubectl -n <release namespace> logs deploy/<release>`.
@@ -921,7 +922,7 @@ New document `docs/install.md`. It refers to the checklist of `threat-model.md`,
 | Signatures | The commands below. The values of each release are in the text of its GitHub release. |
 | Installation | The key Secret (section 4.5), the two `openWebUI` selectors (section 4.7), and the `helm install` command with the chart reference of section 3. The readiness commands of section 4.8. |
 | Connection in Open WebUI | The URL, the key, the authentication type `bearer`, and the step that gives the connection the type `orchestrator` (section 4.8). |
-| Upgrade | `helm upgrade` with the complete values file and with `--wait` and `--timeout`. The option `--rollback-on-failure`. The effects of two processes in a rollout (section 4.6, T1 to T5). The log of warren after each change of the policy file (section 4.4). |
+| Upgrade | `helm upgrade` with the complete values file and with `--wait` and `--timeout`. The option `--rollback-on-failure`. The effects of two processes in a rollout (section 4.6, T1 to T6). The log of warren after each change of the policy file (section 4.4). |
 | Return to a previous version | Refer to "Return to a previous version" below the table. |
 | Removal | The four steps of section 4.3, the objects that stay, and the results of a subsequent installation. |
 | Reference | The flag `--version`, and the metric `warren_build_info` (section 5). |

@@ -250,6 +250,7 @@ A class name with no RuntimeClass object, and a class whose handler a node does 
 
 - A user of the class gets the status 503 with `Retry-After: 5`, or the close code 1013 (section 4.3). The clients try again.
 - The body of `/readyz` has one line for the class, with the name of the class (section 4.4). If a different class has the proof, `/readyz` has the status 200. Thus use the metric `warren_network_test_proven` for an alert: it has the value 0 for the class.
+- If the class had the proof before the fault, it keeps the proof, and that metric keeps the value 1. The line of `/readyz` and the second metric of section 4.4 then show the fault.
 - The log has the warning `warren cannot test if the cluster applies network policies`, with the field `runtime_class` (section 4.2).
 - When the test pod has a node and its node did not make the pod sandbox, the problem text names the node. It gives the command for the cause: `kubectl -n <sandbox namespace> get events --field-selector reason=FailedCreatePodSandBox`. Warren does not read the events of Kubernetes.
 - After each test in sequence whose test pod did not start, the retry wait becomes 2 times longer: 1, 2, 4, 8, and then 15 minutes. Thus from the fifth such test in sequence, the cluster gets a maximum of one test pod in each 15 minutes for that class.
@@ -276,7 +277,7 @@ Rules for the cluster check with Kata:
 | N1 | The administrator of the cluster with Kata does the checks of the cluster mode and the inspections. The person who makes the record can be the same person. |
 | N2 | The first run comes before [feature-parity.md](feature-parity.md) and this document call the Kata configuration "tested". |
 | N3 | Do the checks and the inspections again after each change of one of four items on the cluster. The items are the Kata release, the configuration of the runtime for sandboxes, the network plugin with its configuration, and the minor version of Kubernetes. |
-| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go`). |
+| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go` and `internal/kube/permit.go`). |
 | N5 | A release of warren does not wait for these checks. The release gate uses only the workflows of the CI. |
 | N6 | The record gives the commit of warren and the date. Thus a reader can see which version has the proof. |
 
@@ -424,7 +425,30 @@ If it finds one, it starts no new sandbox and writes an error to its log.
 A sandbox that operates continues. A restart operation then gets an error and does not stop the pod.
 To accept such a policy, give its name in the flag `--accepted-network-policies`.
 
-Warren cannot see policies that are not NetworkPolicy objects of the namespace, for example the cluster-wide policies of a network plugin.
+An accepted policy must also not permit warren to connect to the test pod of section 4. If it does, the test of the network plugin has no result:
+
+- Warren cannot find a network plugin that stopped.
+- After a new start of warren, no class has the proof. Thus no sandbox can be used until you correct the policy.
+
+An example is a policy that selects all pods and has an ingress rule with no `from`. To correct such a policy, use one of these two methods:
+
+- Exclude the test pod from the `podSelector` of the policy. The test pod has the label `warren.coderpunch.io/canary`, and no sandbox has that label.
+- Change the ingress rules of the policy. The `from` of each rule must not include warren.
+
+This `podSelector` excludes the test pod. The policy continues to apply to the other pods of the namespace:
+
+```yaml
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: warren.coderpunch.io/canary, operator: DoesNotExist}
+```
+
+- Keep the `matchLabels` and the other `matchExpressions` of the policy.
+- A program of the platform can write its policy again and remove your change. In that case, change the configuration of that program, or exclude the sandbox namespace from it.
+- The item does not replace the flag. The policy still has a rule, thus warren must also accept it.
+
+Warren sees only the NetworkPolicy objects of the API group `networking.k8s.io` in the sandbox namespace. It cannot see a policy of a different type, for example a cluster-wide policy of the network plugin.
 
 ## 4. Test of the network plugin
 
@@ -434,7 +458,7 @@ Warren thus makes a test for each runtime class in use (section 4.1), at its sta
 
 1. Warren starts one small pod of the class in the sandbox namespace, with a network policy as a sandbox has it.
 2. Warren connects to the pod. The connection must be successful. This shows that the namespace and the pod labels in the configuration of warren are correct.
-3. Warren deletes the policy of the pod. Only the policy of the namespace applies now.
+3. Warren deletes the policy of the pod. Only the policy of the namespace applies now, and each policy of a different owner that selects the pod (section 3.6).
 4. Warren connects again, 3 times or more. The connection must fail 3 times, one after the other. One failure is not sufficient: a connection can fail one time for a different cause.
 5. Warren makes the policy again and connects again. The connection must be successful. This shows that the network policy was the cause of the failures in step 4. A pod that went away, or a fault of warren, was not the cause.
 6. Warren deletes the pod.
@@ -447,10 +471,24 @@ Warren keeps one result for each class. A class has the proof when its last test
 | Result | What warren does |
 |---|---|
 | Step 2 fails | The result of the previous test of the class stays, and warren writes an error to its log. With no previous test, the class has no proof. The log names the flags `--warren-namespace` and `--warren-pod-labels`. |
-| A connection in step 4 is still successful after 20 seconds | The cluster does not apply network policies to a pod of this class. The class has no proof. Warren writes an error to its log. The next test of each other class that has the proof is due immediately. That class keeps its proof until its own test ends. |
+| A connection in step 4 is still successful after 20 seconds, and no network policy of the sandbox namespace can permit warren | The cluster does not apply network policies to a pod of this class. The class has no proof. Warren writes an error to its log. The next test of each other class that has the proof is due immediately. That class keeps its proof until its own test ends. |
+| A connection in step 4 is still successful after 20 seconds, and a network policy of the sandbox namespace can permit warren | The test has no result, because that policy can be the cause on a correct cluster. The result of the previous test of the class stays. With no previous test, the class has no proof. The log and the line of the class in `/readyz` give the names of the policies. Section 3.6 tells how to correct them. |
 | Step 5 fails, or the test is not possible | The result of the previous test of the class stays. With no previous test, the class has no proof. |
 
 Thus a network plugin that stopped takes the proof from each class after one test for each class, and not after one hour.
+
+A network policy can permit warren when these three conditions are true:
+
+1. The `podSelector` of the policy selects the test pod.
+2. An ingress rule of the policy includes the TCP port of the test pod.
+3. The `from` of that rule is empty, or it can include warren.
+
+Warren examines each NetworkPolicy object of the sandbox namespace, in its state before step 3 and in its state after step 4:
+
+- The name and the owner of a policy are not important. A policy that warren accepts also counts.
+- Warren does not have all data for the three conditions. A policy that warren cannot exclude counts as a policy that can permit warren (section 4.5).
+- Exception: the last test that showed the proof of the class had the same policy with the same rules. The cluster refused warren in that test. Thus the policy does not permit warren, and it does not hide a network plugin that stopped.
+- Warren keeps the data for this exception in its memory. It has no such data after a new start.
 
 The test is not possible in these conditions, for example:
 
@@ -458,10 +496,12 @@ The test is not possible in these conditions, for example:
 - The test pod does not become ready in 4 minutes.
 - The test pod stops before it is ready, or it goes away before the end of the test.
 - The policy of the namespace (section 3.1) is absent, or it changes before the end of step 4. Only that policy refuses the connections of step 4.
+- The connections of step 4 are successful, and the policy of the test pod still exists after its delete, because it has a finalizer.
+- The connections of step 4 are successful, and warren cannot list the network policies of the namespace.
 
 A second warren process can do its tests at the same time, for example during a rollout. Warren thus removes a test pod of a different test only when it stopped or when it is older than 7 minutes.
 
-Each log record of the test has the field `runtime_class`. The value is empty for the class "no value" (section 4.1). When the test shows the proof of a class that had no proof, warren writes the record `the cluster applies network policies`.
+Each log record of the test has the field `runtime_class`. The value is empty for the class "no value" (section 4.1). Warren writes the record `the cluster applies network policies` when a test shows the proof, and one of these two conditions is true: the class had no proof, or the previous test of the class had no result.
 
 The flag `--skip-network-policy-test` turns the test off. Warren then makes no test pod, and each class has the proof at once. Do not use the flag on a cluster with users.
 
@@ -473,9 +513,10 @@ The list of the classes in use has these values:
 - The class of the user templates, when the user templates are on (`templates.enabled`): the value after the merge of `defaults` and `templates.base`. It is in the list also when no user template exists. Warren reads `templates.enabled` only at its start.
 - The runtime class of each pod of warren in the pod cache, also a pod of a previous version of warren. A pod keeps its class when its policy gets a different class (section 2.3.4).
 
-The class "no value" is in the list when a policy, the base policy of the user templates, or a pod has no runtime class. It is then the first class, and the names follow in sorted order. When each policy and each pod has a runtime class, the list has no class "no value", and `/readyz` and the metric have no line or series for it. A name that is not a valid name of a Kubernetes object is not in the list.
+The class "no value" is in the list when a policy, the base policy of the user templates, or a pod has no runtime class. It is then the first class, and the names follow in sorted order. When each policy and each pod has a runtime class, the list has no class "no value", and `/readyz` and the metrics have no line or series for it. A name that is not a valid name of a Kubernetes object is not in the list.
 A new class in a changed policy file gets its first test a maximum of 30 seconds after warren reads the file. A test of a different class that is in progress ends first.
-Warren keeps the result of a class while the class is in the list. Warren compares the list with its records at each run of the reaper (each 30 seconds) and before each selection of a test. When a class is not in the list at such a time, warren removes its result. A class that comes back after that has no proof. A class that goes out of the list and comes back between two such times keeps its result. The readiness report and the metric always use the current list.
+Warren keeps the result of a class while the class is in the list. Warren compares the list with its records at each run of the reaper (each 30 seconds) and before each selection of a test. When a class is not in the list at such a time, warren removes its result. A class that comes back after that has no proof. A class that goes out of the list and comes back between two such times keeps its result. The readiness report and the metrics always use the current list.
+While a network policy of a different owner permits warren (section 3.6), the tests have no result. A new class, and a class that comes back, then get no proof, and their sandboxes do not start.
 
 The test pod:
 
@@ -500,24 +541,25 @@ Each class has the time of its next test:
 | Event | Time of the next test |
 |---|---|
 | The class comes into the list. | The time when warren adds the class to its records (section 4.1): a maximum of 30 seconds after the class comes into the list |
-| A test of the class ends, and the class then has the proof. | One hour after the end of the test |
+| A test of the class ends, and the class then has the proof. | One hour after the end of the test. Exception: 15 minutes after a test in which a network policy possibly permitted the connections of step 4 |
 | A test of the class ends, and the class then has no proof. | The end of the test plus the retry wait |
 | A test of a different class shows that the cluster does not apply network policies, and the class has the proof. | Immediately |
 
+- The exception of 15 minutes applies because the network plugin possibly stopped. After you correct the network policy, the next test comes after a maximum of 15 minutes.
 - The retry wait is one minute.
 - Exception: the test pod did not start. This means that Kubernetes refused the test pod with the status 403 or 422, that the test pod did not become ready in 4 minutes, or that it stopped before it was ready.
 - After each such test in sequence, the retry wait becomes 2 times longer: 1, 2, 4, 8, and then 15 minutes. A test with a different result sets the retry wait to one minute again.
 - Warren first does the test of the class whose test is due for the longest time. For two equal times, the order of section 4.1 applies.
 - A new class is due at the time when warren adds it to its records. A class whose test failed comes before the new class only when its retry time is before that time. Thus each class whose test pod cannot start adds a maximum of one test time to the first test of each other class.
 - One test takes a maximum of 7 minutes. A test with a result usually takes less than one minute.
-- A new start of warren (`kubectl rollout restart`) does the test of each class immediately.
+- A new start of warren (`kubectl rollout restart`) does the test of each class immediately. The new process does not have the results of the old process. Thus read `/readyz` before a new start (section 4.4).
 
-When a test is not possible, warren writes the warning `warren cannot test if the cluster applies network policies` for the class only in two conditions:
+When a test is not possible, or when a network policy possibly permitted the connections of step 4, warren writes the warning `warren cannot test if the cluster applies network policies`. It writes the warning for the class only in two conditions:
 
 - The problem text is different from the text of the last such warning of the class. A different name of the test pod is not a different text.
 - One hour passed since the last such warning of the class.
 
-The two error records, for step 2 and for step 4, come after each such test.
+The two error records come after each test with such a result: for step 2, and for the result "the cluster does not apply network policies".
 
 ### 4.3 The class that a request needs
 
@@ -534,7 +576,7 @@ A sandbox starts only when the class of its policy has the proof. A sandbox gets
 - If the policy of a request is not in the policy file, no class of a policy applies. Warren must then be ready (section 4.4): one class or more must have the proof. If warren is ready, the request gets the error of a policy that does not exist. A request to a sandbox whose pod operates still needs the class of that pod.
 - With no proof for the class, the reply is the reply of a warren that is not ready (section 4.4). An HTTP request gets the status 503 with the header `Retry-After: 5`. A WebSocket gets the close code 1013. The management API gives the status 503.
 
-### 4.4 Readiness, the readiness address, and the metric
+### 4.4 Readiness, the readiness address, and the metrics
 
 Warren is ready when these two conditions are true:
 
@@ -552,17 +594,29 @@ The readiness address (`GET /readyz` on the admin port):
 | Warren stops. | 503 | `warren stops` |
 | Condition 1 is not true. | 503 | The text of the first part of condition 1 that is not true |
 | No class has the proof. | 503 | One line for each class of the list |
-| One class or more has the proof. | 200 | The line `ok`, and then one line for each class that has no proof |
+| One class or more has the proof. | 200 | The line `ok`, and then one line for each class that has no proof, or whose last test had no result |
 
-The line of a class with no proof:
+The line of a class. The problem text is the cause for which the last test had no result:
 
-- The test showed that the cluster does not apply network policies: `the cluster does not apply network policies`.
-- No result: `the test of the network policies is not complete`. If the class has a problem text, the line continues with `: ` and that text.
+- The class has the proof, and its last test had no result: `the last test of the network policies had no result: ` and the problem text. The sandboxes of the class continue to operate.
+- The test showed that the cluster does not apply network policies: `the cluster does not apply network policies`. If a later test had no result, the line continues with `. The last test had no result: ` and the problem text.
+- No test of the class had a result: `the test of the network policies is not complete`. If the class has a problem text, the line continues with `: ` and that text.
 - For a named class, the line then has the text ` (runtime class <name>)`.
 
-The lines are in the order of section 4.1. With only the class "no value", the body has no name of a class.
+A class with the proof has no line when its last test had a result. The lines are in the order of section 4.1. With only the class "no value", the body has no name of a class.
 
-With one class or more that has the proof, `/readyz` has the status 200. Thus an alert for a class with no proof must use the metric `warren_network_test_proven{runtime_class}`. It has one series for each class of the list: the value 1 for a class with the proof, and 0 for a class with no proof. The label is empty for the class "no value". A class that went out of the list has no series.
+A line after `ok` is important before each new start and each upgrade of warren. The new process has no result of an earlier test. If the cause of the line stays, the new process gets no proof for that class. If no class gets the proof, the new process does not become ready. After the stop of the old process, no sandbox can then be used. Correct the cause first.
+
+With one class or more that has the proof, `/readyz` has the status 200. Thus an alert must use these two metrics:
+
+| Metric | Value | Alert |
+|---|---|---|
+| `warren_network_test_proven{runtime_class}` | 1 for a class with the proof, and 0 for a class with no proof. Each class of the list has a series. | The value is 0: no sandbox of the class can be used. |
+| `warren_network_test_last_result_timestamp_seconds{runtime_class}` | The time of the last test of the class that had a result, in seconds since 1970 (Unix time). A class with no such test since the start of warren has no series. | The time is older than 2 hours: the tests of the class have no result. The expression is `time() - warren_network_test_last_result_timestamp_seconds > 7200`. |
+
+- The label is empty for the class "no value". A class that went out of the list has no series.
+- With the flag `--skip-network-policy-test`, the first metric has the value 1 for each class, and the second metric has no series.
+- The second alert is necessary because a class keeps its proof while its tests have no result. The first metric then keeps the value 1.
 
 While warren is not ready, it continues to stop idle sandboxes and to repair the network policies of the sandboxes that operate.
 The management API of warren still stops and deletes sandboxes. A start and a restart are not possible.
@@ -582,6 +636,18 @@ But a request must get to warren first. If the readiness probe of the warren pod
 
 - It examines connections to a pod, not connections from a pod. A test of the connections from a pod needs a control step: the test pod must first get a connection to a destination in the cluster. That needs a rule that permits connections from the sandbox namespace, and such a rule makes the isolation weaker. Without the control step, a destination that does not answer gives the same result as a refused connection. Thus warren has no such test. The cluster check examines that direction (section 2.3.9).
 - It examines one node for each class, and only the first address of the test pod.
+- While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. A class with the proof keeps it for all that time. Correct the network policy (section 3.6).
+- Warren cannot exclude the network policies of the next list. They count as policies that can permit warren, also when they do not permit it:
+  - A `from` with a namespace label that warren does not know. Warren knows only the label `kubernetes.io/metadata.name` of its namespace, because it has no permission to read Namespace objects.
+  - A `from` with a pod label of warren that is not in the flag `--warren-pod-labels`.
+  - A rule with the name of a TCP port in place of its number. The test pod has no port with a name, but some network plugins then permit a port of a different pod, or all ports. The exception of section 4 does not apply to such a policy.
+  - A rule for the TCP port 15008 or 4143. On such a port, the proxy of a service mesh gets the connections for all ports of a pod. Examples are Istio in the ambient mode, and Linkerd.
+  - A rule with a network that has a form that warren cannot compare, for example `10.0.0.0/08`.
+- The exception of section 4 is correct only while the address of warren and the labels of its namespace stay the same. After a change, a policy that did not permit warren can permit it. The result is then "the cluster does not apply network policies". The field `error` of the log record gives the names of such policies.
+- Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times.
+- Warren cannot see two causes of a successful connection in step 4. The result is then "the cluster does not apply network policies" on a correct cluster, and the log record names the two causes:
+  - A policy of a different type permits warren, for example a cluster-wide policy of the network plugin.
+  - The pod of warren uses the network of the node of the test pod. Some network plugins permit each connection from the node of a pod.
 - Some network plugins apply a policy to a new pod some seconds after its start. In that time the pod has no isolation. Warren writes a warning if a connection in step 4 is successful 3 seconds or more after the delete of the policy. Warren waits 4 seconds between two attempts, thus it does not find a shorter delay. On the AWS VPC CNI, use the strict mode.
 
 ## 5. Checks at the start of warren
@@ -615,7 +681,7 @@ Without the variable, warren uses its host name. The host name is not the pod na
 - The pod sets a different host name.
 
 If warren cannot read its pod, it writes a warning and does not do these three checks.
-The test of the network plugin (section 4) then finds the first two conditions, and warren is not ready.
+The test of the network plugin (section 4) then finds the first two conditions, and warren is not ready. A network policy that permits warren (section 3.6) can hide these two conditions. Warren is then also not ready.
 
 Warren is not ready, and writes the cause to its log, in these conditions:
 
@@ -633,7 +699,7 @@ Warren is not ready, and writes the cause to its log, in these conditions:
 | `--ingress-cidrs` | None | More sources that can connect to a sandbox. Only for a warren that is not a pod, on a network where the pod addresses are reachable. |
 | `--egress-blocked-cidrs` | None | More networks that the `internet` mode does not permit. |
 | `--dns-namespace`, `--dns-pod-labels`, `--dns-ports`, `--dns-cidrs` | Refer to section 3.4 | The DNS service of the cluster. |
-| `--accepted-network-policies` | None | Names of policies of a different owner that you accept. |
+| `--accepted-network-policies` | None | Names of policies of a different owner that you accept. Section 3.6 tells what such a policy must not permit. |
 | `--allow-other-pods` | Off | Accept pods of a different owner in the sandbox namespace. |
 | `--skip-network-policy-test` | Off | Do not test the network plugin. |
 

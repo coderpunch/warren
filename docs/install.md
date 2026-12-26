@@ -158,10 +158,13 @@ curl -i http://127.0.0.1:9090/readyz
 ```
 
 - The reply has the status 200, or the status 503 with the cause ([isolation.md](isolation.md), sections 4 and 5).
+- With the status 200, the body has the line `ok`. Each line after it is a problem of the test of the network plugin ([isolation.md](isolation.md), section 4.4). Correct it before the next new start of warren.
 - The commands operate also with the network policy of warren, because the connection does not come from a different pod.
 - A command in the container is not possible, because the image has no shell.
 
-Runtime class: warren does the test of the network plugin one time for each runtime class in use, for example a Kata class (`runtimeClassName`, [policies.md](policies.md), section 4). A sandbox starts only when the class of its policy has the proof. Warren is ready when one class or more has the proof. The body of `/readyz` then has the line `ok`, and one line for each class that has no proof. The line of a named class has the name of the class. The line of the class of pods with no runtime class has no name. Thus the status 200 does not show that each class operates. For an alert, use the metric `warren_network_test_proven`: it has the value 0 for a class with no proof. The runtime class is a key of the policy file. The chart needs no other value for it, and its Role needs no rule for it. Refer to [isolation.md](isolation.md), sections 2.3 and 4.
+Runtime class: warren does the test of the network plugin one time for each runtime class in use, for example a Kata class (`runtimeClassName`, [policies.md](policies.md), section 4). A sandbox starts only when the class of its policy has the proof. Warren is ready when one class or more has the proof. The body of `/readyz` then has the line `ok`. It also has one line for each class that has no proof, or whose last test had no result. The line of a named class has the name of the class. The line of the class of pods with no runtime class has no name. Thus the status 200 does not show that each class operates. For an alert, use the two metrics of [isolation.md](isolation.md), section 4.4. `warren_network_test_proven` has the value 0 for a class with no proof. `warren_network_test_last_result_timestamp_seconds` is older than 2 hours for a class whose tests have no result. The runtime class is a key of the policy file. The chart needs no other value for it, and its Role needs no rule for it. Refer to [isolation.md](isolation.md), sections 2.3 and 4.
+
+Network policies of a platform: some platforms put a network policy into each namespace. If such a policy permits warren to connect to the pod of the test, the test has no result. After the installation, warren then does not become ready. The body of `/readyz` has the name of the policy. Refer to [isolation.md](isolation.md), section 3.6.
 
 This command shows the log of warren:
 
@@ -375,6 +378,7 @@ helm upgrade warren oci://ghcr.io/coderpunch/charts/warren --version <version> -
 - With `--wait`, Helm reports a rollout that does not complete in the time of `--timeout`.
 - The option `--rollback-on-failure` puts the previous revision back in that condition.
 - After each change of the policy file, read the log of warren (section 5.3).
+- Before each upgrade, read `/readyz` (section 3.4). A line after `ok` shows a test of the network plugin that has no result or no proof. If the cause stays, the new pod possibly does not become ready (section 6.1, T5).
 - A change of the policy key `templates.enabled` applies only after a new start of warren (section 5.3).
 
 For the chart of the repository, use the directory `deploy/helm/warren` and the image values of section 3.5 in place of the chart reference.
@@ -397,6 +401,7 @@ In a rollout, the old process and the new process operate at the same time. This
 | T3 | Each process makes the network policies of the sandboxes from its own flags. | If an upgrade changes a `network` value, the two processes write the policies in turn, each 30 seconds, until the old pod stops. The policies of the new values stay. |
 | T4 | A stop that the new process decides cannot close a connection of the old process directly. | A client of the old process gets the close code of the sandbox, or the code 1011. |
 | T5 | If the new pod does not become ready, the two processes operate with no time limit. | The effects T1 to T4 continue until you correct the release or go back. |
+| T6 | The new process does its own tests of the network plugin. It does not have the results of the old process. | While a network policy of a different owner permits warren to connect to the test pod, the new process gets no proof. T5 then applies. Correct that network policy ([isolation.md](isolation.md), section 3.6). The new process then gets the proof at its next test. |
 
 The time of the two processes has three parts: the start of the new pod, the test of the network plugin, and the stop of the old pod. It is some minutes at most when the new pod becomes ready.
 
@@ -489,7 +494,7 @@ The file `values.schema.json` of the chart gives the types. Helm refuses a value
 | `networkPolicy.enabled` | `true` | The network policy of warren. Section 5.1. |
 | `limits.idleTimeout`, `limits.maxLifetime`, `limits.startTimeout`, `limits.volumeDeleteDelay` | `null` | The flags `--idle-timeout`, `--max-lifetime`, `--start-timeout`, and `--volume-delete-delay`. Section 5.2. |
 | `limits.maxSandboxesPerUser`, `limits.maxSandboxes`, `limits.maxVolumesPerUser`, `limits.maxVolumes` | `null` | The flags `--max-sandboxes-per-user`, `--max-sandboxes`, `--max-volumes-per-user`, and `--max-volumes`. Section 5.2. |
-| `network.egressBlockedCIDRs`, `network.dnsCIDRs`, `network.acceptedNetworkPolicies` | `null` | Lists of text for the flags `--egress-blocked-cidrs`, `--dns-cidrs`, and `--accepted-network-policies` ([isolation.md](isolation.md), section 6). |
+| `network.egressBlockedCIDRs`, `network.dnsCIDRs`, `network.acceptedNetworkPolicies` | `null` | Lists of text for the flags `--egress-blocked-cidrs`, `--dns-cidrs`, and `--accepted-network-policies` ([isolation.md](isolation.md), section 6). An accepted network policy must not permit warren to connect to the pod of the test of the network plugin ([isolation.md](isolation.md), section 3.6). |
 | `network.dnsPorts` | `null` | A list of port numbers for the flag `--dns-ports`. |
 | `network.dnsNamespace` | `null` | The flag `--dns-namespace`. |
 | `network.dnsPodLabels` | `null` | A map of label names to label values for the flag `--dns-pod-labels`. |
