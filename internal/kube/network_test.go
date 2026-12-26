@@ -575,7 +575,7 @@ func TestPodFromAVersionWithNoNetworkPolicies(t *testing.T) {
 // sandbox, or with which a sandbox can connect to the cluster.
 func TestSelfCheck(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	net := NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}}
+	net := NetworkConfig{WarrenNamespace: "warren-system", WarrenPodName: "warren-1", WarrenPodLabels: map[string]string{"app": "warren"}}
 	if err := net.validate(testNamespace); err != nil {
 		t.Fatal(err)
 	}
@@ -590,7 +590,7 @@ func TestSelfCheck(t *testing.T) {
 		return fake.NewSimpleClientset(p)
 	}
 	ctx := context.Background()
-	if err := SelfCheck(ctx, pod(nil), "warren-1", net, "10.96.0.1", logger); err != nil {
+	if err := SelfCheck(ctx, pod(nil), net, "10.96.0.1", logger); err != nil {
 		t.Errorf("correct configuration: %v", err)
 	}
 	bad := map[string]struct {
@@ -604,7 +604,7 @@ func TestSelfCheck(t *testing.T) {
 		"service network with public addresses":          {pod(nil), "198.51.100.1"},
 	}
 	for name, c := range bad {
-		if err := SelfCheck(ctx, c.client, "warren-1", net, c.serviceHost, logger); err == nil {
+		if err := SelfCheck(ctx, c.client, net, c.serviceHost, logger); err == nil {
 			t.Errorf("%s: SelfCheck gave no error", name)
 		}
 	}
@@ -614,15 +614,30 @@ func TestSelfCheck(t *testing.T) {
 	if err := wide.validate(testNamespace); err != nil {
 		t.Fatal(err)
 	}
-	if err := SelfCheck(ctx, pod(func(p *corev1.Pod) { p.Status.PodIPs = []corev1.PodIP{{IP: "11.0.3.4"}} }), "warren-1", wide, "198.51.100.1", logger); err != nil {
+	if err := SelfCheck(ctx, pod(func(p *corev1.Pod) { p.Status.PodIPs = []corev1.PodIP{{IP: "11.0.3.4"}} }), wide, "198.51.100.1", logger); err != nil {
 		t.Errorf("public networks that the configuration blocks: %v", err)
 	}
 	// Warren cannot read its pod, or it is not a pod. This is not an error.
-	if err := SelfCheck(ctx, fake.NewSimpleClientset(), "warren-1", net, "10.96.0.1", logger); err != nil {
+	logs := &syncBuffer{}
+	logger = slog.New(slog.NewJSONHandler(logs, nil))
+	if err := SelfCheck(ctx, fake.NewSimpleClientset(), net, "10.96.0.1", logger); err != nil {
 		t.Errorf("pod that warren cannot read: %v", err)
 	}
-	if err := SelfCheck(ctx, fake.NewSimpleClientset(), "", net, "", logger); err != nil {
+	if got := logs.String(); !strings.Contains(got, "warren cannot read its own pod") || !strings.Contains(got, `"pod":"warren-1","error":"pods \"warren-1\" not found"`) {
+		t.Errorf("log for a pod that warren cannot read = %s, want the name and the error", got)
+	}
+	net.WarrenPodName = ""
+	client := fake.NewSimpleClientset()
+	if err := SelfCheck(ctx, client, net, "", logger); err != nil {
 		t.Errorf("warren that is not a pod: %v", err)
+	}
+	for _, a := range client.Actions() {
+		if a.GetResource().Resource == "pods" {
+			t.Errorf("a warren that is not a pod sent a request for its pod: %v", a)
+		}
+	}
+	if n := strings.Count(logs.String(), "warren cannot read its own pod"); n != 1 {
+		t.Errorf("%d warnings, want only the one for the pod that warren cannot read: %s", n, logs)
 	}
 }
 

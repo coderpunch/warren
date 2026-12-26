@@ -65,9 +65,6 @@ type testEnv struct {
 	// policyConflicts is the number of update requests for a network policy
 	// that the simulated API server refused with the status 409.
 	policyConflicts atomic.Int64
-	// team is the value of the label "team" of the namespace of warren on
-	// enforcingCluster. Warren does not know that label.
-	team atomic.Value
 }
 
 type fakeClock struct {

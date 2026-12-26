@@ -491,7 +491,7 @@ Warren examines each NetworkPolicy object of the sandbox namespace, in its state
 - The name and the owner of a policy are not important. A policy that warren accepts also counts.
 - Warren does not have all data for the three conditions. A policy that warren cannot exclude counts as a policy that can permit warren (section 4.5).
 - A policy that was in an earlier test with the proof also counts. The cluster refused warren in that test, but the policy can permit warren now, for example after a new label of the namespace of warren. Warren cannot know if this is the cause, or if the network plugin stopped.
-- In that case, the problem text tells you to examine the network plugin first, and the log record has the level ERROR. The condition is that the last test with the proof had each of the policies with the same rules, and that the address of warren did not change. The class of that test is not important. Warren keeps the data for this in its memory. It has no such data after a new start.
+- In that case, the problem text tells you to examine the network plugin first, and the log record has the level ERROR. The condition is that the last test with the proof had each of the policies with the same rules, and that the address and the labels of warren did not change. The class of that test is not important. Warren keeps the data for this in its memory. It has no such data after a new start.
 
 The test is not possible in these conditions, for example:
 
@@ -647,17 +647,19 @@ But a request must get to warren first. If the readiness probe of the warren pod
 - While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. Each class with the proof keeps it for all that time. If the network plugin stopped, the sandboxes thus continue with no isolation. If warren accepts the policy (`--accepted-network-policies`), new sandboxes also start, and they also have no isolation. Exclude the test pod from the policy (section 3.6).
 - Warren cannot exclude the network policies of the next list. They count as policies that can permit warren, also when they do not permit it:
   - A `from` with a namespace label that warren does not know. Warren knows only the label `kubernetes.io/metadata.name` of its namespace, because it has no permission to read Namespace objects.
-  - A `from` with a pod label of warren that is not in the flag `--warren-pod-labels`.
+  - A `from` with a pod label that is not in the flag `--warren-pod-labels`, while warren cannot read its own pod (section 5). The problem text then gives the error of that read. Warren reads its pod in each test, and it then knows each label of the pod.
   - A rule with the name of a TCP port in place of its number. The test pod has no port with a name, but some network plugins then permit a port of a different pod, or all ports.
   - A rule for the TCP port 15008 or 4143. On such a port, the proxy of a service mesh gets the connections for all ports of a pod. Examples are Istio in the ambient mode, and Linkerd.
   - A rule with a network that has a form that warren cannot compare, for example `10.0.0.0/08`.
+  - A `podSelector` or a `from` with a label that the network plugin adds itself. Some network plugins give such labels to each namespace or pod in their own memory, and the objects of the Kubernetes API do not have them. Examples are `projectcalico.org/name` (Calico) and `io.cilium.k8s.policy.cluster` (Cilium). In a rule for the namespace of warren, use the label `kubernetes.io/metadata.name`.
 - A policy that did not permit warren in an earlier test can permit it after one of three changes: a new label of the namespace of warren, a new label of the pod of warren, or a new address of warren. The network plugin can also apply a new policy only after a test. That test then has the proof, although the policy permits warren.
-- Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times. If such a policy permits warren, the result is "the cluster does not apply network policies".
+- Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times. The same applies to a label of the pod of warren that comes and goes away. If the policy, or a policy for the label, permits warren, the result is "the cluster does not apply network policies".
 - A fault of the network in step 4 can look like a refused connection. The fault must continue for a minimum of 8 seconds, because 3 connections with 4 seconds between them must fail. If the fault stops before the end of step 5, the test shows the proof, also on a cluster that does not apply network policies, and also while a network policy permits warren. The next test comes after one hour.
 - Warren cannot see some causes of a successful connection in step 4. The result is then "the cluster does not apply network policies" on a correct cluster, and the log record names these causes:
   - A policy of a different type permits warren, for example a cluster-wide policy of the network plugin.
   - The pod of warren uses the network of the node of the test pod. Some network plugins permit each connection from the node of a pod.
-  - The network plugin applies the delete of step 3 only after more than 20 seconds. An example is a program of the network plugin that starts again on the node at that time. The next test comes after one minute, and it then shows the proof.
+  - The network plugin applies the delete of step 3, or a changed label of the pod of warren, only after more than 20 seconds. An example is a program of the network plugin that starts again on the node at that time. Cilium 1.18 and later can need approximately 35 seconds for a changed label. The next test comes after one minute, and it then shows the proof.
+- A network plugin can ignore a label. An example is the pod label `pod-template-hash`, which Cilium ignores. If a policy permits only the pods that do not have such a label, it can permit warren, and warren does not see it. The result is then also "the cluster does not apply network policies".
 - Some network plugins apply a policy to a new pod some seconds after its start. In that time the pod has no isolation. Warren writes a warning if a connection in step 4 is successful 3 seconds or more after the delete of the policy. Warren waits 4 seconds between two attempts, thus it does not find a shorter delay. On the AWS VPC CNI, use the strict mode.
 
 ## 5. Checks at the start of warren
@@ -690,7 +692,7 @@ Without the variable, warren uses its host name. The host name is not the pod na
 - The pod name has more than 63 characters.
 - The pod sets a different host name.
 
-If warren cannot read its pod, it writes a warning and does not do these three checks.
+If warren cannot read its pod, it writes a warning and does not do these three checks. It then also does not know each label of its pod, thus a policy for a pod label can hide a network plugin that stopped (section 4.5).
 The test of the network plugin (section 4) then finds the first two conditions, and warren is not ready. A network policy that permits warren (section 3.6) can hide these two conditions. Warren is then also not ready.
 
 Warren is not ready, and writes the cause to its log, in these conditions:

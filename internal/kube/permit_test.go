@@ -33,6 +33,9 @@ const (
 	// allowRouter permits the pods of a namespace that has a label. Warren
 	// does not know that its own namespace does not have it.
 	allowRouter = `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchLabels: {team: network}}}]}]}`
+	// allowMonitoring permits the pods with a label that the pod of warren does
+	// not have.
+	allowMonitoring = `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {}, podSelector: {matchLabels: {app: prometheus}}}]}]}`
 	// allowOthers permits each connection to each pod of the namespace that is
 	// not the test pod.
 	allowOthers = `{podSelector: {matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, policyTypes: [Ingress], ingress: [{}]}`
@@ -230,9 +233,12 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 		text string
 		want bool
 	}
+	// Warren knows some labels of its pod, until a test gives it all labels.
+	ownPod := knownLabels{set: inCluster.WarrenPodLabels}
 	check := func(t *testing.T, network NetworkConfig, source string, form string, rows []row) {
 		t.Helper()
-		c := canaryConnection{network: network, port: terminalPort}
+		c := canaryConnection{network: network, port: terminalPort, pod: ownPod,
+			namespace: knownLabels{set: map[string]string{corev1.LabelMetadataName: network.WarrenNamespace}}}
 		if source != "" {
 			c.source = netip.MustParseAddr(source)
 		}
@@ -257,6 +263,12 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 			{`{podSelector: {matchLabels: {app: database}}, ingress: [{}]}`, false},
 			{`{podSelector: {matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, ingress: [{}]}`, false},
 			{`{podSelector: {matchExpressions: [{key: app, operator: Near}]}, ingress: [{}]}`, true},
+			// Only the network plugin knows these labels of the test pod.
+			{`{podSelector: {matchLabels: {projectcalico.org/orchestrator: k8s}}, ingress: [{}]}`, true},
+			{`{podSelector: {matchLabels: {pcns.kubernetes.io/metadata.name: warren-sandboxes}}, ingress: [{}]}`, true},
+			{`{podSelector: {matchLabels: {io.cilium.k8s.namespace.labels.team: x}}, ingress: [{}]}`, true},
+			{`{podSelector: {matchLabels: {projectcalico.org/orchestrator: k8s, app: database}}, ingress: [{}]}`, false},
+			{`{podSelector: {matchLabels: {projectcalico.org/orchestrator: k8s}, matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, ingress: [{}]}`, false},
 		})
 	})
 	t.Run("ports", func(t *testing.T) {
@@ -315,6 +327,26 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: app.kubernetes.io/name, operator: DoesNotExist}]}}`, false},
 			{`{namespaceSelector: {}, podSelector: {matchLabels: {app: prometheus}}}`, true},
 			{`{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}, podSelector: {matchLabels: {app.kubernetes.io/name: warren}}}`, false},
+		})
+		// Warren read its pod, thus it knows each label of it.
+		ownPod = knownLabels{set: map[string]string{"app.kubernetes.io/name": "warren", "pod-template-hash": "6f7d8c9b5"}, all: true}
+		check(t, inCluster, "10.1.2.3", peers, []row{
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {app.kubernetes.io/name: warren}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {app: prometheus}}}`, false},
+			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: app, operator: Exists}]}}`, false},
+			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: app, operator: DoesNotExist}]}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: app, operator: NotIn, values: [prometheus]}]}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: pod-template-hash, operator: Exists}]}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchExpressions: [{key: app, operator: Near}]}}`, true},
+			{`{namespaceSelector: {matchLabels: {team: network}}, podSelector: {matchLabels: {app: prometheus}}}`, false},
+			// Only the network plugin knows these labels.
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {projectcalico.org/serviceaccount: warren}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {pcns.team: network}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {pcsa.team: network}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {io.cilium.k8s.policy.cluster: default}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {io.kubernetes.pod.namespace: warren-system}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {internal.antrea.io/service-account: warren}}}`, true},
+			{`{namespaceSelector: {}, podSelector: {matchLabels: {projectcalico.org/serviceaccount: warren, app: prometheus}}}`, false},
 		})
 		// Warren is not a pod of the cluster.
 		check(t, outside, "10.1.2.3", peers, []row{
@@ -582,6 +614,48 @@ func TestPolicyOfTheTestPodWithAFinalizer(t *testing.T) {
 	}
 }
 
+// label gives an object of warren a label on the simulated cluster, also for its
+// network plugin. An empty value removes the label. The change is not a request,
+// thus failReads does not count it.
+func (e *testEnv) label(resource, namespace, name, key, value string) {
+	e.t.Helper()
+	gvr := corev1.SchemeGroupVersion.WithResource(resource)
+	obj, err := e.client.Tracker().Get(gvr, namespace, name)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	obj = obj.DeepCopyObject()
+	labels := obj.(metav1.Object).GetLabels()
+	if labels[key] = value; value == "" {
+		delete(labels, key)
+	}
+	if err := e.client.Tracker().Update(gvr, obj, namespace); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *testEnv) labelNamespace(key, value string) {
+	e.t.Helper()
+	e.label("namespaces", "", "warren-system", key, value)
+}
+
+func (e *testEnv) labelPod(key, value string) {
+	e.t.Helper()
+	e.label("pods", "warren-system", "warren-1", key, value)
+}
+
+// failReads makes the reads of an object with these numbers fail, or each read
+// if there is no number. The numbers start at 1 for the next read.
+func (e *testEnv) failReads(resource, name string, numbers ...int32) {
+	var n atomic.Int32
+	e.client.PrependReactor("get", resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.GetAction).GetName() != name || len(numbers) > 0 && !slices.Contains(numbers, n.Add(1)) {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewForbidden(corev1.Resource(resource), name, errors.New("no permission"))
+	})
+}
+
 // Many platforms put a policy into each namespace for their router. Warren
 // cannot exclude it, but the test with the proof shows that it does not permit
 // warren. Then the connections of a test are successful with the same policy.
@@ -603,7 +677,7 @@ func TestPolicyOfAnEarlierProof(t *testing.T) {
 		result int32
 	}{
 		"the network plugin stopped":                {func(_ *testEnv, stopped *atomic.Bool) { stopped.Store(true) }, enforcementAbsent},
-		"the namespace of warren has the new label": {func(e *testEnv, _ *atomic.Bool) { e.team.Store("network") }, enforcementProven},
+		"the namespace of warren has the new label": {func(e *testEnv, _ *atomic.Bool) { e.labelNamespace("team", "network") }, enforcementProven},
 	}
 	for name, c := range causes {
 		t.Run(name, func(t *testing.T) {
@@ -651,9 +725,162 @@ func TestPolicyOfAnEarlierProof(t *testing.T) {
 	}
 }
 
-// The text about an earlier proof is only for the same policies and for the
-// same address of warren. With a different policy, or with a different
-// address, the policy is the probable cause: the network plugin stops in each
+// A rule for a label that the pod of warren does not have does not hide a network
+// plugin that stopped: warren reads its own pod in each test. Many monitoring
+// systems have such a policy. When warren cannot read its pod, it cannot exclude
+// the policy, and the text tells why. The test needs the labels from two times,
+// thus this also applies when only one of the two reads fails.
+func TestPolicyForAPodLabelOfADifferentProgram(t *testing.T) {
+	ctx := context.Background()
+	const forbidden = `read the pod of warren: pods "warren-1" is forbidden: no permission`
+	cases := map[string]struct {
+		// before runs at the start, and last runs before the last test.
+		before, last func(e *testEnv)
+		// cause is empty if warren finds that the network plugin stopped.
+		cause string
+	}{
+		"warren reads its pod":     {},
+		"no permission":            {before: func(e *testEnv) { e.failReads("pods", "warren-1") }, cause: forbidden},
+		"the first read fails":     {last: func(e *testEnv) { e.failReads("pods", "warren-1", 1) }, cause: forbidden},
+		"the second read fails":    {last: func(e *testEnv) { e.failReads("pods", "warren-1", 2) }, cause: forbidden},
+		"no name of the pod":       {before: func(e *testEnv) { e.m.cfg.Network.WarrenPodName = "" }, cause: "the configuration does not have the name of the pod of warren"},
+		"a label of the pod stays": {last: func(e *testEnv) { e.labelPod("version", "2") }},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, stopped, logs := stoppablePlugin(t, nil)
+			if c.before != nil {
+				c.before(e)
+			}
+			e.writePolicy("monitoring", allowMonitoring)
+			e.m.examineEnforcement(ctx, "")
+			if got := e.m.enforcementOf(""); got != enforcementProven {
+				t.Fatalf("no proof on a cluster that applies network policies: %q", e.m.classProblem(""))
+			}
+			if c.last != nil {
+				c.last(e)
+			}
+			stopped.Store(true)
+			e.m.examineEnforcement(ctx, "")
+			got, problem := e.m.enforcementOf(""), e.m.classProblem("")
+			if c.cause == "" {
+				if got != enforcementAbsent || problem != "" || !strings.Contains(logs.String(), notApplied) {
+					t.Errorf("result = %d, problem %q: warren did not find that the network plugin stopped", got, problem)
+				}
+				return
+			}
+			if why := "Warren does not know all its labels, thus these names can include a policy that does not permit warren: " + c.cause; got != enforcementProven ||
+				!strings.Contains(problem, "(monitoring)") || !strings.HasSuffix(problem, why) {
+				t.Errorf("result = %d, problem %q, want the proof, the name of the policy, and the cause %q", got, problem, why)
+			}
+		})
+	}
+}
+
+// The labels of the pod of warren can change at each time. A policy for a new
+// label permits warren, and the network plugin is correct. The test has no
+// result, also when the label comes or goes away in step 2.
+func TestNewLabelOfThePodOfWarren(t *testing.T) {
+	ctx := context.Background()
+	add := func(e *testEnv) { e.labelPod("app", "prometheus") }
+	cases := map[string]struct {
+		// first runs before the last test, and during runs in its second step.
+		first, during func(e *testEnv)
+		// late is true if the network plugin does not apply the change in the
+		// last test.
+		late bool
+	}{
+		"before the test": {first: add},
+		"in step 2":       {during: add},
+		// The labels of the first read are old.
+		"in step 2, and the second read fails": {first: func(e *testEnv) { e.failReads("pods", "warren-1", 2) }, during: add},
+		"the label goes away in step 2":        {first: add, during: func(e *testEnv) { e.labelPod("app", "") }, late: true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var during func(e *testEnv)
+			e, stopped, logs := stoppablePlugin(t, func(e *testEnv, ownPolicy bool) {
+				if change := during; change != nil && !ownPolicy {
+					during = nil
+					change(e)
+				}
+			})
+			e.writePolicy("monitoring", allowMonitoring)
+			e.m.examineEnforcement(ctx, "")
+			if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || problem != "" {
+				t.Fatalf("no proof on a cluster that applies network policies: %q", problem)
+			}
+			if c.first != nil {
+				c.first(e)
+			}
+			stopped.Store(c.late)
+			during = c.during
+			e.m.examineEnforcement(ctx, "")
+			if during != nil {
+				t.Error("the change did not come in step 2")
+			}
+			if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(monitoring)") || !strings.Contains(problem, newPolicies) {
+				t.Errorf("result = %d, problem %q, want the proof, the name of the policy, and %q", got, problem, newPolicies)
+			}
+			if strings.Contains(logs.String(), notApplied) {
+				t.Error("warren told the administrator to install a network plugin")
+			}
+		})
+	}
+}
+
+// A network plugin can give labels of its own to a namespace and to a pod, and
+// the objects of the Kubernetes API do not have them. A policy for such a label
+// can select the test pod or permit warren, and warren cannot know it. The
+// network plugin of this cluster is correct, thus the test has no result.
+func TestPolicyForALabelOfTheNetworkPlugin(t *testing.T) {
+	ctx := context.Background()
+	for _, policy := range []string{
+		`podSelector: {}, ingress: [{from: [{namespaceSelector: {matchLabels: {projectcalico.org/name: warren-system}}}]}]`,
+		`podSelector: {}, ingress: [{from: [{namespaceSelector: {matchExpressions: [{key: projectcalico.org/name, operator: In, values: [monitoring, warren-system]}]}}]}]`,
+		`podSelector: {}, ingress: [{from: [{namespaceSelector: {}, podSelector: {matchLabels: {projectcalico.org/serviceaccount: warren}}}]}]`,
+		`podSelector: {matchLabels: {projectcalico.org/orchestrator: k8s}}, ingress: [{}]`,
+	} {
+		e, _, logs := stoppablePlugin(t, nil)
+		e.m.examineEnforcement(ctx, "")
+		if got := e.m.enforcementOf(""); got != enforcementProven {
+			t.Fatalf("no proof on a cluster that applies network policies: %q", e.m.classProblem(""))
+		}
+		e.writePolicy("platform", `{policyTypes: [Ingress], `+policy+`}`)
+		e.m.examineEnforcement(ctx, "")
+		if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(platform)") {
+			t.Errorf("%s: result = %d, problem %q, want the proof and the name of the policy", policy, got, problem)
+		}
+		if strings.Contains(logs.String(), notApplied) {
+			t.Errorf("%s: warren told the administrator to install a network plugin", policy)
+		}
+	}
+}
+
+// Warren is not a pod of the cluster, and only its address can permit it. It
+// needs no labels, thus the text says nothing about them.
+func TestPolicyForAWarrenOutsideTheCluster(t *testing.T) {
+	ctx := context.Background()
+	e, _, _ := stoppablePlugin(t, nil)
+	e.m.cfg.Network = NetworkConfig{IngressCIDRs: []string{"192.0.2.0/24"}}
+	e.m.canarySource = func(string) netip.Addr { return netip.MustParseAddr("192.0.2.7") }
+	e.client.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() != testNamespace {
+			t.Errorf("warren read a pod of the namespace %q", a.GetNamespace())
+		}
+		return false, nil, nil
+	})
+	e.m.setEnforcement(enforcementProven)
+	e.writePolicy("platform", allowAll)
+	e.m.examineEnforcement(ctx, "")
+	if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(platform)") || strings.Contains(problem, "Warren does not know") {
+		t.Errorf("result = %d, problem %q, want the proof, the name of the policy, and nothing about the labels", got, problem)
+	}
+}
+
+// The text about an earlier proof is only for the same policies, and for the
+// same address and the same labels of warren. With a different policy, address,
+// or label, the policy is the probable cause: the network plugin stops in each
 // of these tests, but warren cannot know it.
 func TestPoliciesOfTheLastProof(t *testing.T) {
 	ctx := context.Background()
@@ -689,6 +916,8 @@ func TestPoliciesOfTheLastProof(t *testing.T) {
 			e.deletePolicy("router")
 			e.writePolicy("router", allowRouter)
 		}, names: "router"},
+		"a new label of the pod of warren":        {change: func(e *testEnv) { e.labelPod("version", "2") }, names: "router"},
+		"a new label of that pod during the test": {during: func(e *testEnv) { e.labelPod("version", "2") }, names: "router"},
 		"a different address of warren": {change: func(e *testEnv) {
 			e.m.canarySource = func(string) netip.Addr { return netip.MustParseAddr("10.1.2.4") }
 		}, names: "router"},

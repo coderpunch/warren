@@ -33,6 +33,9 @@ type NetworkConfig struct {
 	// these pods can connect to a sandbox.
 	WarrenNamespace string
 	WarrenPodLabels map[string]string
+	// WarrenPodName is the name of the pod of this process. It is empty if
+	// warren is not a pod.
+	WarrenPodName string
 	// IngressCIDRs has more sources that can connect to a sandbox. Use it
 	// when warren is not a pod of the cluster.
 	IngressCIDRs []string
@@ -823,22 +826,24 @@ func podOwner(pod *corev1.Pod) metav1.OwnerReference {
 // sandbox. A wrong configuration here has a bad result with no message: no
 // request gets to a sandbox, or a sandbox can connect to the cluster.
 //
-// podName is the name of the pod of warren. If warren is not a pod, or if
-// warren cannot read its pod, the function examines what it can.
-func SelfCheck(ctx context.Context, client kubernetes.Interface, podName string, net NetworkConfig, serviceHost string, logger *slog.Logger) error {
+// If warren is not a pod, or if warren cannot read its pod, the function
+// examines what it can.
+func SelfCheck(ctx context.Context, client kubernetes.Interface, net NetworkConfig, serviceHost string, logger *slog.Logger) error {
 	hint := "Add the network to the blocked networks of the configuration (--egress-blocked-cidrs)."
 	if addr, err := netip.ParseAddr(serviceHost); err == nil && !net.Blocked(addr) {
 		return fmt.Errorf("the address %s of the Kubernetes API is not in a network that the internet mode refuses. "+
 			"A sandbox could connect to the services of the cluster. %s", addr, hint)
 	}
-	if net.WarrenNamespace == "" || podName == "" {
+	if net.WarrenNamespace == "" || net.WarrenPodName == "" {
 		return nil
 	}
-	pod, err := client.CoreV1().Pods(net.WarrenNamespace).Get(ctx, podName, metav1.GetOptions{})
+	pod, err := client.CoreV1().Pods(net.WarrenNamespace).Get(ctx, net.WarrenPodName, metav1.GetOptions{})
 	if err != nil {
 		logger.Warn("warren cannot read its own pod, thus it cannot examine its labels, its address, and its use of the node network. "+
+			"In the test of the network plugin, a network policy of a different owner for a pod label can then hide a network plugin that stopped (docs/isolation.md, section 4.5). "+
+			"Give the service account of warren the permission of docs/isolation.md, section 9. "+
 			"Set the variable WARREN_POD_NAME from the field metadata.name: the host name is not the pod name for a pod with hostNetwork. "+
-			"If no request gets to a sandbox, examine the pod labels in the configuration of warren.", "pod", podName, "error", err.Error())
+			"If no request gets to a sandbox, examine the pod labels in the configuration of warren.", "pod", net.WarrenPodName, "error", err.Error())
 		return nil
 	}
 	for key, value := range net.WarrenPodLabels {

@@ -8,7 +8,7 @@ The mechanisms are in [isolation.md](isolation.md), [policies.md](policies.md), 
 ```text
 browser --> Open WebUI --> warren --> sandbox pod (Open Terminal)
                              |
-                             +--> Kubernetes API (sandbox namespace only)
+                             +--> Kubernetes API (sandbox namespace, and its own pod)
 ```
 
 | Part | Trust |

@@ -64,7 +64,7 @@ Specifications 06 and 07 each use a part of the other one.
 | Egress control by domain name | Standard NetworkPolicy has no domain rules. |
 | Package installation at the start of a sandbox | It needs root privilege. It conflicts with the restricted Pod Security Standard. |
 | A setting of the administrator for more labels on the sandbox objects | Warren has no such setting. The plan value is not decided: `feature-parity.md`, section 19, open item O1. |
-| A warren process that is not a pod of the cluster | The flag `--kubeconfig` is in the code. No test and no other document supports this mode. The plan value is not decided: `feature-parity.md`, section 19, open item O2. |
+| A warren process that is not a pod of the cluster | The flag `--kubeconfig` is in the code. Only the tests of `cmd/warren` use it, and no other document supports this mode. The plan value is not decided: `feature-parity.md`, section 19, open item O2. |
 
 ## 3. Rules for all specifications
 

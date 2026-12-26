@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/coderpunch/warren/internal/api"
 	"github.com/coderpunch/warren/internal/auth"
+	"github.com/coderpunch/warren/internal/kube"
 	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/server"
@@ -226,11 +228,19 @@ func TestWatchKeysFindsAChangeBeforeItsStart(t *testing.T) {
 // downward API comes first, thus the checks of the warren pod find the pod.
 func TestPodName(t *testing.T) {
 	node := func() (string, error) { return "node-1", nil }
-	if got := ownPodName("warren-6f7d8c9b5-x2x4z", node); got != "warren-6f7d8c9b5-x2x4z" {
-		t.Errorf("pod name with the variable = %q, want the name of the variable", got)
-	}
-	if got := ownPodName("", node); got != "node-1" {
-		t.Errorf("pod name with no variable = %q, want the host name", got)
+	for _, c := range []struct {
+		config config
+		want   string
+	}{
+		{config{podName: "warren-6f7d8c9b5-x2x4z"}, "warren-6f7d8c9b5-x2x4z"},
+		{config{}, "node-1"},
+		// The host name of a warren outside the cluster is not a pod name.
+		{config{kubeconfig: "k"}, ""},
+		{config{podName: "warren-0", kubeconfig: "k"}, "warren-0"},
+	} {
+		if got, err := networkConfig(c.config, node); err != nil || got.WarrenPodName != c.want {
+			t.Errorf("pod name %q, kubeconfig %q: %q, %v, want %q", c.config.podName, c.config.kubeconfig, got.WarrenPodName, err, c.want)
+		}
 	}
 	t.Setenv("WARREN_POD_NAME", "warren-6f7d8c9b5-x2x4z")
 	if c, err := parseFlags(base); err != nil || c.podName != "warren-6f7d8c9b5-x2x4z" {
@@ -281,19 +291,18 @@ func TestConfirmClientHasNoRateLimit(t *testing.T) {
 	}
 }
 
-// The backend gets all its clients: kube.New returns an error if one is absent.
-// The start of warren does not need an answer of the Kubernetes API here.
-func TestKubeBackendHasAllClients(t *testing.T) {
-	srv := httptest.NewServer(nil)
-	srv.Close()
+// testBackend makes the Kubernetes backend with these flags, for an API server
+// at this address.
+func testBackend(t *testing.T, server string, args ...string) (*kube.Manager, error) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "kubeconfig")
 	kubeconfig := "apiVersion: v1\nkind: Config\ncurrent-context: c\n" +
-		"clusters: [{name: c, cluster: {server: \"" + srv.URL + "\"}}]\n" +
+		"clusters: [{name: c, cluster: {server: \"" + server + "\"}}]\n" +
 		"contexts: [{name: c, context: {cluster: c}}]\n"
 	if err := os.WriteFile(path, []byte(kubeconfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := parseFlags(append(append([]string{}, base...), "--kubeconfig", path, "--warren-namespace", "warren-system"))
+	c, err := parseFlags(slices.Concat(base, []string{"--kubeconfig", path}, args))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,9 +310,35 @@ func TestKubeBackendHasAllClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := &template.Source{File: policy.NewStore(set)}
-	if m, err := kubeBackend(c, source, slog.New(slog.DiscardHandler), metrics.New("test")); err != nil || m == nil {
+	return kubeBackend(c, &template.Source{File: policy.NewStore(set)}, slog.New(slog.DiscardHandler), metrics.New("test"))
+}
+
+// The backend gets all its clients: kube.New returns an error if one is absent.
+// The start of warren does not need an answer of the Kubernetes API here.
+func TestKubeBackendHasAllClients(t *testing.T) {
+	srv := httptest.NewServer(nil)
+	srv.Close()
+	if m, err := testBackend(t, srv.URL, "--warren-namespace", "warren-system"); err != nil || m == nil {
 		t.Errorf("kubeBackend: %v", err)
+	}
+}
+
+// Warren examines its own pod at its start: the pod with the name and the
+// namespace of the flags. This pod does not have the label of the flag
+// --warren-pod-labels, and warren refuses to start.
+func TestKubeBackendExaminesItsPod(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/namespaces/warren-system/pods/warren-0" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"Pod","apiVersion":"v1","metadata":{"name":"warren-0","namespace":"warren-system"}}`)
+	}))
+	defer srv.Close()
+	_, err := testBackend(t, srv.URL, "--warren-namespace", "warren-system", "--pod-name", "warren-0", "--warren-pod-labels", "app=x")
+	if want := "the pod of warren does not have the label app=x"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %v, want %q", err, want)
 	}
 }
 

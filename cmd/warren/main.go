@@ -290,34 +290,9 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 	if err != nil {
 		return nil, fmt.Errorf("client for Kubernetes: %w", err)
 	}
-	podLabels, err := parseLabels(c.warrenPodLabels)
+	network, err := networkConfig(c, os.Hostname)
 	if err != nil {
-		return nil, fmt.Errorf("--warren-pod-labels: %w", err)
-	}
-	dnsLabels, err := parseLabels(c.dnsPodLabels)
-	if err != nil {
-		return nil, fmt.Errorf("--dns-pod-labels: %w", err)
-	}
-	var dnsPorts []int32
-	for _, item := range splitList(c.dnsPorts) {
-		n, err := strconv.Atoi(item)
-		if err != nil || n < 1 || n > 65535 {
-			return nil, fmt.Errorf("--dns-ports: %q is not a port number", item)
-		}
-		dnsPorts = append(dnsPorts, int32(n))
-	}
-	network := kube.NetworkConfig{
-		WarrenNamespace:      c.warrenNamespace,
-		WarrenPodLabels:      podLabels,
-		IngressCIDRs:         splitList(c.ingressCIDRs),
-		DNSNamespace:         c.dnsNamespace,
-		DNSPodLabels:         dnsLabels,
-		DNSCIDRs:             splitList(c.dnsCIDRs),
-		DNSPorts:             dnsPorts,
-		BlockedCIDRs:         splitList(c.blockedCIDRs),
-		AcceptedPolicies:     splitList(c.acceptedNP),
-		AllowOtherPods:       c.allowOtherPods,
-		SkipEnforcementCheck: c.skipNetworkTest,
+		return nil, err
 	}
 	rules, templates := source.Rules()
 	warnMaxVolumes(logger, templates, c.maxVolumesTotal)
@@ -355,10 +330,6 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 		return nil, err
 	}
 	// Examine the pod of warren itself.
-	podName := c.podName
-	if c.kubeconfig == "" {
-		podName = ownPodName(c.podName, os.Hostname)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// The namespace of this pod, also when the flag has a different value.
@@ -376,13 +347,48 @@ func kubeBackend(c config, source *template.Source, logger *slog.Logger, m *metr
 		return nil, fmt.Errorf("the service account of warren has not all necessary permissions in the namespace %s. Absent: %s",
 			c.sandboxNamespace, strings.Join(missing, ", "))
 	}
-	if err := kube.SelfCheck(ctx, client, podName, network, os.Getenv("KUBERNETES_SERVICE_HOST"), logger); err != nil {
+	if err := kube.SelfCheck(ctx, client, network, os.Getenv("KUBERNETES_SERVICE_HOST"), logger); err != nil {
 		return nil, err
 	}
 	if c.skipNetworkTest {
 		logger.Warn("warren does not test if the cluster applies network policies. On a cluster that ignores them, the sandboxes have no network isolation.")
 	}
 	return manager, nil
+}
+
+// networkConfig makes the network settings of the backend. The function
+// hostname gives the host name of this process: refer to ownPodName.
+func networkConfig(c config, hostname func() (string, error)) (kube.NetworkConfig, error) {
+	podLabels, err := parseLabels(c.warrenPodLabels)
+	if err != nil {
+		return kube.NetworkConfig{}, fmt.Errorf("--warren-pod-labels: %w", err)
+	}
+	dnsLabels, err := parseLabels(c.dnsPodLabels)
+	if err != nil {
+		return kube.NetworkConfig{}, fmt.Errorf("--dns-pod-labels: %w", err)
+	}
+	var dnsPorts []int32
+	for _, item := range splitList(c.dnsPorts) {
+		n, err := strconv.Atoi(item)
+		if err != nil || n < 1 || n > 65535 {
+			return kube.NetworkConfig{}, fmt.Errorf("--dns-ports: %q is not a port number", item)
+		}
+		dnsPorts = append(dnsPorts, int32(n))
+	}
+	return kube.NetworkConfig{
+		WarrenNamespace:      c.warrenNamespace,
+		WarrenPodLabels:      podLabels,
+		WarrenPodName:        ownPodName(c, hostname),
+		IngressCIDRs:         splitList(c.ingressCIDRs),
+		DNSNamespace:         c.dnsNamespace,
+		DNSPodLabels:         dnsLabels,
+		DNSCIDRs:             splitList(c.dnsCIDRs),
+		DNSPorts:             dnsPorts,
+		BlockedCIDRs:         splitList(c.blockedCIDRs),
+		AcceptedPolicies:     splitList(c.acceptedNP),
+		AllowOtherPods:       c.allowOtherPods,
+		SkipEnforcementCheck: c.skipNetworkTest,
+	}, nil
 }
 
 // kubeClients makes the two clients for Kubernetes. The client confirm is only
@@ -414,10 +420,11 @@ func kubeClients(restConfig *rest.Config) (client, confirm kubernetes.Interface,
 // metadata.name. The host name of a pod is its name only in the usual
 // conditions. For a pod that uses the network of its node, it is the name of
 // the node. Kubernetes cuts it to 63 characters, and a pod can set a
-// different host name.
-func ownPodName(configured string, hostname func() (string, error)) string {
-	if configured != "" {
-		return configured
+// different host name. With a kubeconfig file, warren is possibly not a pod of
+// that cluster, thus the host name does not count.
+func ownPodName(c config, hostname func() (string, error)) string {
+	if c.podName != "" || c.kubeconfig != "" {
+		return c.podName
 	}
 	name, _ := hostname()
 	return name

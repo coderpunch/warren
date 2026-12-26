@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -457,7 +458,30 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 		}
 		return nil
 	}
+	// ofPlugin returns the labels of an object as the network plugin knows them.
+	// As Calico does, the plugin gives them a label of its own, which the object
+	// does not have.
+	ofPlugin := func(labels map[string]string, key, value string) map[string]string {
+		labels = maps.Clone(labels)
+		labels[key] = value
+		return labels
+	}
+	// warren returns the labels of the namespace and of the pod of warren, as
+	// the network plugin knows them.
+	warren := func() (namespace, pod map[string]string) {
+		ns, err := e.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("namespaces"), "", "warren-system")
+		if err != nil {
+			t.Fatal(err)
+		}
+		own, err := e.client.Tracker().Get(podsResource, "warren-system", "warren-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ofPlugin(ns.(*corev1.Namespace).Labels, "projectcalico.org/name", "warren-system"),
+			ofPlugin(own.(*corev1.Pod).Labels, "projectcalico.org/serviceaccount", "warren")
+	}
 	selecting := func(pod *corev1.Pod) (isolated, permitted, own bool) {
+		namespaceLabels, podLabels := warren()
 		obj, err := e.client.Tracker().List(policiesResource, networkingv1.SchemeGroupVersion.WithKind("NetworkPolicy"), testNamespace)
 		if err != nil {
 			t.Fatal(err)
@@ -466,11 +490,12 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 		for i := range list.Items {
 			np := &list.Items[i]
 			sel, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
-			if err != nil || !sel.Matches(k8slabels.Set(pod.Labels)) || !slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
+			if err != nil || !sel.Matches(k8slabels.Set(ofPlugin(pod.Labels, "projectcalico.org/orchestrator", "k8s"))) ||
+				!slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
 				continue
 			}
 			isolated = true
-			permitted = permitted || permitsWarren(np, e.team.Load().(string))
+			permitted = permitted || permitsWarren(np, namespaceLabels, podLabels)
 			own = own || np.Name == pod.Name
 		}
 		return isolated, permitted, own
@@ -489,8 +514,17 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 		}
 		return nil
 	}
-	e = newTestEnv(t, func(c *Config) { c.Dial, c.Port = dial, terminalPort })
-	e.team.Store("platform")
+	e = newTestEnv(t, func(c *Config) { c.Dial, c.Port, c.Network.WarrenPodName = dial, terminalPort, "warren-1" })
+	for _, own := range []runtime.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "warren-system",
+			Labels: map[string]string{corev1.LabelMetadataName: "warren-system", "team": "platform"}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "warren-1", Namespace: "warren-system",
+			Labels: map[string]string{"app.kubernetes.io/name": "warren", "pod-template-hash": "6f7d8c9b5"}}},
+	} {
+		if err := e.client.Tracker().Add(own); err != nil {
+			t.Fatal(err)
+		}
+	}
 	e.client.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		pod := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
 		if pod.Labels[LabelCanary] == "true" {
@@ -509,15 +543,13 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 // permitsWarren reports whether a network policy permits a connection of the
 // pod of warren to the port of a sandbox. It decides as the network plugin of
 // enforcingCluster, which knows all labels of that pod and of its namespace.
-// team is the value of the label "team" of that namespace. The pod has no
-// address on the simulated cluster, thus a network never permits it.
-func permitsWarren(np *networkingv1.NetworkPolicy, team string) bool {
+// The pod has no address on the simulated cluster, thus a network never
+// permits it. The name of a port permits nothing: the test pod has none.
+func permitsWarren(np *networkingv1.NetworkPolicy, namespace, pod map[string]string) bool {
 	matches := func(selector *metav1.LabelSelector, labels map[string]string) bool {
 		s, err := metav1.LabelSelectorAsSelector(selector)
 		return err == nil && s.Matches(k8slabels.Set(labels))
 	}
-	namespace := map[string]string{corev1.LabelMetadataName: "warren-system", "team": team}
-	pod := map[string]string{"app.kubernetes.io/name": "warren"}
 	for _, rule := range np.Spec.Ingress {
 		port, from := len(rule.Ports) == 0, len(rule.From) == 0
 		for _, p := range rule.Ports {
