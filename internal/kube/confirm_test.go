@@ -1192,6 +1192,7 @@ func TestLastKnownAddressThatADifferentSandboxGot(t *testing.T) {
 	alice, bob := userRef("alice"), userRef("bob")
 	name := o.start(o.m, alice, "10.0.0.1")
 	bobs := o.start(o.m, bob, "10.0.0.2")
+	old := o.m.pod(name).UID
 	o.begin()
 	e.remove(name)
 	e.setStatus(bobs, at("10.0.0.1", 1))
@@ -1210,7 +1211,7 @@ func TestLastKnownAddressThatADifferentSandboxGot(t *testing.T) {
 	o.end()
 	waitFor(t, "new pod in the cache", func() bool {
 		pod := o.m.pod(name)
-		return pod != nil && podReady(pod)
+		return pod != nil && pod.UID != old && podReady(pod)
 	})
 	o.wantLease(alice, "10.0.0.1", "after the outage")
 	o.wantLease(bob, "10.0.0.3", "after the outage")

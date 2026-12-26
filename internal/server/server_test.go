@@ -447,6 +447,16 @@ func (l *mapLease) notifiedTime() (at time.Time, called bool) {
 	return l.notifiedAt, l.calledNotified
 }
 
+// waitNotified waits for the call of Notified, and returns the time of the
+// first call of Notified or Release. The client can get the reply or the close
+// message before that call.
+func (l *mapLease) waitNotified(t *testing.T) time.Time {
+	t.Helper()
+	waitFor(t, "call of Notified", func() bool { _, called := l.notifiedTime(); return called })
+	at, _ := l.notifiedTime()
+	return at
+}
+
 func (m *mapBackend) Acquire(ctx context.Context, req backend.Request) (backend.Lease, error) {
 	m.mu.Lock()
 	m.calls = append(m.calls, req)
@@ -1372,9 +1382,7 @@ func TestWebSocketNoticeOnDone(t *testing.T) {
 		defer e.alice.mu.Unlock()
 		return len(e.alice.wsClosed) == 1 && e.alice.wsClosed[0] == websocket.CloseGoingAway
 	})
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the relay did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 }
 
@@ -1449,9 +1457,7 @@ func TestWebSocketDoneBeforeTheCloseOfTheSandbox(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the relay did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 }
 
@@ -1470,9 +1476,7 @@ func TestWebSocketBrokenSandboxConnection(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the relay did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 
 	conn = e.echoSocket(t, "/events")
@@ -1539,9 +1543,7 @@ func TestWebSocketHandshakeBreaksBeforeDone(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the handler did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 	text := metricsOf(m)
 	if !strings.Contains(text, `warren_proxy_errors_total{kind="stopped"} 1`) || strings.Contains(text, `kind="upstream"`) {
@@ -1582,9 +1584,7 @@ func TestWebSocketFirstMessageFailsBeforeDone(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the handler did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 	text := metricsOf(m)
 	if !strings.Contains(text, `warren_proxy_errors_total{kind="stopped"} 1`) || strings.Contains(text, `kind="upstream"`) {
@@ -1618,9 +1618,8 @@ func TestWebSocketFailedWriteToTheSandboxBeforeDone(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	at, called := l.notifiedTime()
-	if !called || at.Sub(start) > 500*time.Millisecond {
-		t.Errorf("Notified called = %v, %v after Done; want a call when Done closes", called, at.Sub(start))
+	if d := l.waitNotified(t).Sub(start); d > 500*time.Millisecond {
+		t.Errorf("Notified came %v after Done, want a call when Done closes", d)
 	}
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 }
@@ -1661,9 +1660,8 @@ func TestWebSocketHandshakeStopsOnDone(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	at, called := l.notifiedTime()
-	if !called || at.Sub(start) > 2*time.Second {
-		t.Errorf("Notified called = %v, %v after Done; want a call before the handshake limit", called, at.Sub(start))
+	if d := l.waitNotified(t).Sub(start); d > 2*time.Second {
+		t.Errorf("Notified came %v after Done, want a call before the handshake limit", d)
 	}
 	e.waitLog("audit record", `"detail":"sandbox stopped: `+stopText+`"`)
 	text := metricsOf(m)
@@ -1786,9 +1784,7 @@ func TestHTTPRequestGetsTheNotice(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "5" || msg["detail"] != stopText {
 		t.Errorf("reply = %d, Retry-After %q, %v; want 503, 5, and the text", resp.StatusCode, resp.Header.Get("Retry-After"), msg)
 	}
-	if _, called := l.notifiedTime(); !called {
-		t.Error("the request did not call Notified")
-	}
+	l.waitNotified(t)
 	e.waitLog("audit record", `"status":503`)
 	if !strings.Contains(e.logs.String(), `"detail":"sandbox stopped: `+stopText+`"`) {
 		t.Errorf("the access record has not the detail:\n%s", e.logs)
