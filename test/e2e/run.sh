@@ -16,7 +16,7 @@ PYTHON="${PYTHON:-python3}"
 # sure that the test uses the code of the recorded version, also if the tag
 # moves. The node gets the image with the tag only, because that is the
 # default of --sandbox-image. Renovate changes the tag and the digest together.
-TERMINAL_PINNED=ghcr.io/open-webui/open-terminal:0.18.1-openshift@sha256:998a9703f7676396a0da9ac2354046cb397ef611038443428e585f8907a3858e
+TERMINAL_PINNED=ghcr.io/open-webui/open-terminal:0.19.4-openshift@sha256:0e8e68594b17022b8ad6a785ee8974496ce66bcdef83d851a656e5fc86b7f7ba
 TERMINAL="${TERMINAL_PINNED%@*}"
 TERMINAL_DIGEST="${TERMINAL_PINNED#*@}"
 CHART=../../deploy/helm/warren

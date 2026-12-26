@@ -148,7 +148,7 @@ extra = f'''  - id: closed
   - id: alpine
     name: Image with a different layout
     scope: user
-    image: ghcr.io/open-webui/open-terminal:0.18.1-alpine
+    image: ghcr.io/open-webui/open-terminal:0.19.4-alpine
     command: ["/sbin/tini", "--", "/usr/local/bin/python3", "-I", "-u", "-m", "open_terminal"]
     storage: {{type: ephemeral}}
   - id: wrong-command
@@ -159,7 +159,7 @@ extra = f'''  - id: closed
   - id: slim
     name: Other image
     scope: user
-    image: ghcr.io/open-webui/open-terminal:0.18.1-slim
+    image: ghcr.io/open-webui/open-terminal:0.19.4-slim
     runAsUser: 1000
     storage: {{type: ephemeral}}
 '''
