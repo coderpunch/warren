@@ -1,7 +1,7 @@
 # Specification 07: sandboxes in Kata microVMs
 
 Status: approved. The owner asked for this specification on 2026-11-28. Open items O1 to O3, O6, O7, and O17 of section 9 record the answers and the decisions of 2026-11-28 and 2026-11-29. The owner approved the design on 2026-12-04, with the recommended option of each open item of section 9 of that date (O9 to O16, and O19 to O22). Open items O4, O5, O8, and O18 are facts that a run must give. Open items O23 to O26 were found on 2026-12-05 during the implementation. The owner decided them on 2026-12-08: option (b) for O23 and O24, and option (a) for O25 and O26. Open item O27 was found after the implementation. The owner decided it on 2026-12-25: option (b). The code uses these options.
-The work is implemented: the code and the unit tests of sections 6.1 and 7, the cluster checks of sections 6.2 and 6.4 in `test/cluster/`, the time of the check `runtimeclass` in the key `timeout-minutes` of `e2e.yml`, and the documents of section 8. The check `runtimeclass` of section 6.4 passed on 2026-12-25 in run 51797728508 of `e2e.yml` (acceptance item 3 of section 10). That run also gave the fact of O18. Kubernetes refused the pod whose RuntimeClass object does not exist. The pod whose handler is not on the node stayed in the phase `Pending`, with the event `FailedCreatePodSandBox`. No person and no workflow ran the cluster checks of section 6.2 on a cluster with Kata, and the inspections and the record of section 6.3 yet. `isolation.md`, section 2.3.9, has the record as an empty form. Thus acceptance items 2, 4, 6, 8, and 9 of section 10 need these runs.
+The work is implemented: the code and the unit tests of sections 6.1 and 7, the cluster checks of sections 6.2, 6.4, and 6.5 in `test/cluster/`, the time of the check `runtimeclass` in the key `timeout-minutes` of `e2e.yml`, and the documents of section 8. The check `runtimeclass` of section 6.4 passed on 2026-12-25 in run 51797728508 of `e2e.yml` (acceptance item 3 of section 10). That run also gave the fact of O18. Kubernetes refused the pod whose RuntimeClass object does not exist. The pod whose handler is not on the node stayed in the phase `Pending`, with the event `FailedCreatePodSandBox`. No person and no workflow ran the cluster checks of section 6.2 on a cluster with Kata, and the inspections and the record of section 6.3 yet. `isolation.md`, section 2.3.9, has the record as an empty form. Thus acceptance items 2, 4, 6, 8, and 9 of section 10 need these runs.
 
 The owner decided on 2026-11-29 that a specification describes the permanent design, and not a temporary one. Thus this document has no configuration that is only for a first test.
 
@@ -784,7 +784,7 @@ The kind cluster has no installation of Kata. Thus the cluster checks get a seco
 
 - The checks of this time cannot do this. They use `docker exec` for `kubectl`, the address of the kind node, node ports, and addresses that they add to the node. They use a fixed key and fixed namespace names.
 - This section builds on the layout of specification 02, section 7.3: the checks install warren with the chart. The work of specification 02 comes first.
-- The workflow `e2e.yml` of specification 01 does the checks of the kind mode each night, and before a release. This includes the check `runtimeclass`. Section 6.4 gives the time of that check.
+- The workflow `e2e.yml` of specification 01 does the checks of the kind mode each night, and before a release. This includes the checks `runtimeclass` and `faults`. Sections 6.4 and 6.5 give the times of these checks.
 - The checks of the cluster mode are manual. The CI has no cluster with Kata, and it gets no credential for a cluster of users.
 
 Rules for the manual checks. Refer to O20.
@@ -849,13 +849,14 @@ The check names and the default list:
 
 | Mode | Valid names | Default list |
 |---|---|---|
-| kind | Each name of this time, and `runtimeclass` and `kata` | The list of this time, and then `runtimeclass` |
+| kind | Each name of this time, and `runtimeclass`, `faults`, and `kata` | The list of this time, and then `runtimeclass` and `faults` |
 | cluster | `isolation`, `storage`, `lifecycle`, `templates`, and `kata` | `isolation`, `storage`, `lifecycle`, and then `kata` and `templates` when `RUNTIME_CLASS` has a value |
 
 - The names of this time are the names of specification 02, section 7.3, and `lifetime` (specification 04) and `templates` (specification 06). Those specifications come before this work.
 - `run.sh` refuses the name `kata` when `RUNTIME_CLASS` is empty.
 - In the kind mode, `run.sh` accepts the name `kata` when `RUNTIME_CLASS` has a value. The kind cluster of `setup.sh` has no Kata. Thus on that cluster the check gives `FAIL` lines, for example C2, and it is not a proof. The proof of section 10, item 2, comes only from the cluster mode.
 - In the cluster mode, it refuses the names `chart` and `runtimeclass`. These two checks make objects that are not in a namespace of the run.
+- In the cluster mode, it also refuses the name `faults`. That check changes the Role of warren and the firewall of the node.
 - In the cluster mode, it also refuses the name `lifetime`. That check examines no function that depends on the runtime.
 - The check `templates` is the program `templates.py` of specification 06, section 10.1. In the cluster mode, it shows R1 for the user templates (row C18 of section 6.2.5).
 - For that check, `run.sh` gives the value `templates.rbac=true` in the two modes, as specification 06 tells. In the cluster mode, the nodes pull the image of its `allowedImages` from the public registry.
@@ -1061,6 +1062,23 @@ The time of the check:
 - The check takes approximately 25 minutes when Kubernetes refuses the create request. These are the two wait times of part 1.
 - It takes a maximum of approximately 50 minutes when Kubernetes makes the pod. Part 2 then waits 2 times for the time of `--start-timeout`, which is 10 minutes with the base values (the default of the flag). Thus part 1 takes a maximum of approximately 25 minutes, and part 2 approximately 20 minutes more.
 - The time limit of the job of specification 01, section 7, must include this time (`timeout-minutes`). This work changed that value from 150 to 200 (section 7).
+
+### 6.5 The check `faults`
+
+`test/cluster/faults.py` is a check for the kind mode only. It examines warren while something around it is wrong. `run.sh` runs it as the last check of the default list, with the base values. It takes approximately 10 minutes. It needs no Kata and no runtime class.
+
+It is in this document because part 1 examines the result of O27. Parts 2 and 3 examine the rules of `isolation.md`, section 10, for an address that a different pod can get.
+
+| Part | Steps | Expected result |
+|---|---|---|
+| 1 | Alice has a sandbox. A network policy of a different owner selects all pods of the sandbox namespace and permits each source. Warren starts again. | The new process of warren is not ready. Its readiness page and its log give the name of the policy. The process with an earlier result continues, and alice uses her sandbox. A new sandbox does not start, because the configuration does not accept the policy. |
+| 1 | The policy gets the exception for the test pod (`isolation.md`, section 3.6). | The new process becomes ready, and alice has the same sandbox. |
+| 2 | The Role of warren loses `list` and `watch` for pods, and a reset ends the connections of warren to the API server. | Alice uses her sandbox that operates, and her open terminal operates. |
+| 2 | The pod of alice goes away, and a pod of a different namespace gets its address. Alice sends a read and a write, and opens a terminal. | The different pod gets no request, no key, and no text of alice. |
+| 2 | The Role gets its verbs again. | Alice gets a new sandbox with her files. |
+| 3 | The API server refuses the connections of warren for 40 seconds, and then gives no answer for 80 seconds. | Each request of alice gets the status 200, and none takes 5 seconds. Alice keeps the same sandbox. Her open terminal and a new terminal operate, in that time and after it. |
+
+Part 2 needs Calico: the annotation `cni.projectcalico.org/ipAddrs` gives a pod the address. `setup.sh` installs Calico.
 
 ## 7. Changes
 

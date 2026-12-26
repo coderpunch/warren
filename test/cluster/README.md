@@ -24,6 +24,7 @@ The checks of the cluster mode are manual. The CI has no cluster with Kata, and 
 | `isolation.py` | The network rules of a sandbox for each address family, the security settings of the pod, and the separation between two users. | kind, cluster |
 | `chart.py` | The Helm chart: the value `policies`, the network policy of warren, the version of the build, `helm upgrade` with and without a rollout, and `helm uninstall`. | kind |
 | `runtimeclass.py` | A runtime class whose test pod cannot start, and a sandbox whose pod cannot start (`docs/specs/07-kata-microvm.md`, section 6.4). It needs no Kata. | kind |
+| `faults.py` | Warren while something around it is wrong: a network policy of a different owner permits warren (`docs/isolation.md`, sections 3.6 and 4), the watch of the pods is broken while the address of a removed sandbox goes to a different pod, and the API server does not answer (`docs/isolation.md`, section 10). | kind |
 | `kata.py` | Sandboxes in Kata microVMs: the rows C1, C2, C4 to C6, C9 to C12, and C14 to C16 of `docs/specs/07-kata-microvm.md`, section 6.2.5. It needs `RUNTIME_CLASS`. | kind, cluster |
 
 `common.py` has the constants and the functions of the check programs. It reads the variables that `run.sh` gives (section 5.2). `run.sh` also uses it as a helper.
@@ -38,7 +39,7 @@ Kind mode:
 - kind 0.33 or later. The workflow `e2e.yml` uses the version of its variable `KIND_VERSION`.
 - Helm 4.0 or later. The CI uses the version of the variable `HELM_VERSION` in `.github/workflows/ci.yml` and in `.github/workflows/e2e.yml`.
 - Python 3.11 or later
-- The Python package `websockets`, for `isolation.py`, `lifecycle.py`, `lifetime.py`, `templates.py`, `chart.py`, and `runtimeclass.py`. The file `test/e2e/requirements.txt` gives the version and the hashes. Install it with `pip install --require-hashes -r test/e2e/requirements.txt`.
+- The Python package `websockets`, for `isolation.py`, `lifecycle.py`, `lifetime.py`, `templates.py`, `chart.py`, `runtimeclass.py`, and `faults.py`. The file `test/e2e/requirements.txt` gives the version and the hashes. Install it with `pip install --require-hashes -r test/e2e/requirements.txt`.
 - A network connection to `ghcr.io`, to `raw.githubusercontent.com`, and to the registry of the Calico images
 
 Cluster mode:
@@ -103,9 +104,10 @@ The script does these steps:
 | `templates` | `templates.rbac=true` |
 | `chart` | The file `values-chart.yaml` |
 | `runtimeclass` | None: the base values only |
+| `faults` | None: the base values only |
 | `kata` | None |
 
-With no argument, the script does seven checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`, `runtimeclass`.
+With no argument, the script does eight checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`, `runtimeclass`, `faults`.
 The Helm commands run on your computer. The `kubectl` commands run in the node container.
 
 To do only some checks, give their names:
@@ -118,6 +120,7 @@ The check `kata` is not in the default list. It needs `RUNTIME_CLASS` and a node
 
 The checks `isolation`, `storage`, and `lifecycle` together take approximately 40 minutes. Most of that time is a wait for the end of an idle time, a retention time, or the time of a reset schedule. The part of `storage` for the scheduled reset takes approximately 10 minutes. The checks `lifetime`, `templates`, and `chart` take some more minutes. The check `templates` takes approximately 15 minutes.
 The check `runtimeclass` takes approximately 25 minutes when Kubernetes refuses the pod of a RuntimeClass that does not exist. It takes a maximum of 50 minutes when Kubernetes makes such a pod: part 2 then waits two times for the time of `--start-timeout`.
+The check `faults` takes approximately 10 minutes.
 
 To use a warren image that Docker already has, give its name. The script then does not build an image:
 
@@ -191,6 +194,7 @@ test/cluster/run.sh
 
 - `run.sh` refuses the name `kata` when `RUNTIME_CLASS` is empty.
 - It refuses the names `chart` and `runtimeclass`. These two checks make objects that are not in a namespace of the run.
+- It refuses the name `faults`. That check changes the Role of warren and the firewall of the node.
 - It refuses the name `lifetime`. That check examines no function that depends on the runtime.
 - For the check `templates`, the nodes pull the image of its `allowedImages` from the public registry.
 
@@ -228,7 +232,7 @@ These rules give requirement R8 of `docs/specs/07-kata-microvm.md`: the checks c
 | N1 | The administrator of the cluster with Kata does the checks of the cluster mode and the inspections of section 8. The person who makes the record can be the same person. |
 | N2 | The first run comes before `feature-parity.md` and `isolation.md` call the Kata configuration "tested". |
 | N3 | Do the checks and the inspections again after each change of one of four items on the cluster. The items are the Kata release, the configuration of the runtime for sandboxes, the network plugin with its configuration, and the minor version of Kubernetes. |
-| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go`). |
+| N4 | Do the checks again for a release of warren that changes one of three parts. The parts are the pod of a sandbox (`buildPod`), the network policies (`internal/kube/network.go`), and the test of the network plugin (`internal/kube/canary.go` and `internal/kube/permit.go`). |
 | N5 | A release of warren does not wait for these checks. The release gate uses only the workflows of the CI. |
 | N6 | The record of section 8 gives the commit of warren and the date. Thus a reader can see which version has the proof. |
 
@@ -250,6 +254,7 @@ A program with `SKIP` and `INFO` lines and no `FAIL` line has the exit code 0. A
 | C12 and C16 of `kata.py` | Always | One `INFO` line with the measured result, and the `PASS` or `FAIL` line |
 | C4, C5, and C10 of `kata.py` | Always | One `INFO` line each: the owner of the file and the groups of the sandbox (C4), the time from the write to the stop of the pod (C5), and `overhead.podFixed` of the RuntimeClass object (C10) |
 | Part 1 of `runtimeclass.py` | Always | One `INFO` line for each of the classes `warren-check-absent` and `warren-check-no-handler` |
+| Part 2 of `faults.py` | Always | One `INFO` line: the time from the repair of the Role to the new sandbox |
 
 In `isolation.py`, each probe runs for each address of its destination. The name of a check gets the address family, for example `(IPv4)`, and not the address.
 
@@ -308,6 +313,7 @@ kind delete cluster --name warren-dev
 - At its end, `storage.py` adds the policy `scheduled` to the ConfigMap, and uses the user `dave`. The schedule of the policy is one date and time, 8 minutes after the start of that part. No other check uses that policy or that user.
 - `kata.py` adds the policies `kata-small` and `kata-memory` to the ConfigMap before the policy `tuned`. It uses the users `kata-a`, `kata-b`, `kata-m`, `kata-q`, `kata-s`, and `kata-user`. No other check uses them. It makes three pods and one ResourceQuota in the sandbox namespace, and deletes them.
 - `runtimeclass.py` makes the RuntimeClass objects `warren-check-no-handler` and `warren-check-runc`, and adds the policies `no-class`, `no-handler`, and `class-ok` to the ConfigMap. It uses the users `rc-ok`, `rc-no-class`, `rc-no-handler`, and `rc-new`. No other check uses them. At its end, it deletes the objects and removes the policies.
+- `faults.py` uses the users `alice` and `bob`. It makes the network policy `warren-check-allow` in the sandbox namespace, and the namespace `warren-check-outside` with one pod. It removes two verbs from the Role of warren, and it adds firewall rules on the node for the packets of warren to the API server. At the end of each part, it corrects all of this. If you stop the program in the middle of part 2 or part 3 with the signal `KILL`, a firewall rule can stay: then make the cluster again. The check is the last one of the default list.
 - `key.yaml` has the Secret `warren-key` with a fixed connection key, for the kind mode. `common.py` has the same key in the constant `KIND_KEY`.
 - `nodeport.yaml` has the Service `warren-test` with the node ports 30080 and 30090, for the kind mode. It is not a part of the chart.
 - After the check `chart`, the cluster has no release of warren. The next check installs warren again.

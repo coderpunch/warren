@@ -56,7 +56,8 @@ jobs:
     #   - specification 07 (check runtimeclass): 25 minutes when Kubernetes
     #     refuses the pod of a RuntimeClass that does not exist, a maximum of
     #     50 minutes when it makes the pod (specification 07, section 6.4)
-    # Total: approximately 130 minutes, and a maximum of 155 minutes. A
+    #   - specification 07 (check faults): 10 minutes
+    # Total: approximately 140 minutes, and a maximum of 165 minutes. A
     # specification that adds a cluster check or a case adds its time here.
     # If the total then comes near the limit, change the limit in the same
     # work (specification 01, section 7).

@@ -9,7 +9,7 @@
 #   cluster that exists, do the checks, and remove the namespaces.
 # Use: run.sh [check ...]
 #   kind mode:    isolation storage lifecycle lifetime templates chart
-#                 runtimeclass kata (default: all except kata)
+#                 runtimeclass faults kata (default: all except kata)
 #   cluster mode: isolation storage lifecycle templates kata (default:
 #                 isolation storage lifecycle, and then kata and templates
 #                 when RUNTIME_CLASS has a value)
@@ -17,8 +17,8 @@
 # already has.
 # Necessary programs: kind mode: docker, kind, Helm 4, python3. Cluster
 # mode: kubectl, Helm 4, python3, openssl. The checks isolation, lifecycle,
-# lifetime, templates, chart, and runtimeclass also need the Python package
-# "websockets".
+# lifetime, templates, chart, runtimeclass, and faults also need the
+# Python package "websockets".
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -36,7 +36,7 @@ export CHECK_MODE="$MODE"
 checks=("$@")
 if [ ${#checks[@]} -eq 0 ]; then
   if [ "$MODE" = kind ]; then
-    checks=(isolation storage lifecycle lifetime templates chart runtimeclass)
+    checks=(isolation storage lifecycle lifetime templates chart runtimeclass faults)
   else
     checks=(isolation storage lifecycle)
     [ -n "$RUNTIME_CLASS" ] && checks+=(kata templates)
@@ -44,10 +44,12 @@ if [ ${#checks[@]} -eq 0 ]; then
 fi
 for check in "${checks[@]}"; do
   case "$MODE:$check" in
-    kind:isolation|kind:storage|kind:lifecycle|kind:lifetime|kind:templates|kind:chart|kind:runtimeclass|kind:kata) ;;
+    kind:isolation|kind:storage|kind:lifecycle|kind:lifetime|kind:templates|kind:chart|kind:runtimeclass|kind:faults|kind:kata) ;;
     cluster:isolation|cluster:storage|cluster:lifecycle|cluster:templates|cluster:kata) ;;
     cluster:chart|cluster:runtimeclass)
       echo "the check $check makes objects that are not in a namespace of the run. It is only for the kind mode."; exit 2 ;;
+    cluster:faults)
+      echo "the check faults changes the Role of warren and the firewall of the node. It is only for the kind mode."; exit 2 ;;
     cluster:lifetime)
       echo "the check lifetime examines no function that depends on the runtime. It is only for the kind mode."; exit 2 ;;
     *) echo "unknown check: $check"; exit 2 ;;
@@ -273,6 +275,8 @@ for check in "${checks[@]}"; do
     chart) deploy "$check" -f values-chart.yaml ;;
     # The base values and no more values (section 6.4).
     runtimeclass) deploy "$check" ;;
+    # It is the last check: it stops the packets from warren to the API server.
+    faults) deploy "$check" ;;
     kata) deploy "$check" ;;
   esac
   # The first line tells "common.py record" which run made the file. The sign

@@ -590,6 +590,7 @@ The owner decided on 2026-11-28: the end-to-end test runs each night and on a ma
 - The job has the key `timeout-minutes: 200`. Without the key, a wait with no end holds a hosted runner for 6 hours (`docs.github.com`, "Actions limits").
 - The checks and the cases of this specification and of specification 02 take approximately one hour (specification 02, section 6.2). With the times of specifications 04, 05, and 06, a run takes approximately 105 minutes.
 - The check `runtimeclass` of specification 07 adds approximately 25 minutes, and a maximum of 50 minutes (specification 07, section 6.4). Thus a run takes approximately 130 minutes, and a maximum of 155 minutes.
+- The check `faults` adds approximately 10 minutes (specification 07, section 6.5). Thus a run takes approximately 140 minutes, and a maximum of 165 minutes.
 - The work of specification 06 changed the value from 120 to 150. The work of specification 07 changed it from 150 to 200. The comment of the key in `e2e.yml` gives the time of each specification.
 - A specification that adds a cluster check or a case gives the time that it adds. If the run then takes more than the limit permits, that work also changes `timeout-minutes`. Specification 05, section 6.3, specification 06, sections 10.1 and 10.2, and specification 07, section 6.4, give such times.
 - A run is green only when the two scripts end with the status 0. A `SKIP` line that section 5 permits does not make a run fail.
