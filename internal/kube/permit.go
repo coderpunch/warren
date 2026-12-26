@@ -108,12 +108,16 @@ func (c canaryConnection) comesFromBlock(block *networkingv1.IPBlock) bool {
 
 // portsInclude reports whether the ports of a rule can include a TCP port. A
 // rule with no port permits all ports. A port with no protocol is a TCP port.
+//
+// The test pod has no port with a name, but the name of a TCP port counts.
+// Some network plugins open the number that the name has in a different pod of
+// the policy, or all TCP ports.
 func portsInclude(ports []networkingv1.NetworkPolicyPort, port int32) bool {
 	return len(ports) == 0 || slices.ContainsFunc(ports, func(p networkingv1.NetworkPolicyPort) bool {
 		if p.Protocol != nil && *p.Protocol != corev1.ProtocolTCP {
 			return false
 		}
-		if p.Port == nil || namesTCPPort(p) {
+		if p.Port == nil || p.Port.Type == intstr.String {
 			return true
 		}
 		first, last := p.Port.IntVal, p.Port.IntVal
@@ -122,15 +126,6 @@ func portsInclude(ports []networkingv1.NetworkPolicyPort, port int32) bool {
 		}
 		return slices.ContainsFunc(append([]int32{port}, meshPorts...), func(n int32) bool { return first <= n && n <= last })
 	})
-}
-
-// namesTCPPort reports whether a port of a rule is the name of a TCP port. The
-// test pod has no named port, but such a rule can permit warren: some network
-// plugins open the number that the name has in a different pod of the policy,
-// or all TCP ports. What the rule permits can thus change with no change of
-// the policy.
-func namesTCPPort(p networkingv1.NetworkPolicyPort) bool {
-	return p.Port != nil && p.Port.Type == intstr.String && (p.Protocol == nil || *p.Protocol == corev1.ProtocolTCP)
 }
 
 // canMatch reports whether a selector can match an object of which warren
@@ -180,16 +175,20 @@ func sourceAddress(address string) netip.Addr {
 // maybePermittedError marks a test with no result because a network policy
 // possibly permitted the successful connections of step 2. The next test
 // comes earlier than after a different problem: refer to examineEnforcement.
-type maybePermittedError struct{ error }
+type maybePermittedError struct {
+	error
+	// refusedBefore is true when an earlier test with the proof had the same
+	// policies. The network plugin possibly stopped after that test.
+	refusedBefore bool
+}
 
 func (e maybePermittedError) Unwrap() error { return e.error }
 
 // permitSearch finds the network policies that possibly permitted the
 // connections of step 2 of one test.
 type permitSearch struct {
-	m     *Manager
-	class string
-	conn  canaryConnection
+	m    *Manager
+	conn canaryConnection
 	// own is the UID of the policy of the test pod, which step 2 deletes.
 	own types.UID
 	// before has the other policies that can permit warren, from the time
@@ -202,8 +201,8 @@ type permitSearch struct {
 // policy of the test pod. A policy that goes away or changes during step 2 is
 // thus also in the search: a network plugin applies a change some seconds
 // later, and the connections can be successful because of the old state.
-func (m *Manager) searchPermits(ctx context.Context, class, address string, pod *corev1.Pod, own types.UID) *permitSearch {
-	s := &permitSearch{m: m, class: class, own: own, conn: canaryConnection{
+func (m *Manager) searchPermits(ctx context.Context, address string, pod *corev1.Pod, own types.UID) *permitSearch {
+	s := &permitSearch{m: m, own: own, conn: canaryConnection{
 		network: m.cfg.Network, source: m.canarySource(address), port: int32(m.cfg.Port),
 	}}
 	list, err := s.list(ctx, pod)
@@ -230,87 +229,92 @@ func (s *permitSearch) list(ctx context.Context, pod *corev1.Pod) ([]networkingv
 func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
 	after, err := s.list(ctx, pod)
 	if err != nil {
-		return maybePermittedError{err}
+		return maybePermittedError{error: err}
 	}
 	for i := range after {
 		if np := &after[i]; np.UID == s.own {
-			return maybePermittedError{fmt.Errorf("the network policy %s of the test pod still exists after its delete request, because it has finalizers (%s). "+
+			return maybePermittedError{error: fmt.Errorf("the network policy %s of the test pod still exists after its delete request, because it has finalizers (%s). "+
 				"It permits warren, thus the test has no result. Examine the program that must remove the finalizers", np.Name, nameList(np.Finalizers))}
 		}
 	}
-	var names, harmless []string
+	const (
+		found  = "the sandbox namespace %s has network policies that can permit warren to connect to the test pod (%s), thus the test has no result. "
+		item   = "add the item {key: " + LabelCanary + ", operator: DoesNotExist} to the matchExpressions of the podSelector. "
+		causes = "Refer to docs/isolation.md, section 4.5, for the other causes"
+	)
+	var names, refused []string
 	for _, np := range slices.Concat(s.before, after) {
-		if s.harmless(&np) {
-			harmless = append(harmless, np.Name)
+		if s.refusedBefore(&np) {
+			refused = append(refused, np.Name)
 		} else {
 			names = append(names, np.Name)
 		}
 	}
 	switch {
 	case len(names) > 0:
-		return maybePermittedError{fmt.Errorf("the sandbox namespace %s has network policies that can permit warren to connect to the test pod (%s), thus the test has no result. "+
-			"Each of them must not select the test pod, or must not permit warren. "+
-			"To exclude the test pod, add the item {key: %s, operator: DoesNotExist} to the matchExpressions of the podSelector. "+
-			"If these policies do not permit warren, the cluster does not apply network policies", s.m.cfg.Namespace, nameList(names), LabelCanary)}
+		return maybePermittedError{error: fmt.Errorf(found+"Each of them must not select the test pod, or must not permit warren. "+
+			"To exclude the test pod, "+item+"If these policies do not permit warren, the cluster possibly does not apply network policies. "+causes,
+			s.m.cfg.Namespace, nameList(names))}
 	case s.beforeErr != nil:
 		// A policy that is gone now possibly permitted the connections.
-		return maybePermittedError{s.beforeErr}
-	case len(harmless) > 0:
-		return fmt.Errorf("%w. The sandbox namespace %s has network policies that can permit warren to connect to the test pod (%s). "+
-			"The last test with the proof had the same policies, and the cluster refused warren. "+
-			"Examine them only if a label of the namespace of warren or the address of warren changed after that test", errNotEnforced, s.m.cfg.Namespace, nameList(harmless))
+		return maybePermittedError{error: s.beforeErr}
+	case len(refused) > 0:
+		return maybePermittedError{refusedBefore: true, error: fmt.Errorf(found+"An earlier test with the proof had the same policies, and the cluster refused warren. "+
+			"Thus examine the network plugin first: the cluster possibly does not apply network policies. "+
+			"A different cause is, for example, a new label of the namespace of warren. "+
+			"To get a result, exclude the test pod from these policies: "+item+causes, s.m.cfg.Namespace, nameList(refused))}
 	}
 	return errNotEnforced
 }
 
-// harmless reports whether the last test with the proof shows that a policy
-// does not permit warren: refer to keepHarmless.
-func (s *permitSearch) harmless(np *networkingv1.NetworkPolicy) bool {
-	s.m.classMu.Lock()
-	defer s.m.classMu.Unlock()
-	rec := s.m.classes[s.class]
-	if rec == nil {
-		return false
-	}
-	generation, ok := rec.harmless[np.UID]
-	return ok && generation == np.Generation
+// proofPolicies has the network policies of the last test with the proof that
+// warren could not exclude, although the cluster refused warren in that test.
+type proofPolicies struct {
+	// source is the address from which warren connected.
+	source netip.Addr
+	// generations has the generation of each policy, by UID. The API server
+	// gives a policy a new generation with each change of its rules.
+	generations map[types.UID]int64
 }
 
-// keepHarmless records the policies that do not permit warren, although
-// warren could not exclude them. It runs after a test with the proof: a policy
-// that was in the namespace before step 2 did not permit the connections that
-// the cluster refused. A network plugin applies the changes in sequence. Thus
-// it applied that policy before the delete of the policy of the test pod.
+// refusedBefore reports whether the last test with the proof had the same
+// policy with the same rules, and warren had the same address in that test.
+func (s *permitSearch) refusedBefore(np *networkingv1.NetworkPolicy) bool {
+	s.m.classMu.Lock()
+	defer s.m.classMu.Unlock()
+	generation, ok := s.m.proof.generations[np.UID]
+	return ok && generation == np.Generation && s.m.proof.source == s.conn.source
+}
+
+// keepPolicies records the policies of a test with the proof that warren could
+// not exclude. If their list request failed, the record of the previous proof
+// stays. The record is for all runtime classes: what a policy permits does not
+// depend on the class.
 //
-// In a later test of the class, that policy does not count until its rules
-// change. The API server gives a policy a new generation with each change of
-// its rules. Thus the same generation also shows that the rules did not change
-// during step 2.
+// When the connections of a later test are successful with the same policies,
+// the network plugin possibly stopped. The record gives that test a different
+// text and a higher log level. But the test has no result, because the record
+// does not prove that the policies do not permit warren now:
 //
-// Without this record, such a policy would hide with no end a network plugin
-// that stopped. Many platforms put one into each namespace, for example for
-// their router or their metrics system.
+//   - The namespace or the pod of warren can get a label that warren does not
+//     know. A policy that permits this label then permits warren.
+//   - A network plugin does not always apply the changes in sequence. It can
+//     apply a new policy some time after the delete of the policy of the test
+//     pod, and thus after the test.
 //
-// A policy with the name of a TCP port is not in the record: refer to
-// namesTCPPort. If the list request failed, the record of the previous proof
-// stays.
-func (s *permitSearch) keepHarmless() {
+// A policy that permits warren must not stop the sandboxes of a correct
+// cluster (docs/specs/07-kata-microvm.md, section 5.2.9).
+func (s *permitSearch) keepPolicies() {
 	if s.beforeErr != nil {
 		return
 	}
-	harmless := map[types.UID]int64{}
+	generations := make(map[types.UID]int64, len(s.before))
 	for _, np := range s.before {
-		if !slices.ContainsFunc(np.Spec.Ingress, func(rule networkingv1.NetworkPolicyIngressRule) bool {
-			return slices.ContainsFunc(rule.Ports, namesTCPPort)
-		}) {
-			harmless[np.UID] = np.Generation
-		}
+		generations[np.UID] = np.Generation
 	}
 	s.m.classMu.Lock()
 	defer s.m.classMu.Unlock()
-	if rec := s.m.classes[s.class]; rec != nil {
-		rec.harmless = harmless
-	}
+	s.m.proof = proofPolicies{source: s.conn.source, generations: generations}
 }
 
 // nameList returns the names in sorted order with commas between them. It has

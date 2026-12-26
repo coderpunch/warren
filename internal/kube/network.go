@@ -498,7 +498,8 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 	m.otherPolicies.Store(int32(len(others)))
 	if len(others) > 0 {
 		m.cfg.Logger.Error("the sandbox namespace has network policies that warren did not make. They can permit connections that warren refuses. "+
-			"No new sandbox starts until they are gone, or until the configuration of warren accepts them (--accepted-network-policies).", "policies", others)
+			"No new sandbox starts until they are gone, or until the configuration of warren accepts them (--accepted-network-policies). "+
+			"An accepted policy must not permit warren to connect to the test pod of the network policies (docs/isolation.md, section 3.6).", "policies", others)
 	}
 
 	for _, pod := range pods {

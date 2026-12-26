@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"regexp"
@@ -21,7 +22,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -114,9 +114,6 @@ type classState struct {
 	// resultAt is the time of the last test with a result. It is zero before
 	// the first such test. A metric uses it.
 	resultAt time.Time
-	// harmless has the generation of each network policy that did not permit
-	// warren in the last test with the proof, by UID: refer to keepHarmless.
-	harmless map[types.UID]int64
 	// due is the time of the next test.
 	due time.Time
 	// misses is the number of tests in sequence in which the test pod did
@@ -739,7 +736,7 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 	if err != nil {
 		return err
 	}
-	permits := m.searchPermits(ctx, class, address, last, madePolicy.UID)
+	permits := m.searchPermits(ctx, address, last, madePolicy.UID)
 	if err := removePolicy(ctx); err != nil {
 		return fmt.Errorf("delete the network policy of the test pod: %w", err)
 	}
@@ -833,7 +830,7 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 			"If it is also slow for a new pod, a sandbox has no network isolation in its first seconds. Examine the configuration of the network plugin.",
 			"seconds", int(late.Seconds()), "runtime_class", class)
 	}
-	permits.keepHarmless()
+	permits.keepPolicies()
 	return nil
 }
 
@@ -935,8 +932,14 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 		m.cfg.Logger.Error("THE CLUSTER DOES NOT APPLY NETWORK POLICIES. A pod with no permission could connect to a pod in the sandbox namespace. "+
 			"Warren starts no sandbox. Warren cannot see two other causes: a policy that is not a NetworkPolicy object of the API group networking.k8s.io in the sandbox namespace "+
 			"(for example a cluster-wide policy of the network plugin), and a pod of warren that uses the network of the node of the test pod. Examine these causes first. "+
-			"Then install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "error", err.Error(), "runtime_class", class)
+			"Then install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "runtime_class", class)
 	case warn:
-		m.cfg.Logger.Warn("warren cannot test if the cluster applies network policies", "error", err.Error(), "runtime_class", class)
+		level := slog.LevelWarn
+		if permitted.refusedBefore {
+			// The network plugin possibly stopped. The sandboxes that operate
+			// then have no isolation, and they continue.
+			level = slog.LevelError
+		}
+		m.cfg.Logger.Log(ctx, level, "warren cannot test if the cluster applies network policies", "error", err.Error(), "runtime_class", class)
 	}
 }

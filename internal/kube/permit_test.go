@@ -33,10 +33,21 @@ const (
 	// allowRouter permits the pods of a namespace that has a label. Warren
 	// does not know that its own namespace does not have it.
 	allowRouter = `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchLabels: {team: network}}}]}]}`
+	// allowOthers permits each connection to each pod of the namespace that is
+	// not the test pod.
+	allowOthers = `{podSelector: {matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, policyTypes: [Ingress], ingress: [{}]}`
+
+	// kataPolicy adds a policy with the class kata-sandbox to oneClass.
+	kataPolicy = "  - {id: kata, name: Kata, scope: user, runtimeClassName: kata-sandbox}\n"
 
 	notApplied = "THE CLUSTER DOES NOT APPLY NETWORK POLICIES"
 	noTest     = "warren cannot test if the cluster applies network policies"
 	applied    = "the cluster applies network policies"
+
+	// The text of a test with no result has one of these two sentences.
+	// samePolicies is for the policies of the last test with the proof.
+	newPolicies  = "Each of them must not select the test pod, or must not permit warren"
+	samePolicies = "An earlier test with the proof had the same policies, and the cluster refused warren"
 )
 
 // policySpec reads the rules of a network policy.
@@ -106,18 +117,16 @@ func TestNetworkTestWithAPolicyThatPermitsWarren(t *testing.T) {
 	ctx := context.Background()
 	const name = "platform-allow"
 	corrections := map[string]func(e *testEnv){
-		"the policy is gone": func(e *testEnv) { e.deletePolicy(name) },
-		"the policy does not select the test pod": func(e *testEnv) {
-			e.writePolicy(name, `{podSelector: {matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, policyTypes: [Ingress], ingress: [{}]}`)
-		},
+		"the policy is gone":                      func(e *testEnv) { e.deletePolicy(name) },
+		"the policy does not select the test pod": func(e *testEnv) { e.writePolicy(name, allowOthers) },
 		"the policy permits a different namespace": func(e *testEnv) {
 			e.writePolicy(name, `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]}]}`)
 		},
 	}
 	const problem = "the sandbox namespace " + testNamespace + " has network policies that can permit warren to connect to the test pod (platform-allow), thus the test has no result. " +
-		"Each of them must not select the test pod, or must not permit warren. " +
-		"To exclude the test pod, add the item {key: warren.coderpunch.io/canary, operator: DoesNotExist} to the matchExpressions of the podSelector. " +
-		"If these policies do not permit warren, the cluster does not apply network policies"
+		newPolicies + ". To exclude the test pod, add the item {key: warren.coderpunch.io/canary, operator: DoesNotExist} to the matchExpressions of the podSelector. " +
+		"If these policies do not permit warren, the cluster possibly does not apply network policies. " +
+		"Refer to docs/isolation.md, section 4.5, for the other causes"
 	for correction, correct := range corrections {
 		for _, accepted := range []bool{true, false} {
 			for _, proof := range []bool{true, false} {
@@ -154,6 +163,11 @@ func TestNetworkTestWithAPolicyThatPermitsWarren(t *testing.T) {
 					if r := logRecords(t, logs, noTest); len(r) != 1 || r[0]["error"] != problem || r[0]["level"] != "WARN" {
 						t.Errorf("warnings = %v, want one with the name of the policy", r)
 					}
+					// The record that tells how to accept a policy also tells
+					// what an accepted policy must not permit.
+					if strings.Contains(logs.String(), "must not permit warren to connect to the test pod of the network policies (docs/isolation.md, section 3.6)") == accepted {
+						t.Errorf("accepted %v: log = %s", accepted, logs)
+					}
 
 					correct(e)
 					e.m.examineEnforcement(ctx, "")
@@ -184,7 +198,7 @@ func TestNotEnforcedWithAPolicyThatDoesNotPermitWarren(t *testing.T) {
 		"a different namespace":          `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]}]}`,
 		"a different port":               `{podSelector: {}, policyTypes: [Ingress], ingress: [{ports: [{protocol: TCP, port: 9090}]}]}`,
 		"a different pod":                `{podSelector: {matchLabels: {app: database}}, policyTypes: [Ingress], ingress: [{}]}`,
-		"the exception for the test pod": `{podSelector: {matchExpressions: [{key: warren.coderpunch.io/canary, operator: DoesNotExist}]}, policyTypes: [Ingress], ingress: [{}]}`,
+		"the exception for the test pod": allowOthers,
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, stopped, logs := stoppablePlugin(t, nil)
@@ -397,6 +411,9 @@ func TestSourceAddress(t *testing.T) {
 	if got := sourceAddress("not an address"); got.IsValid() {
 		t.Errorf("source address with no destination = %v, want no address", got)
 	}
+	if got := newTestEnv(t, nil).m.canarySource("127.0.0.1:8000"); got != netip.MustParseAddr("127.0.0.1") {
+		t.Errorf("source address of a new manager = %v, want 127.0.0.1", got)
+	}
 }
 
 // A network plugin applies a change some seconds later. A policy that goes
@@ -405,10 +422,15 @@ func TestPolicyThatChangesDuringTheSecondStep(t *testing.T) {
 	cases := map[string]struct {
 		before string
 		change func(e *testEnv)
+		names  string
 	}{
-		"goes away": {allowAll, func(e *testEnv) { e.deletePolicy("platform-allow") }},
-		"changes":   {allowAll, func(e *testEnv) { e.writePolicy("platform-allow", allowNamespace) }},
-		"comes":     {"", func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }},
+		"goes away": {allowAll, func(e *testEnv) { e.deletePolicy("platform-allow") }, "platform-allow"},
+		"changes":   {allowAll, func(e *testEnv) { e.writePolicy("platform-allow", allowNamespace) }, "platform-allow"},
+		"comes":     {"", func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }, "platform-allow"},
+		"a different policy comes": {allowAll, func(e *testEnv) {
+			e.deletePolicy("platform-allow")
+			e.writePolicy("platform-b", allowAll)
+		}, "platform-allow, platform-b"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -427,10 +449,31 @@ func TestPolicyThatChangesDuringTheSecondStep(t *testing.T) {
 			if got := e.m.enforcementOf(""); got != enforcementProven || attempts.Load() != canaryAttempts {
 				t.Errorf("result = %d after %d attempts, want %d", got, attempts.Load(), enforcementProven)
 			}
-			if problem := e.m.classProblem(""); !strings.Contains(problem, "(platform-allow), thus the test has no result") {
-				t.Errorf("problem = %q, want the name of the policy", problem)
+			if problem := e.m.classProblem(""); !strings.Contains(problem, "("+c.names+"), thus the test has no result") {
+				t.Errorf("problem = %q, want the names %s", problem, c.names)
 			}
 		})
+	}
+}
+
+// The first list of the test is from the time before the delete of the policy
+// of the test pod. A policy that goes away at the time of that delete is thus
+// in the list, and a network plugin possibly applies it for some seconds.
+func TestPolicyThatGoesAwayWithThePolicyOfTheTestPod(t *testing.T) {
+	e, _ := canaryEnv(t, func(int32) error { return nil })
+	e.writePolicy("platform-allow", allowAll)
+	e.client.PrependReactor("delete", "networkpolicies", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if canaryName.MatchString(a.(k8stesting.DeleteAction).GetName()) {
+			// The policy is gone at the second such request.
+			_ = e.client.Tracker().Delete(policyResource, testNamespace, "platform-allow")
+		}
+		return false, nil, nil
+	})
+	e.m.setEnforcement(enforcementProven)
+	e.m.examineEnforcement(context.Background(), "")
+	got, problem := e.m.enforcementOf(""), e.m.classProblem("")
+	if _, ok := e.networkPolicies()["platform-allow"]; ok || got != enforcementProven || !strings.Contains(problem, "(platform-allow)") {
+		t.Errorf("result = %d, problem %q, want the proof and the name of the policy", got, problem)
 	}
 }
 
@@ -448,34 +491,43 @@ func (e *testEnv) failPolicyLists(numbers ...int32) {
 
 // The test lists the network policies before step 2, and again when the
 // connections are successful. Without a list, warren does not know if a
-// policy permitted the connections. A refused connection needs no list.
+// policy permitted the connections. The class keeps its proof, and its next
+// test comes in 15 minutes. A refused connection needs no list.
 func TestNetworkTestThatCannotListThePolicies(t *testing.T) {
 	const failed = "list the network policies in the middle of the test: etcd timeout"
 	cases := map[string]struct {
-		lists   []int32
+		list    int32
 		stopped bool
 		policy  string
-		result  int32
 		problem string
+		wait    time.Duration
 	}{
-		"first list, refused connections":    {[]int32{1}, false, "", enforcementProven, ""},
-		"first list, successful connections": {[]int32{1}, true, "", enforcementUnknown, failed},
-		"first list, and the second list has a policy": {[]int32{1}, false, allowAll, enforcementUnknown,
-			"(platform-allow), thus the test has no result"},
-		"second list": {[]int32{2}, true, "", enforcementUnknown, failed},
+		"first list, refused connections":    {1, false, "", "", time.Hour},
+		"first list, successful connections": {1, true, "", failed, 15 * time.Minute},
+		"first list, and the second list has a policy": {1, false, allowAll,
+			"(platform-allow), thus the test has no result", 15 * time.Minute},
+		// The first list possibly had a different policy.
+		"first list, and the second list has a policy of the proof": {1, true, allowRouter, failed, 15 * time.Minute},
+		"second list": {2, true, "", failed, 15 * time.Minute},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
 			e, stopped, _ := stoppablePlugin(t, nil)
-			stopped.Store(c.stopped)
 			if c.policy != "" {
 				e.writePolicy("platform-allow", c.policy)
 			}
-			e.failPolicyLists(c.lists...)
-			e.m.examineEnforcement(context.Background(), "")
-			got, problem := e.m.enforcementOf(""), e.m.classProblem("")
-			if got != c.result || !strings.Contains(problem, c.problem) || c.problem == "" && problem != "" {
-				t.Errorf("result = %d, problem %q, want %d and %q", got, problem, c.result, c.problem)
+			e.m.examineEnforcement(ctx, "")
+			e.m.setEnforcement(enforcementProven)
+			stopped.Store(c.stopped)
+			e.failPolicyLists(c.list)
+			e.m.examineEnforcement(ctx, "")
+			r, _ := e.m.classRecord("")
+			if r.result != enforcementProven || !strings.Contains(r.problem, c.problem) || c.problem == "" && r.problem != "" {
+				t.Errorf("result = %d, problem %q, want %d and %q", r.result, r.problem, enforcementProven, c.problem)
+			}
+			if wait := r.due.Sub(e.clock.Now()); wait != c.wait {
+				t.Errorf("next test after %v, want %v", wait, c.wait)
 			}
 		})
 	}
@@ -515,6 +567,9 @@ func TestPolicyOfTheTestPodWithAFinalizer(t *testing.T) {
 	if e.m.enforcementOf("") != enforcementProven || !canaryName.MatchString(problem) || !strings.Contains(problem, "("+finalizer+")") {
 		t.Errorf("result = %d, problem %q, want the proof, the policy, and its finalizer", e.m.enforcementOf(""), problem)
 	}
+	if r, _ := e.m.classRecord(""); r.due.Sub(e.clock.Now()) != 15*time.Minute {
+		t.Errorf("next test after %v, want 15 minutes", r.due.Sub(e.clock.Now()))
+	}
 	if strings.Contains(logs.String(), notApplied) {
 		t.Error("warren told the administrator to install a network plugin")
 	}
@@ -529,71 +584,191 @@ func TestPolicyOfTheTestPodWithAFinalizer(t *testing.T) {
 
 // Many platforms put a policy into each namespace for their router. Warren
 // cannot exclude it, but the test with the proof shows that it does not permit
-// warren. The policy then does not hide a network plugin that stopped. A
-// policy with different rules, a new policy, and a policy that was in no test
-// with the proof count.
-func TestStoppedPluginWithAHarmlessPolicy(t *testing.T) {
-	const namedPort = `{podSelector: {}, policyTypes: [Ingress], ingress: [{ports: [{port: http}], from: [{namespaceSelector: {matchLabels: {team: network}}}]}]}`
-	cases := map[string]struct {
-		text string
-		// change runs after the test with the proof. The plugin stops then.
-		change func(e *testEnv)
-		// names is empty when the result must be "not applied".
-		names string
+// warren. Then the connections of a test are successful with the same policy.
+// The network plugin stopped, or the namespace of warren has a new label and
+// the policy permits warren. Warren cannot know which of the two it is. Thus
+// the test has no result, and each class keeps its result, also a class with
+// no proof. The text and the log level tell the administrator to examine the
+// network plugin. When the policy does not select the test pod, the next test
+// has the correct result.
+func TestPolicyOfAnEarlierProof(t *testing.T) {
+	const kata = "kata-sandbox"
+	const problem = "the sandbox namespace " + testNamespace + " has network policies that can permit warren to connect to the test pod (router), thus the test has no result. " +
+		samePolicies + ". Thus examine the network plugin first: the cluster possibly does not apply network policies. " +
+		"A different cause is, for example, a new label of the namespace of warren. To get a result, exclude the test pod from these policies: " +
+		"add the item {key: warren.coderpunch.io/canary, operator: DoesNotExist} to the matchExpressions of the podSelector. " +
+		"Refer to docs/isolation.md, section 4.5, for the other causes"
+	causes := map[string]struct {
+		start  func(e *testEnv, stopped *atomic.Bool)
+		result int32
 	}{
-		"no change": {allowRouter, func(*testEnv) {}, ""},
-		"a new label of the policy": {allowRouter, func(e *testEnv) {
+		"the network plugin stopped":                {func(_ *testEnv, stopped *atomic.Bool) { stopped.Store(true) }, enforcementAbsent},
+		"the namespace of warren has the new label": {func(e *testEnv, _ *atomic.Bool) { e.team.Store("network") }, enforcementProven},
+	}
+	for name, c := range causes {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			e, stopped, logs := stoppablePlugin(t, nil)
+			e.usePolicies(oneClass + kataPolicy)
+			e.writePolicy("router", allowRouter)
+			e.m.examineEnforcement(ctx, "")
+			if ready, lines := e.m.Readiness(); !ready || !slices.Equal(lines, []string{"ok", "the test of the network policies is not complete (runtime class kata-sandbox)"}) {
+				t.Fatalf("no proof on a cluster that applies network policies: %v %q", ready, lines)
+			}
+			e.acquire(userRef("alice")).Release()
+
+			c.start(e, stopped)
+			for range 2 {
+				e.m.examineEnforcement(ctx, "")
+				e.m.examineEnforcement(ctx, kata)
+			}
+			if ready, lines := e.m.Readiness(); !ready || !slices.Equal(lines, []string{"ok", "the last test of the network policies had no result: " + problem,
+				"the test of the network policies is not complete: " + problem + " (runtime class kata-sandbox)"}) {
+				t.Errorf("Readiness = %v %q", ready, lines)
+			}
+			r := logRecords(t, logs, noTest)
+			if len(r) != 2 || r[0]["runtime_class"] != "" || r[1]["runtime_class"] != kata {
+				t.Errorf("records = %v, want one for each class", r)
+			}
+			for _, record := range r {
+				if record["level"] != "ERROR" || record["error"] != problem {
+					t.Errorf("record = %v, want the level ERROR and the name of the policy", record)
+				}
+			}
+			if strings.Contains(logs.String(), notApplied) {
+				t.Error("warren told the administrator to install a network plugin")
+			}
+			e.acquire(userRef("alice")).Release()
+
+			e.writePolicy("router", allowOthers)
+			for _, class := range []string{"", kata} {
+				e.m.examineEnforcement(ctx, class)
+				if got, problem := e.m.enforcementOf(class), e.m.classProblem(class); got != c.result || problem != "" {
+					t.Errorf("class %q after the correction: result = %d, problem %q, want %d", class, got, problem, c.result)
+				}
+			}
+		})
+	}
+}
+
+// The text about an earlier proof is only for the same policies and for the
+// same address of warren. With a different policy, or with a different
+// address, the policy is the probable cause: the network plugin stops in each
+// of these tests, but warren cannot know it.
+func TestPoliciesOfTheLastProof(t *testing.T) {
+	ctx := context.Background()
+	noResult := func(e *testEnv) {
+		var refused atomic.Bool
+		e.refuseCanary(&refused, "exceeded quota")
+		refused.Store(true)
+		e.m.examineEnforcement(ctx, "")
+		refused.Store(false)
+	}
+	cases := map[string]struct {
+		// change runs after the test with the proof, and during runs in step 2
+		// of the last test.
+		change, during func(e *testEnv)
+		names          string
+		same           bool
+	}{
+		"a new label of the policy": {change: func(e *testEnv) {
 			policies := e.client.NetworkingV1().NetworkPolicies(testNamespace)
-			np, err := policies.Get(context.Background(), "router", metav1.GetOptions{})
+			np, err := policies.Get(ctx, "router", metav1.GetOptions{})
 			if err == nil {
 				np.Labels = map[string]string{"a": "b"}
-				_, err = policies.Update(context.Background(), np, metav1.UpdateOptions{})
+				_, err = policies.Update(ctx, np, metav1.UpdateOptions{})
 			}
 			if err != nil {
 				e.t.Fatal(err)
 			}
-		}, ""},
-		"different rules": {allowRouter, func(e *testEnv) { e.writePolicy("router", allowAll) }, "router"},
-		"a new policy":    {allowRouter, func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }, "platform-allow"},
-		"the same name": {allowRouter, func(e *testEnv) {
+		}, names: "router", same: true},
+		"different rules":                 {change: func(e *testEnv) { e.writePolicy("router", allowAll) }, names: "router"},
+		"different rules during the test": {during: func(e *testEnv) { e.writePolicy("router", allowAll) }, names: "router"},
+		"a new policy":                    {change: func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }, names: "platform-allow"},
+		"the same name": {change: func(e *testEnv) {
 			e.deletePolicy("router")
 			e.writePolicy("router", allowRouter)
-		}, "router"},
-		// The number of a port name depends on the other pods.
-		"a port name": {namedPort, func(*testEnv) {}, "router"},
-		"a new record of the class": {allowRouter, func(e *testEnv) {
-			e.m.syncClasses(nil, e.clock.Now())
-			e.m.setEnforcement(enforcementProven)
-		}, "router"},
+		}, names: "router"},
+		"a different address of warren": {change: func(e *testEnv) {
+			e.m.canarySource = func(string) netip.Addr { return netip.MustParseAddr("10.1.2.4") }
+		}, names: "router"},
+		// Only a test with the proof and with its first list changes the record.
+		"a test with no result": {change: noResult, names: "router", same: true},
+		"a proof with no list": {change: func(e *testEnv) {
+			e.failPolicyLists(1)
+			e.m.examineEnforcement(ctx, "")
+		}, names: "router", same: true},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			e, stopped, logs := stoppablePlugin(t, nil)
-			e.writePolicy("router", c.text)
-			// The record stays until the next test with the proof.
-			for range 2 {
-				e.m.examineEnforcement(ctx, "")
+			var during func(e *testEnv)
+			e, stopped, logs := stoppablePlugin(t, func(e *testEnv, ownPolicy bool) {
+				if change := during; change != nil && !ownPolicy {
+					during = nil
+					change(e)
+				}
+			})
+			e.m.canarySource = func(string) netip.Addr { return netip.MustParseAddr("10.1.2.3") }
+			e.writePolicy("router", allowRouter)
+			e.m.examineEnforcement(ctx, "")
+			if c.change != nil {
+				c.change(e)
 			}
 			if e.m.enforcementOf("") != enforcementProven {
 				t.Fatalf("no proof on a cluster that applies network policies: %q", e.m.classProblem(""))
 			}
-			c.change(e)
 			stopped.Store(true)
+			during = c.during
 			e.m.examineEnforcement(ctx, "")
-			if c.names != "" {
-				if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "("+c.names+")") {
-					t.Errorf("result = %d, problem %q, want the proof and the name %s", got, problem, c.names)
+
+			text, level := newPolicies, "WARN"
+			if c.same {
+				text, level = samePolicies, "ERROR"
+			}
+			if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "("+c.names+")") || !strings.Contains(problem, text) {
+				t.Errorf("result = %d, problem %q, want the proof, the name %s, and %q", got, problem, c.names, text)
+			}
+			if r := logRecords(t, logs, noTest); len(r) == 0 || r[len(r)-1]["level"] != level {
+				t.Errorf("records = %v, want the level %s in the last one", r, level)
+			}
+		})
+	}
+}
+
+// The connections of step 2 also fail when the test pod goes away, or when
+// warren can open no connection. That test has no proof, and it does not show
+// that a policy does not permit warren.
+func TestPoliciesOfATestWithNoProof(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]struct {
+		// start runs after the first connection of step 2.
+		start   func(e *testEnv)
+		problem string
+	}{
+		"the test pod goes away": {func(e *testEnv) { e.endTermination(e.canaries()[0].Name) }, "read the test pod in the middle of the test"},
+		"warren can open no connection": {func(e *testEnv) {
+			e.m.cfg.Dial = func(context.Context, string) error { return errTimeout }
+		}, "it also failed with the policy again"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			started := false
+			e, _, _ := stoppablePlugin(t, func(e *testEnv, ownPolicy bool) {
+				if !ownPolicy && !started {
+					started = true
+					c.start(e)
 				}
-				return
+			})
+			dial := e.m.cfg.Dial
+			e.writePolicy("platform-allow", allowAll)
+			e.m.examineEnforcement(ctx, "")
+			if problem := e.m.classProblem(""); !strings.Contains(problem, c.problem) {
+				t.Fatalf("problem = %q, want %q", problem, c.problem)
 			}
-			if got := e.m.enforcementOf(""); got != enforcementAbsent {
-				t.Errorf("result = %d, want %d: %q", got, enforcementAbsent, e.m.classProblem(""))
-			}
-			// The record has the name: a new label of the namespace of warren
-			// can make the policy a policy that permits warren.
-			if text := logs.String(); !strings.Contains(text, notApplied) || !strings.Contains(text, "to connect to the test pod (router)") {
-				t.Errorf("log = %s", text)
+			e.m.cfg.Dial = dial
+			e.m.examineEnforcement(ctx, "")
+			if problem := e.m.classProblem(""); !strings.Contains(problem, "(platform-allow)") || !strings.Contains(problem, newPolicies) {
+				t.Errorf("problem = %q, want the name of the policy and %q", problem, newPolicies)
 			}
 		})
 	}
@@ -621,26 +796,8 @@ func TestPolicyThatIsNarrowerDuringTheSecondStep(t *testing.T) {
 		t.Fatalf("result = %d, problem %q", e.m.enforcementOf(""), e.m.classProblem(""))
 	}
 	e.m.examineEnforcement(context.Background(), "")
-	if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(platform-allow)") {
-		t.Errorf("result = %d, problem %q, want the proof and the name of the policy", got, problem)
-	}
-}
-
-// A list request that fails in a test with the proof keeps the record of the
-// policies that do not permit warren.
-func TestHarmlessPolicyAfterAFailedList(t *testing.T) {
-	e, stopped, _ := stoppablePlugin(t, nil)
-	e.writePolicy("router", allowRouter)
-	e.m.examineEnforcement(context.Background(), "")
-	e.failPolicyLists(1)
-	e.m.examineEnforcement(context.Background(), "")
-	if e.m.enforcementOf("") != enforcementProven {
-		t.Fatalf("no proof: %q", e.m.classProblem(""))
-	}
-	stopped.Store(true)
-	e.m.examineEnforcement(context.Background(), "")
-	if got := e.m.enforcementOf(""); got != enforcementAbsent {
-		t.Errorf("result = %d, want %d: %q", got, enforcementAbsent, e.m.classProblem(""))
+	if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(platform-allow)") || !strings.Contains(problem, newPolicies) {
+		t.Errorf("result = %d, problem %q, want the proof, the name of the policy, and %q", got, problem, newPolicies)
 	}
 }
 
@@ -672,11 +829,11 @@ func TestWarningForAPolicyThatPermitsWarren(t *testing.T) {
 	examine(4, "platform-a, platform-b, platform-c, platform-d, platform-e, ...")
 }
 
-// After a test in which a policy possibly permitted warren, a class with the
-// proof gets its next test in 15 minutes. The wait is not one hour, because
-// the network plugin possibly stopped. A shorter interval stays. A class with
-// no proof keeps its wait of one minute. The time of a different class does
-// not change.
+// After each test in which a policy possibly permitted warren, a class with
+// the proof gets its next test in 15 minutes. The wait is not one hour,
+// because the network plugin possibly stopped. A shorter interval stays. A
+// class with no proof keeps its wait of one minute. The time of a different
+// class does not change.
 func TestNextTestAfterAPolicyThatPermitsWarren(t *testing.T) {
 	cases := []struct {
 		result         int32
@@ -694,14 +851,16 @@ func TestNextTestAfterAPolicyThatPermitsWarren(t *testing.T) {
 		e.usePolicies(threeClasses)
 		e.m.setEnforcement(c.result)
 		other, _ := e.m.classRecord("gvisor")
-		e.clock.Advance(time.Minute)
-		e.m.examineEnforcement(context.Background(), "")
-		if r, _ := e.m.classRecord("gvisor"); r.result != c.result || !r.due.Equal(other.due) {
-			t.Errorf("result %d: the class gvisor has the result %d and the next test at %v, want no change", c.result, r.result, r.due)
-		}
-		r, _ := e.m.classRecord("")
-		if got := r.due.Sub(e.clock.Now()); got != c.want || r.result != c.result || r.problem == "" {
-			t.Errorf("result %d with the interval %v: next test after %v, want %v (result %d, problem %q)", c.result, c.interval, got, c.want, r.result, r.problem)
+		for range 3 {
+			e.clock.Advance(time.Minute)
+			e.m.examineEnforcement(context.Background(), "")
+			if r, _ := e.m.classRecord("gvisor"); r.result != c.result || !r.due.Equal(other.due) {
+				t.Errorf("result %d: the class gvisor has the result %d and the next test at %v, want no change", c.result, r.result, r.due)
+			}
+			r, _ := e.m.classRecord("")
+			if got := r.due.Sub(e.clock.Now()); got != c.want || r.result != c.result || r.problem == "" {
+				t.Errorf("result %d with the interval %v: next test after %v, want %v (result %d, problem %q)", c.result, c.interval, got, c.want, r.result, r.problem)
+			}
 		}
 	}
 }
@@ -714,7 +873,7 @@ func TestReadinessAfterATestWithNoResult(t *testing.T) {
 	const class = "kata-sandbox"
 	ctx := context.Background()
 	var ignores, refused atomic.Bool
-	e := classEnv(t, oneClass+"  - {id: kata, name: Kata, scope: user, runtimeClassName: kata-sandbox}\n", func(int32) error {
+	e := classEnv(t, oneClass+kataPolicy, func(int32) error {
 		if ignores.Load() {
 			return nil
 		}
@@ -765,8 +924,8 @@ func TestReadinessAfterATestWithNoResult(t *testing.T) {
 }
 
 // The gauge has the time of the last test with a result: the proof, or "not
-// applied". A test with no result does not change it, and a class with no
-// such test has no series.
+// applied". A test with no result does not change it. A class with no such
+// test, or a class that is not in the list, has no series.
 func TestNetworkTestLastResultGauge(t *testing.T) {
 	const gauge = `warren_network_test_last_result_timestamp_seconds{runtime_class=""} `
 	ctx := context.Background()
@@ -796,4 +955,10 @@ func TestNetworkTestLastResultGauge(t *testing.T) {
 	refused.Store(false)
 	stopped.Store(true)
 	examine("1.7672292e+09")
+	// A test of a class that went out of the list ends.
+	m.examineEnforcement(ctx, "gvisor")
+	examine("1.7672292e+09")
+	if n := strings.Count(metricsText(reg), "warren_network_test_last_result_timestamp_seconds{"); n != 1 {
+		t.Errorf("series = %d, want 1", n)
+	}
 }

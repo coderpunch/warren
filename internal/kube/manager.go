@@ -320,11 +320,13 @@ type Manager struct {
 	policyProblem atomic.Value
 	// classes has the record of the test of the network plugin for each
 	// runtime class in use (docs/specs/07-kata-microvm.md, section 5.2.2).
-	// The empty key is the class "no value". classMu protects the map and
-	// the records. Warren does not hold classMu while it calls the
-	// Kubernetes API.
+	// The empty key is the class "no value". proof has the network policies of
+	// the last test with the proof: refer to keepPolicies. classMu protects
+	// the map, the records, and proof. Warren does not hold classMu while it
+	// calls the Kubernetes API.
 	classMu sync.Mutex
 	classes map[string]*classState
+	proof   proofPolicies
 	// canaryNow gives the time for the sequence of the tests and for the
 	// rule of the warning. The sequence waits with the clock of the
 	// operating system, thus this is time.Now. Tests change it.

@@ -470,7 +470,7 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 				continue
 			}
 			isolated = true
-			permitted = permitted || permitsWarren(np)
+			permitted = permitted || permitsWarren(np, e.team.Load().(string))
 			own = own || np.Name == pod.Name
 		}
 		return isolated, permitted, own
@@ -490,6 +490,7 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 		return nil
 	}
 	e = newTestEnv(t, func(c *Config) { c.Dial, c.Port = dial, terminalPort })
+	e.team.Store("platform")
 	e.client.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		pod := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
 		if pod.Labels[LabelCanary] == "true" {
@@ -508,14 +509,14 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 // permitsWarren reports whether a network policy permits a connection of the
 // pod of warren to the port of a sandbox. It decides as the network plugin of
 // enforcingCluster, which knows all labels of that pod and of its namespace.
-// Warren does not know the label "team" of its namespace. The pod has no
+// team is the value of the label "team" of that namespace. The pod has no
 // address on the simulated cluster, thus a network never permits it.
-func permitsWarren(np *networkingv1.NetworkPolicy) bool {
+func permitsWarren(np *networkingv1.NetworkPolicy, team string) bool {
 	matches := func(selector *metav1.LabelSelector, labels map[string]string) bool {
 		s, err := metav1.LabelSelectorAsSelector(selector)
 		return err == nil && s.Matches(k8slabels.Set(labels))
 	}
-	namespace := map[string]string{corev1.LabelMetadataName: "warren-system", "team": "platform"}
+	namespace := map[string]string{corev1.LabelMetadataName: "warren-system", "team": team}
 	pod := map[string]string{"app.kubernetes.io/name": "warren"}
 	for _, rule := range np.Spec.Ingress {
 		port, from := len(rule.Ports) == 0, len(rule.From) == 0
