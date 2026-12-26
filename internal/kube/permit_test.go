@@ -239,17 +239,17 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 	}
 	// Warren knows some labels of its pod and of its namespace, until a test
 	// gives it all labels.
-	ownPod := knownLabels{set: inCluster.WarrenPodLabels}
-	ownNamespace := knownLabels{set: map[string]string{corev1.LabelMetadataName: inCluster.WarrenNamespace}}
+	ownPod := []knownLabels{{set: inCluster.WarrenPodLabels}}
+	ownNamespace := []knownLabels{{set: map[string]string{corev1.LabelMetadataName: inCluster.WarrenNamespace}}}
 	check := func(t *testing.T, network NetworkConfig, source string, form string, rows []row) {
 		t.Helper()
-		c := canaryConnection{network: network, port: terminalPort, pod: ownPod, namespace: ownNamespace}
+		c := canaryConnection{network: network, port: terminalPort, namespace: ownNamespace, pod: ownPod, testPod: []knownLabels{{set: pod, all: true}}}
 		if source != "" {
 			c.source = netip.MustParseAddr(source)
 		}
 		for _, r := range rows {
 			np := &networkingv1.NetworkPolicy{Spec: policySpec(t, strings.Replace(form, "%", r.text, 1))}
-			if got := c.permittedBy(np, pod); got != r.want {
+			if got := c.permittedBy(np); got != r.want {
 				t.Errorf("%s: %v, want %v", r.text, got, r.want)
 			}
 		}
@@ -334,7 +334,7 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 			{`{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}, podSelector: {matchLabels: {app.kubernetes.io/name: warren}}}`, false},
 		})
 		// Warren read its pod, thus it knows each label of it.
-		ownPod = knownLabels{set: map[string]string{"app.kubernetes.io/name": "warren", "pod-template-hash": "6f7d8c9b5"}, all: true}
+		ownPod = []knownLabels{{set: map[string]string{"app.kubernetes.io/name": "warren", "pod-template-hash": "6f7d8c9b5"}, all: true}}
 		check(t, inCluster, "10.1.2.3", peers, []row{
 			{`{namespaceSelector: {}, podSelector: {matchLabels: {app.kubernetes.io/name: warren}}}`, true},
 			{`{namespaceSelector: {}, podSelector: {matchLabels: {app: prometheus}}}`, false},
@@ -354,7 +354,7 @@ func TestPolicyThatCanPermitWarren(t *testing.T) {
 			{`{namespaceSelector: {}, podSelector: {matchLabels: {projectcalico.org/serviceaccount: warren, app: prometheus}}}`, false},
 		})
 		// Warren also read its namespace.
-		ownNamespace = knownLabels{set: map[string]string{corev1.LabelMetadataName: "warren-system", "team": "platform"}, all: true}
+		ownNamespace = []knownLabels{{set: map[string]string{corev1.LabelMetadataName: "warren-system", "team": "platform"}, all: true}}
 		check(t, inCluster, "10.1.2.3", peers, []row{
 			{`{namespaceSelector: {}}`, true},
 			{`{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: warren-system}}}`, true},
@@ -845,10 +845,14 @@ func TestPolicyForAPodLabelOfADifferentProgram(t *testing.T) {
 		// cause is empty if warren finds that the network plugin stopped.
 		cause string
 	}{
-		"warren reads its pod":     {},
-		"no permission":            {before: func(e *testEnv) { e.failReads("pods", "warren-1") }, cause: forbidden},
-		"the first read fails":     {last: func(e *testEnv) { e.failReads("pods", "warren-1", 1) }, cause: forbidden},
-		"the second read fails":    {last: func(e *testEnv) { e.failReads("pods", "warren-1", 2) }, cause: forbidden},
+		"warren reads its pod":  {},
+		"no permission":         {before: func(e *testEnv) { e.failReads("pods", "warren-1") }, cause: forbidden},
+		"the first read fails":  {last: func(e *testEnv) { e.failReads("pods", "warren-1", 1) }, cause: forbidden},
+		"the second read fails": {last: func(e *testEnv) { e.failReads("pods", "warren-1", 2) }, cause: forbidden},
+		"the first read fails, and then the read of the namespace": {last: func(e *testEnv) {
+			e.failReads("pods", "warren-1", 1)
+			e.failReads("namespaces", "warren-system", 2)
+		}, cause: forbidden + `, read the namespace of warren: namespaces "warren-system" is forbidden: no permission`},
 		"no name of the pod":       {before: func(e *testEnv) { e.m.cfg.Network.WarrenPodName = "" }, cause: "the configuration does not have the name of the pod of warren"},
 		"a label of the pod stays": {last: func(e *testEnv) { e.labelPod("version", "2") }},
 	}
@@ -987,6 +991,91 @@ func TestNewLabelOfThePodOfWarren(t *testing.T) {
 	}
 }
 
+// Two of these can change in step 2: a policy, the labels of the namespace of
+// warren, and the labels of its pod. A policy then permits warren only with labels
+// of two different times. The network plugin is correct, thus the test has no
+// result.
+func TestTwoChangesInTheSameTest(t *testing.T) {
+	ctx := context.Background()
+	const name = "platform"
+	notWith := func(label string) string {
+		return `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchExpressions: [{key: ` + label + `, operator: NotIn, values: [restricted]}]}}]}]}`
+	}
+	cases := map[string]struct {
+		// start runs before the last test. It does not permit warren. In the
+		// second step of that test, first runs after the first connection, and
+		// last after the last one.
+		start, first, last func(e *testEnv)
+	}{
+		"the namespace gets a label, and the policy goes away": {
+			start: func(e *testEnv) { e.writePolicy(name, allowRouter) },
+			first: func(e *testEnv) { e.labelNamespace("team", "network") },
+			last:  func(e *testEnv) { e.deletePolicy(name) },
+		},
+		"a policy comes, and the namespace loses the label": {
+			start: func(e *testEnv) { e.labelNamespace("team", "network") },
+			first: func(e *testEnv) { e.writePolicy(name, allowRouter) },
+			last:  func(e *testEnv) { e.labelNamespace("team", "") },
+		},
+		"the pod gets a label, and the policy changes": {
+			start: func(e *testEnv) { e.writePolicy(name, allowMonitoring) },
+			first: func(e *testEnv) { e.labelPod("app", "prometheus") },
+			last:  func(e *testEnv) { e.writePolicy(name, allowNamespace) },
+		},
+		"a policy comes, and the pod loses the label": {
+			start: func(e *testEnv) { e.labelPod("app", "prometheus") },
+			first: func(e *testEnv) { e.writePolicy(name, allowMonitoring) },
+			last:  func(e *testEnv) { e.labelPod("app", "") },
+		},
+		// The policy permits warren only between the two changes.
+		"the pod gets a label, and the namespace loses a label": {
+			start: func(e *testEnv) {
+				e.labelNamespace("team", "network")
+				e.writePolicy(name, `{podSelector: {}, policyTypes: [Ingress], ingress: [{from: [{namespaceSelector: {matchLabels: {team: network}}, podSelector: {matchLabels: {app: prometheus}}}]}]}`)
+			},
+			first: func(e *testEnv) { e.labelPod("app", "prometheus") },
+			last:  func(e *testEnv) { e.labelNamespace("team", "") },
+		},
+		"a label gets a new name in the policy and then in the namespace": {
+			start: func(e *testEnv) { e.labelNamespace("access", "restricted"); e.writePolicy(name, notWith("access")) },
+			first: func(e *testEnv) { e.writePolicy(name, notWith("tier")) },
+			last:  func(e *testEnv) { e.labelNamespace("tier", "restricted"); e.labelNamespace("access", "") },
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			connections := -1
+			e, _, logs := stoppablePlugin(t, func(e *testEnv, ownPolicy bool) {
+				if connections < 0 || ownPolicy {
+					return
+				}
+				switch connections++; connections {
+				case 1:
+					c.first(e)
+				case canaryAttempts:
+					c.last(e)
+				}
+			})
+			c.start(e)
+			e.m.examineEnforcement(ctx, "")
+			if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || problem != "" {
+				t.Fatalf("no proof on a cluster that applies network policies: %q", problem)
+			}
+			connections = 0
+			e.m.examineEnforcement(ctx, "")
+			if connections != canaryAttempts {
+				t.Errorf("%d connections in step 2, want %d: a change did not come", connections, canaryAttempts)
+			}
+			if got, problem := e.m.enforcementOf(""), e.m.classProblem(""); got != enforcementProven || !strings.Contains(problem, "(platform)") || !strings.Contains(problem, newPolicies) {
+				t.Errorf("result = %d, problem %q, want the proof, the name of the policy, and %q", got, problem, newPolicies)
+			}
+			if strings.Contains(logs.String(), notApplied) {
+				t.Error("warren told the administrator to install a network plugin")
+			}
+		})
+	}
+}
+
 // A network plugin can give labels of its own to a namespace and to a pod, and
 // the objects of the Kubernetes API do not have them. A policy for such a label
 // can select the test pod or permit warren, and warren cannot know it. The
@@ -1074,12 +1163,21 @@ func TestPoliciesOfTheLastProof(t *testing.T) {
 			e.deletePolicy("router")
 			e.writePolicy("router", allowNamedPort)
 		}, names: "router"},
-		"a new label of the namespace of warren":           {change: func(e *testEnv) { e.labelNamespace("team", "network") }, names: "router"},
-		"a new label of that namespace during the test":    {during: func(e *testEnv) { e.labelNamespace("team", "network") }, names: "router"},
+		"a new label of the namespace of warren":        {change: func(e *testEnv) { e.labelNamespace("team", "network") }, names: "router"},
+		"a new label of that namespace during the test": {during: func(e *testEnv) { e.labelNamespace("team", "network") }, names: "router"},
+		"a new label that goes away during the test": {change: func(e *testEnv) { e.labelNamespace("tier", "web") },
+			during: func(e *testEnv) { e.labelNamespace("tier", "") }, names: "router"},
 		"a new label of the pod of warren":                 {change: func(e *testEnv) { e.labelPod("version", "2") }, names: "router"},
 		"a new label of the pod of warren during the test": {during: func(e *testEnv) { e.labelPod("version", "2") }, names: "router"},
 		"a different address of warren": {change: func(e *testEnv) {
 			e.m.canarySource = func(string) netip.Addr { return netip.MustParseAddr("10.1.2.4") }
+		}, names: "router"},
+		// The namespace has no label that warren cannot read now.
+		"a policy that warren excluded in that test, but not now": {change: func(e *testEnv) {
+			e.writePolicy("router", allowRouter)
+			e.labelNamespace("team", "")
+			e.m.examineEnforcement(ctx, "")
+			e.failReads("namespaces", "warren-system")
 		}, names: "router"},
 		// Only a test with the proof and with its first list changes the record.
 		"a test with no result": {change: noResult, names: "router", same: true},

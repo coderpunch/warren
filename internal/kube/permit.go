@@ -44,7 +44,7 @@ var meshPorts = []int32{15008, 4143}
 // service account.
 var pluginLabels = []string{"projectcalico.org/", "pcns.", "pcsa.", "io.cilium.k8s.", "io.kubernetes.pod.", "internal.antrea.io/"}
 
-// knownLabels has the labels of an object that warren knows.
+// knownLabels has the labels of an object that warren knows from one read.
 type knownLabels struct {
 	set map[string]string
 	// all is false if the object can have more labels. The labels of
@@ -58,8 +58,9 @@ type canaryConnection struct {
 	// network has the namespace of warren and the networks of IngressCIDRs.
 	network NetworkConfig
 	// namespace and pod have the labels of the namespace and of the pod of
-	// warren.
-	namespace, pod knownLabels
+	// warren, and testPod has the labels of the test pod. The labels can change
+	// during a test. There is one item for each time at which warren read them.
+	namespace, pod, testPod []knownLabels
 	// source is the address from which warren connects. It is not valid if
 	// warren cannot find that address.
 	source netip.Addr
@@ -67,18 +68,20 @@ type canaryConnection struct {
 	port int32
 }
 
-// sameWarren reports whether warren has the same address and the same labels
-// in the two connections, as far as it knows them.
+// sameWarren reports whether warren has the same address in the two
+// connections, and the same labels at each time, as far as it knows them.
 func (c canaryConnection) sameWarren(o canaryConnection) bool {
-	return c.source == o.source && maps.Equal(c.namespace.set, o.namespace.set) && maps.Equal(c.pod.set, o.pod.set)
+	same := func(reads ...knownLabels) bool {
+		return !slices.ContainsFunc(reads, func(k knownLabels) bool { return !maps.Equal(k.set, reads[0].set) })
+	}
+	return c.source == o.source && same(slices.Concat(c.namespace, o.namespace)...) && same(slices.Concat(c.pod, o.pod)...)
 }
 
-// permittedBy reports whether a network policy can permit the connection to
-// a test pod with these labels. The policy types do not count: some network
-// plugins apply an ingress rule also without the type Ingress.
-func (c canaryConnection) permittedBy(np *networkingv1.NetworkPolicy, podLabels map[string]string) bool {
-	testPod := knownLabels{set: podLabels, all: true}
-	return testPod.canMatch(&np.Spec.PodSelector) && slices.ContainsFunc(np.Spec.Ingress, func(rule networkingv1.NetworkPolicyIngressRule) bool {
+// permittedBy reports whether a network policy can permit the connection. The
+// policy types do not count: some network plugins apply an ingress rule also
+// without the type Ingress.
+func (c canaryConnection) permittedBy(np *networkingv1.NetworkPolicy) bool {
+	return canMatch(&np.Spec.PodSelector, c.testPod) && slices.ContainsFunc(np.Spec.Ingress, func(rule networkingv1.NetworkPolicyIngressRule) bool {
 		return portsInclude(rule.Ports, c.port) && c.comesFrom(rule.From)
 	})
 }
@@ -98,7 +101,7 @@ func (c canaryConnection) comesFrom(peers []networkingv1.NetworkPolicyPeer) bool
 			// Warren is not a pod of the cluster.
 			return false
 		}
-		return c.namespace.canMatch(peer.NamespaceSelector) && (peer.PodSelector == nil || c.pod.canMatch(peer.PodSelector))
+		return canMatch(peer.NamespaceSelector, c.namespace) && (peer.PodSelector == nil || canMatch(peer.PodSelector, c.pod))
 	})
 }
 
@@ -150,21 +153,23 @@ func portsInclude(ports []networkingv1.NetworkPolicyPort, port int32) bool {
 	})
 }
 
-// canMatch reports whether a selector can match the object. A requirement on a
-// label that warren does not know counts as a match. A selector that warren
-// cannot read also counts.
-func (k knownLabels) canMatch(selector *metav1.LabelSelector) bool {
+// canMatch reports whether a selector can match the object at one of the times
+// at which warren read its labels. A requirement on a label that warren does not
+// know counts as a match. A selector that warren cannot read also counts.
+func canMatch(selector *metav1.LabelSelector, reads []knownLabels) bool {
 	s, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return true
 	}
 	requirements, _ := s.Requirements()
-	return !slices.ContainsFunc(requirements, func(r k8slabels.Requirement) bool {
-		if slices.ContainsFunc(pluginLabels, func(prefix string) bool { return strings.HasPrefix(r.Key(), prefix) }) {
-			return false
-		}
-		_, known := k.set[r.Key()]
-		return (known || k.all) && !r.Matches(k8slabels.Set(k.set))
+	return slices.ContainsFunc(reads, func(k knownLabels) bool {
+		return !slices.ContainsFunc(requirements, func(r k8slabels.Requirement) bool {
+			if slices.ContainsFunc(pluginLabels, func(prefix string) bool { return strings.HasPrefix(r.Key(), prefix) }) {
+				return false
+			}
+			_, known := k.set[r.Key()]
+			return (known || k.all) && !r.Matches(k8slabels.Set(k.set))
+		})
 	})
 }
 
@@ -207,87 +212,95 @@ func (e maybePermittedError) Unwrap() error { return e.error }
 
 // permitSearch finds the network policies that possibly permitted the
 // connections of step 2 of one test.
+//
+// Warren reads the policies and the labels before step 2 deletes the policy of
+// the test pod, and again after the last connection. A network plugin applies a
+// change some seconds later, and it does not always apply the changes in
+// sequence. It can thus use a policy of one time with the labels of the other
+// time. Warren compares each policy with each label that it read.
 type permitSearch struct {
 	m *Manager
-	// conn has the labels that warren had at the time of the last list.
-	conn canaryConnection
-	// unknown is the cause if warren could not read its labels at the time of
-	// one of the two lists. If not, it is empty.
-	unknown string
-	// own is the UID of the policy of the test pod, which step 2 deletes.
+	// own is the UID of the policy of the test pod.
 	own types.UID
-	// before has the other policies that can permit warren, from the time
-	// before that delete. beforeErr is the error of that list request.
-	before    []networkingv1.NetworkPolicy
+	// policies has the policies of the two times, and conn has the labels. A
+	// policy that is there at the two times comes two times.
+	policies []networkingv1.NetworkPolicy
+	conn     canaryConnection
+	// unknown has the cause of each read of the labels of warren that failed.
+	unknown []string
+	// beforeErr is the error of the list request before the delete. Warren then
+	// knows only the policies and the labels of the second time.
 	beforeErr error
 }
 
 // searchPermits starts the search for a test, before step 2 deletes the
-// policy of the test pod. A policy that goes away or changes during step 2 is
-// thus also in the search: a network plugin applies a change some seconds
-// later, and the connections can be successful because of the old state.
+// policy of the test pod.
 func (m *Manager) searchPermits(ctx context.Context, address string, pod *corev1.Pod, own types.UID) *permitSearch {
 	s := &permitSearch{m: m, own: own, conn: canaryConnection{
 		network: m.cfg.Network, source: m.canarySource(address), port: int32(m.cfg.Port),
 	}}
-	list, err := s.list(ctx, pod)
-	s.beforeErr = err
+	s.beforeErr = s.read(ctx, pod)
 	// The policy of the test pod always permits warren at this time.
-	s.before = slices.DeleteFunc(list, func(np networkingv1.NetworkPolicy) bool { return np.UID == own })
+	s.policies = slices.DeleteFunc(s.policies, func(np networkingv1.NetworkPolicy) bool { return np.UID == own })
 	return s
 }
 
-// readLabels reads the labels that warren has at this time. They can change at
-// each time. If warren cannot read its namespace, it knows only the name of it.
-// If warren cannot read its pod, it knows only the labels of the configuration.
-func (s *permitSearch) readLabels(ctx context.Context) {
-	network, client := s.m.cfg.Network, s.m.cfg.Client.CoreV1()
-	s.conn.namespace = knownLabels{set: map[string]string{corev1.LabelMetadataName: network.WarrenNamespace}}
-	s.conn.pod = knownLabels{set: network.WarrenPodLabels}
+// read adds the network policies and the labels of this time. pod is the test
+// pod at this time: an admission webhook can add a label.
+//
+// If warren cannot read its namespace, it knows only the name of it. If warren
+// cannot read its pod, it knows only the labels of the configuration.
+func (s *permitSearch) read(ctx context.Context, pod *corev1.Pod) error {
+	network, client := s.m.cfg.Network, s.m.cfg.Client
+	list, err := client.NetworkingV1().NetworkPolicies(s.m.cfg.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list the network policies in the middle of the test: %w", err)
+	}
+	s.policies = append(s.policies, list.Items...)
+	s.conn.testPod = append(s.conn.testPod, knownLabels{set: pod.Labels, all: true})
 	if network.WarrenNamespace == "" {
 		// Warren is not a pod of the cluster.
-		return
+		return nil
 	}
-	var failed []string
-	if namespace, err := client.Namespaces().Get(ctx, network.WarrenNamespace, metav1.GetOptions{}); err != nil {
-		failed = append(failed, "read the namespace of warren: "+err.Error())
+	failed := func(cause string) {
+		if !slices.Contains(s.unknown, cause) {
+			s.unknown = append(s.unknown, cause)
+		}
+	}
+	ofNamespace := knownLabels{set: map[string]string{corev1.LabelMetadataName: network.WarrenNamespace}}
+	if namespace, err := client.CoreV1().Namespaces().Get(ctx, network.WarrenNamespace, metav1.GetOptions{}); err != nil {
+		failed("read the namespace of warren: " + err.Error())
 	} else {
-		s.conn.namespace = knownLabels{set: namespace.Labels, all: true}
+		ofNamespace = knownLabels{set: namespace.Labels, all: true}
 	}
+	ofPod := knownLabels{set: network.WarrenPodLabels}
 	if network.WarrenPodName == "" {
-		failed = append(failed, "the configuration does not have the name of the pod of warren")
-	} else if pod, err := client.Pods(network.WarrenNamespace).Get(ctx, network.WarrenPodName, metav1.GetOptions{}); err != nil {
-		failed = append(failed, "read the pod of warren: "+err.Error())
+		failed("the configuration does not have the name of the pod of warren")
+	} else if own, err := client.CoreV1().Pods(network.WarrenNamespace).Get(ctx, network.WarrenPodName, metav1.GetOptions{}); err != nil {
+		failed("read the pod of warren: " + err.Error())
 	} else {
-		s.conn.pod = knownLabels{set: pod.Labels, all: true}
+		ofPod = knownLabels{set: own.Labels, all: true}
 	}
-	if len(failed) > 0 {
-		s.unknown = strings.Join(failed, ", ")
-	}
+	s.conn.namespace = append(s.conn.namespace, ofNamespace)
+	s.conn.pod = append(s.conn.pod, ofPod)
+	return nil
 }
 
-// list returns the network policies of the namespace at this time that can
-// permit the connection. pod has the labels of the test pod at this time: an
-// admission webhook can add a label.
-func (s *permitSearch) list(ctx context.Context, pod *corev1.Pod) ([]networkingv1.NetworkPolicy, error) {
-	list, err := s.m.cfg.Client.NetworkingV1().NetworkPolicies(s.m.cfg.Namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("list the network policies in the middle of the test: %w", err)
-	}
-	s.readLabels(ctx)
-	return slices.DeleteFunc(list.Items, func(np networkingv1.NetworkPolicy) bool { return !s.conn.permittedBy(&np, pod.Labels) }), nil
+// found returns the policies that can permit warren.
+func (s *permitSearch) found() []networkingv1.NetworkPolicy {
+	return slices.DeleteFunc(slices.Clone(s.policies), func(np networkingv1.NetworkPolicy) bool { return !s.conn.permittedBy(&np) })
 }
 
 // result returns the result of a test whose connections are successful
 // without the policy of the test pod: errNotEnforced, or a
 // maybePermittedError if a network policy possibly permitted them.
 func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
-	after, err := s.list(ctx, pod)
-	if err != nil {
+	if err := s.read(ctx, pod); err != nil {
 		return maybePermittedError{error: err}
 	}
-	for i := range after {
-		if np := &after[i]; np.UID == s.own {
+	policies := s.found()
+	for i := range policies {
+		if np := &policies[i]; np.UID == s.own {
 			return maybePermittedError{error: fmt.Errorf("the network policy %s of the test pod still exists after its delete request, because it has finalizers (%s). "+
 				"It permits warren, thus the test has no result. Examine the program that must remove the finalizers", np.Name, nameList(np.Finalizers))}
 		}
@@ -298,15 +311,15 @@ func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
 	)
 	causes := "Refer to docs/isolation.md, section 4.5, for the other causes"
 	different := "a policy that the network plugin applied only after that test"
-	if s.unknown != "" {
-		causes += ". Warren does not know all its labels, thus these names can include a policy that does not permit warren: " + s.unknown
+	if len(s.unknown) > 0 {
+		causes += ". Warren does not know all its labels, thus these names can include a policy that does not permit warren: " + strings.Join(s.unknown, ", ")
 		different = "a new label that warren cannot read"
 	}
 	// names has each policy. usual is true if one of them was not in the last
 	// test with the proof.
 	var names []string
 	usual := false
-	for _, np := range slices.Concat(s.before, after) {
+	for _, np := range policies {
 		names = append(names, np.Name)
 		usual = usual || !s.refusedBefore(&np)
 	}
@@ -370,8 +383,8 @@ func (s *permitSearch) keepPolicies() {
 	if s.beforeErr != nil {
 		return
 	}
-	generations := make(map[types.UID]int64, len(s.before))
-	for _, np := range s.before {
+	generations := map[types.UID]int64{}
+	for _, np := range s.found() {
 		generations[np.UID] = np.Generation
 	}
 	s.m.classMu.Lock()

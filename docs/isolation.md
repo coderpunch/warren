@@ -497,9 +497,10 @@ Warren examines each NetworkPolicy object of the sandbox namespace, in its state
 
 - The name and the owner of a policy are not important. A policy that warren accepts also counts.
 - Warren compares the `from` of a rule with the labels that its namespace and its pod have at these two times. It reads them with the permissions of section 9.
+- The policies and the labels can change between these two times, and a network plugin does not always apply the changes in sequence. Thus warren compares each policy with the labels of the two times, and not only with the labels of the same time.
 - Warren does not have all data for the three conditions. A policy that warren cannot exclude counts as a policy that can permit warren (section 4.5).
 - Such a policy also counts when it was in an earlier test with the proof. The cluster refused warren in that test, but the policy can permit warren now, for example because the network plugin applied it only after that test. Warren cannot know if this is the cause, or if the network plugin stopped.
-- In that case, the problem text tells you to examine the network plugin first, and the log record has the level ERROR. The condition is that the last test with the proof had each of the policies with the same rules, and that the address and the labels of warren did not change. The class of that test is not important. Warren keeps the data for this in its memory. It has no such data after a new start.
+- In that case, the problem text tells you to examine the network plugin first, and the log record has the level ERROR. The condition is that warren could not exclude these policies in the last test with the proof, and that their rules and the address and the labels of warren did not change. A label that warren could read in only one of the two tests counts as a change. The class of that test is not important. Warren keeps the data for this in its memory. It has no such data after a new start.
 
 The test is not possible in these conditions, for example:
 
