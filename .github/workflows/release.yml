@@ -54,7 +54,7 @@ env:
   KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
   # The exact cosign version. The action sigstore/cosign-installer installs
   # it and examines the file. docs/install.md, section 2, names this version.
-  COSIGN_VERSION: v3.1.5
+  COSIGN_VERSION: v3.1.7
   # The exact Syft version for the SBOM. The action anchore/sbom-action
   # installs it with the installer of that Syft release. Syft 1.57.2 writes
   # SPDX 2.3. Thus the predicate type of the SBOM attestation is
