@@ -23,7 +23,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 PYTHON="${PYTHON:-python3}"
-TERMINAL=ghcr.io/open-webui/open-terminal:0.18.1
+TERMINAL=ghcr.io/open-webui/open-terminal:0.19.4
 CHART=../../deploy/helm/warren
 NODE=warren-dev-control-plane
 export KUBE_CONTEXT="${KUBE_CONTEXT:-}" RUNTIME_CLASS="${RUNTIME_CLASS:-}" STORAGE_CLASS="${STORAGE_CLASS:-}"
