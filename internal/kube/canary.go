@@ -930,14 +930,16 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 			"namespace", m.cfg.Network.WarrenNamespace, "labels", m.cfg.Network.WarrenPodLabels, "error", err.Error(), "runtime_class", class)
 	case errors.Is(err, errNotEnforced):
 		m.cfg.Logger.Error("THE CLUSTER DOES NOT APPLY NETWORK POLICIES. A pod with no permission could connect to a pod in the sandbox namespace. "+
-			"Warren starts no sandbox. Warren cannot see two other causes: a policy that is not a NetworkPolicy object of the API group networking.k8s.io in the sandbox namespace "+
-			"(for example a cluster-wide policy of the network plugin), and a pod of warren that uses the network of the node of the test pod. Examine these causes first. "+
+			"Warren starts no sandbox. Warren cannot see some other causes: a policy that is not a NetworkPolicy object of the API group networking.k8s.io in the sandbox namespace "+
+			"(for example a cluster-wide policy of the network plugin), a pod of warren that uses the network of the node of the test pod, "+
+			"and a network plugin that applies a change only after more than 20 seconds. Examine these causes first. "+
 			"Then install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "runtime_class", class)
 	case warn:
 		level := slog.LevelWarn
 		if permitted.refusedBefore {
-			// The network plugin possibly stopped. The sandboxes that operate
-			// then have no isolation, and they continue.
+			// The network plugin possibly stopped. The sandboxes then have no
+			// isolation, and the class keeps its proof. If warren accepts the
+			// policies, new sandboxes of the class also start.
 			level = slog.LevelError
 		}
 		m.cfg.Logger.Log(ctx, level, "warren cannot test if the cluster applies network policies", "error", err.Error(), "runtime_class", class)

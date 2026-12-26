@@ -684,7 +684,7 @@ func TestPoliciesOfTheLastProof(t *testing.T) {
 		}, names: "router", same: true},
 		"different rules":                 {change: func(e *testEnv) { e.writePolicy("router", allowAll) }, names: "router"},
 		"different rules during the test": {during: func(e *testEnv) { e.writePolicy("router", allowAll) }, names: "router"},
-		"a new policy":                    {change: func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }, names: "platform-allow"},
+		"a new policy":                    {change: func(e *testEnv) { e.writePolicy("platform-allow", allowAll) }, names: "platform-allow, router"},
 		"the same name": {change: func(e *testEnv) {
 			e.deletePolicy("router")
 			e.writePolicy("router", allowRouter)

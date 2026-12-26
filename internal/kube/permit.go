@@ -242,27 +242,27 @@ func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
 		item   = "add the item {key: " + LabelCanary + ", operator: DoesNotExist} to the matchExpressions of the podSelector. "
 		causes = "Refer to docs/isolation.md, section 4.5, for the other causes"
 	)
-	var names, refused []string
+	// names has each policy. usual is true if one of them was not in the last
+	// test with the proof.
+	var names []string
+	usual := false
 	for _, np := range slices.Concat(s.before, after) {
-		if s.refusedBefore(&np) {
-			refused = append(refused, np.Name)
-		} else {
-			names = append(names, np.Name)
-		}
+		names = append(names, np.Name)
+		usual = usual || !s.refusedBefore(&np)
 	}
 	switch {
-	case len(names) > 0:
+	case usual:
 		return maybePermittedError{error: fmt.Errorf(found+"Each of them must not select the test pod, or must not permit warren. "+
 			"To exclude the test pod, "+item+"If these policies do not permit warren, the cluster possibly does not apply network policies. "+causes,
 			s.m.cfg.Namespace, nameList(names))}
 	case s.beforeErr != nil:
 		// A policy that is gone now possibly permitted the connections.
 		return maybePermittedError{error: s.beforeErr}
-	case len(refused) > 0:
+	case len(names) > 0:
 		return maybePermittedError{refusedBefore: true, error: fmt.Errorf(found+"An earlier test with the proof had the same policies, and the cluster refused warren. "+
 			"Thus examine the network plugin first: the cluster possibly does not apply network policies. "+
 			"A different cause is, for example, a new label of the namespace of warren. "+
-			"To get a result, exclude the test pod from these policies: "+item+causes, s.m.cfg.Namespace, nameList(refused))}
+			"To get a result, exclude the test pod from these policies: "+item+causes, s.m.cfg.Namespace, nameList(names))}
 	}
 	return errNotEnforced
 }

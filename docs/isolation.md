@@ -644,19 +644,20 @@ But a request must get to warren first. If the readiness probe of the warren pod
 
 - It examines connections to a pod, not connections from a pod. A test of the connections from a pod needs a control step: the test pod must first get a connection to a destination in the cluster. That needs a rule that permits connections from the sandbox namespace, and such a rule makes the isolation weaker. Without the control step, a destination that does not answer gives the same result as a refused connection. Thus warren has no such test. The cluster check examines that direction (section 2.3.9).
 - It examines one node for each class, and only the first address of the test pod.
-- While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. Each class with the proof keeps it for all that time. If the network plugin stopped, the sandboxes thus continue with no isolation. Exclude the test pod from the policy (section 3.6).
+- While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. Each class with the proof keeps it for all that time. If the network plugin stopped, the sandboxes thus continue with no isolation. If warren accepts the policy (`--accepted-network-policies`), new sandboxes also start, and they also have no isolation. Exclude the test pod from the policy (section 3.6).
 - Warren cannot exclude the network policies of the next list. They count as policies that can permit warren, also when they do not permit it:
   - A `from` with a namespace label that warren does not know. Warren knows only the label `kubernetes.io/metadata.name` of its namespace, because it has no permission to read Namespace objects.
   - A `from` with a pod label of warren that is not in the flag `--warren-pod-labels`.
   - A rule with the name of a TCP port in place of its number. The test pod has no port with a name, but some network plugins then permit a port of a different pod, or all ports.
   - A rule for the TCP port 15008 or 4143. On such a port, the proxy of a service mesh gets the connections for all ports of a pod. Examples are Istio in the ambient mode, and Linkerd.
   - A rule with a network that has a form that warren cannot compare, for example `10.0.0.0/08`.
-- A policy that did not permit warren in an earlier test can permit it after one of three changes: a new label of the namespace of warren, a new label of the pod of warren, or a new address of warren.
-- Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times.
+- A policy that did not permit warren in an earlier test can permit it after one of three changes: a new label of the namespace of warren, a new label of the pod of warren, or a new address of warren. The network plugin can also apply a new policy only after a test. That test then has the proof, although the policy permits warren.
+- Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times. If such a policy permits warren, the result is "the cluster does not apply network policies".
 - A fault of the network in step 4 can look like a refused connection. The fault must continue for a minimum of 8 seconds, because 3 connections with 4 seconds between them must fail. If the fault stops before the end of step 5, the test shows the proof, also on a cluster that does not apply network policies, and also while a network policy permits warren. The next test comes after one hour.
-- Warren cannot see two causes of a successful connection in step 4. The result is then "the cluster does not apply network policies" on a correct cluster, and the log record names the two causes:
+- Warren cannot see some causes of a successful connection in step 4. The result is then "the cluster does not apply network policies" on a correct cluster, and the log record names these causes:
   - A policy of a different type permits warren, for example a cluster-wide policy of the network plugin.
   - The pod of warren uses the network of the node of the test pod. Some network plugins permit each connection from the node of a pod.
+  - The network plugin applies the delete of step 3 only after more than 20 seconds. An example is a program of the network plugin that starts again on the node at that time. The next test comes after one minute, and it then shows the proof.
 - Some network plugins apply a policy to a new pod some seconds after its start. In that time the pod has no isolation. Warren writes a warning if a connection in step 4 is successful 3 seconds or more after the delete of the policy. Warren waits 4 seconds between two attempts, thus it does not find a shorter delay. On the AWS VPC CNI, use the strict mode.
 
 ## 5. Checks at the start of warren
