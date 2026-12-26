@@ -242,9 +242,9 @@ The code and the text are information for the user. They are not proof that warr
 ```go
 // Lease, in internal/backend:
 
-// Done returns a channel that closes when the sandbox stops, or when the
-// backend decides to stop it. The holder of the lease must then end its
-// use of the sandbox.
+// Done returns a channel that closes when the sandbox stops or gets a new
+// address, or when the backend decides to stop it. The holder of the
+// lease must then end its use of the address.
 Done() <-chan struct{}
 
 // Cause returns a short text for the client. It is valid after Done closes.
@@ -341,7 +341,7 @@ Thus the decision to stop a pod is also a record in Kubernetes, and each process
 - `podChanged` gets a new rule. The rule applies when an event shows a pod with this annotation, a pod with a deletion time, or the removal of a pod. The handler then calls `announceLocked` for the UID of that pod, with the reason of the annotation.
 - Thus a process gives the notice also for a stop that a different process decided. It gives the notice also for a stop that warren did not decide, for example a delete by a person or by Kubernetes.
 - After a gap in the pod watch, one update event can replace a pod with a new pod of the same name. The UID then changes, and no delete event comes. The handler does for the old pod what it does for the removal of a pod.
-- A pod can get a new address with the same UID, for example when its node starts again. The leases with the old address then get the notice. While the pod watch does not operate, warren reads the pod before each request (`isolation.md`, section 10). A read that shows that the pod is gone or has a new address also gives the notice.
+- A pod can get a new address with the same UID, for example when its node starts again. The leases with the old address then get the notice. While the pod watch does not operate, warren reads the pod before each request (`isolation.md`, section 10). A read that shows that the pod is gone or has a new address also gives the notice. A lease that started with no reply of the Kubernetes API gets this read also when no new request comes.
 - `tryAcquire` gives no lease on a pod that has the annotation. The caller waits, as it does for a pod in deletion. The rule is in the first `switch` of `tryAcquire` and in its last hold of `m.mu`.
 - `startBy` handles a pod that has the annotation as it handles a pod in deletion. It does not return at its first test. It calls `waitGone` for the UID of the pod, and then it starts the sandbox.
 - `startBy` does not call `deletePod` for such a pod. The process that decided the stop sends the delete request. After a delete request that failed, the next run of the reaper sends it (section 3.7.6).
@@ -415,8 +415,9 @@ An idle pod has no lease in the process that decides the stop. Thus `announceLoc
 - If warren sent a part of the response, the cancel stops the copy of the response. The reverse proxy then ends the connection to the client (`http.ErrAbortHandler`), as for each failure in a response.
 - The sandbox possibly did a part of the request before the cancel. Warren cannot know this.
 - The next request gets the result of the table in section 3.4.
-- `serveOpenAPI` also has a lease while it reads the document of the sandbox. It does not wait for `Done`. The read has a limit of 2 seconds, and `Release` counts as `Notified`.
-- If that read fails because of the stop, the reply is the complete tool list, as at this time.
+- `serveOpenAPI` also has a lease while it reads the document of the sandbox. The read has a limit of 2 seconds, and it stops on `Done`. `Release` counts as `Notified`.
+- If that read stops, the reply is the complete tool list, as at this time.
+- Warren reads a maximum of 4 documents at the same time. A request that must wait for its turn has no lease in that time.
 
 ## 4. Changes
 
@@ -432,7 +433,7 @@ An idle pod has no lease in the process that decides the stop. Thus `announceLoc
 | `internal/backend/backend_test.go` | New. The test of the lease of `Static` (section 5). |
 | `internal/proxy/ws.go` | The relay acts on `Done` and calls `Notified`. `finish` examines `Done` when the sandbox side stops first. `ServeWS` acts on `Done` from the time at which it has the lease. It counts the kind `stopped` when `refuse` sends the code 1012 (section 3.7.1). |
 | `internal/proxy/proxy.go` | `serveRoute` cancels the request to the sandbox on `Done`, with the cause `errSandboxStopped`. `errorHandler` examines that cause first, and writes the status 503 (section 3.7.8). |
-| `internal/proxy/openapi.go` | No change (section 3.7.8). |
+| `internal/proxy/openapi.go` | The read of the document of a sandbox stops on `Done` (section 3.7.8). |
 | `internal/metrics/metrics.go` | No new metric. New label values: the reasons `max_lifetime`, `api_restart`, and `other` in `warren_sandbox_reaps_total`, and the kind `stopped` in `warren_proxy_errors_total`. |
 | `internal/api/api.go` | The fields `IdleTimeout` and `MaxLifetime` of `Handler`. The fields `idle_timeout_minutes` and `max_lifetime_minutes` in the template data (section 3.6). |
 | `internal/kube/reaper.go` | The function `maxLifetime` and the new case, with the warning for a pod that is not ready (section 3.3). The list of stops, with `awaitNotice` and `sendDelete` after `reconcileNetworkPolicies` (section 3.7.4). The case for a pod with the annotation (section 3.7.5). The count of leases comes from the set. |
@@ -516,7 +517,7 @@ The column "Package" gives the package of each test.
 | An HTTP request with no response data gets the status 503, the text, and the header `Retry-After: 5` on `Done`. It calls `Notified`. The record `access` has the detail `sandbox stopped: ` with the text, and the metric has the kind `stopped`. | `internal/server` | R7, section 3.7.8 |
 | An HTTP request whose client goes away while `Done` is open gets the status 499 in the log, as at this time. | `internal/server` | Section 3.7.8 |
 | An HTTP response is in progress on `Done`: the response stops, and the client gets no second status. | `internal/server` | Section 3.7.8 |
-| `GET /openapi.json`, and `Done` closes in the read of the document of the sandbox: the reply is the complete tool list. | `internal/server` | Section 3.7.8 |
+| `GET /openapi.json`, and `Done` closes in the read of the document of the sandbox: the reply is the complete tool list. If the sandbox does not answer, the lease ends immediately, and not at the limit of the read. | `internal/server` | Section 3.7.8 |
 | `max_lifetime_minutes` is 90 for `maxLifetime: 90m`, and 2 for `90s`. With no key, it is 0 for the flag value 0, and 480 for `--max-lifetime=8h`. It is 0 for `maxLifetime: 0` with the flag value `8h`. A value in `defaults` applies to a policy with no key. | `internal/api` | Section 3.6 |
 | `idle_timeout_minutes` is 30 for a policy with no `idleTimeout` and the default of the flag. It is 0 for `idleTimeout: 0`, and 1 for `idleTimeout: 45s`. | `internal/api` | Section 3.6 |
 | The two fields are JSON integers, and they are in the `data` of each template of the list call and of the read call. | `internal/api` | Section 3.6 |

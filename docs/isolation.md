@@ -15,7 +15,7 @@ A sandbox runs code of a user or of a model. Warren treats that code as hostile.
 | Kubernetes API | A sandbox has no service account token. |
 | Key | Each pod has its own random API key in its own Secret. The key is valid for that pod only. |
 | Network, ingress | Only the pods of warren can connect to a sandbox, and only to the port of the server. |
-| Address | Warren sends a request only to the address of the pod of that user. If warren gets no changes of the pods from Kubernetes, it reads the pod before each request. There is one exception: the Kubernetes API does not answer (section 10). |
+| Address | Warren sends a request only to the address of the pod of that user. While warren knows that it gets no changes of the pods from Kubernetes, it reads the pod before each request. Section 10 gives the exceptions. |
 | Network, egress | A sandbox can connect to public addresses, or to nothing. It cannot connect to the cluster. |
 | Proof | Warren tests at its start, and each hour, that the cluster applies network policies. It does the test one time for each runtime class in use. It starts no sandbox of a class that has no proof (section 4). |
 
@@ -823,6 +823,7 @@ Optional permission in the namespace of warren, to let warren examine its own po
 When a pod is gone, Kubernetes can give its address to a different pod. A request to the old address then goes to the sandbox of a different user.
 That sandbox gets the request, the content of the files, and the key of the pod. It can also send a false reply.
 Thus warren must know that the address still belongs to the pod of the user.
+Warren makes a new connection to the sandbox for each request, and it sends the request one time only.
 
 Warren has a cache of the pods. The Kubernetes API sends each change of a pod to warren. This is the pod watch.
 While the pod watch operates, the cache is correct. Warren then uses the address in the cache.
@@ -838,6 +839,9 @@ The pod watch can stop:
 Warren then starts a new pod watch. The Kubernetes API first sends the changes that warren did not get. Thus warren uses its cache again 2 seconds after the start of the new pod watch.
 Each pod watch also has a normal end after 5 to 10 minutes. The same 2 seconds then apply.
 
+The changes that warren did not get can also come after these 2 seconds. The cache is then old until they come. An example is an instance of the Kubernetes API that is behind the other instances.
+Warren finds this condition only for a sandbox about which it has a newer reply of the Kubernetes API (section 10.1). Warren then does not use the older state in its cache. It reads the pod before each request to that sandbox until its cache has the changes.
+
 ### 10.1 Requests while the pod watch does not operate
 
 Before each request, warren reads the pod from the Kubernetes API. The result depends on the reply:
@@ -849,13 +853,20 @@ Before each request, warren reads the pod from the Kubernetes API. The result de
 | The Kubernetes API refuses the read, for example with the status 401 or 403. | The request waits. Warren writes a warning. |
 | The Kubernetes API does not answer. | Warren uses the last known address, and writes a warning. |
 
+Warren makes this read only for a pod that its cache shows as ready. A request for a different pod, for example for a new sandbox, waits until warren gets the changes of the pods again.
+
 - A request that waits operates as a request that waits for the start of its sandbox. At the end of its time, it gets the status 503 or the close code 1013.
 - These results are "does not answer": no connection, no reply in 2 seconds, the status 429, and each status of 500 or more. A reply that is not from the Kubernetes API is also such a result, for example a page of a proxy.
 - The requests to one sandbox share one read. The reply counts for 1 second.
-- After a read with no answer, no request waits for a read for 5 seconds. In that time, warren does a maximum of one read each second to find the end of the outage. Thus the first request in an outage can have a delay of 2 seconds. The same applies to the first request after 5 seconds with no request. All other requests have no delay.
-- Warren uses the last known address only for a pod whose key it examined before. If not, warren would send the key to an address that nothing confirms. Thus after a restart of warren or of the container, a request waits until the Kubernetes API answers.
-- The last known address can come from the last reply. If that reply showed that the pod is gone, the request waits.
+- After a read with no reply, no request waits for a read for 5 seconds. In that time, warren uses the last known address for all sandboxes. It does a maximum of one read each second to find the end of the outage.
+- This applies while the Kubernetes API answers no read. If it answers only some reads, warren continues to read, and each request can have a delay of up to 2 seconds.
+- A request that comes before the end of the first read with no reply waits a maximum of 2 seconds. The same applies to a request that comes more than 5 seconds after the end of the last read with no reply. All other requests have no delay.
+- Warren uses the last known address only for a pod whose key it examined before. If not, warren would send the key to an address that nothing confirms. If the container started again before the outage, and no request came after that, a request waits until the Kubernetes API answers.
+- Warren does not see a restart of the container in the outage. It then uses the key that it examined before.
+- If warren starts again in the outage, it is not ready: each request to a sandbox gets the status 503 until the Kubernetes API answers (section 4.4).
+- The last known address can come from the last reply. If that reply showed that the pod is gone, the request waits. It also waits if a newer reply showed that address for the pod of a different sandbox.
 - An open connection stays open. But a reply or the pod watch can show that the pod is gone or has a new address. The connection then gets the notice of section 7.2. A pod gets a new address when its node starts again.
+- A connection that started on the last known address has no confirmation. Warren tries to read its pod each 10 seconds, also with no new request, until the Kubernetes API answers.
 - Warren stays ready. The readiness address (section 4.4) does not show this condition.
 
 The rule for an API that does not answer is a decision of the owner of the project ([protocol.md](protocol.md), section 9.5, decision 8). An outage of the Kubernetes API thus does not stop the terminals.
