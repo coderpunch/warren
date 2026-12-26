@@ -923,6 +923,7 @@ The line numbers are approximate. They are the lines of the files before the cha
 | `templates.py` (specification 06) | The constants and the functions come from `common.py`. Each namespace name comes from a variable. `restart_warren` replaces the `kubectl rollout` commands. With `RUNTIME_CLASS`, step 5 also does the reads of row C18 (section 6.2.5). |
 | `kata.py` | New. Refer to section 6.2.5. |
 | `runtimeclass.py` | New. Refer to section 6.4. |
+| `faults.py` | New. Refer to section 6.5. |
 | `values-cluster.yaml` | New. Refer to section 6.2.2. |
 | `README.md` | The two modes, the variables, the rules of section 6.2.2, the lines `SKIP` and `INFO`, the inspections of section 6.3, and the limits. The rules N1 to N6 of section 6.2 for the manual checks. |
 
@@ -1065,20 +1066,22 @@ The time of the check:
 
 ### 6.5 The check `faults`
 
-`test/cluster/faults.py` is a check for the kind mode only. It examines warren while something around it is wrong. `run.sh` runs it as the last check of the default list, with the base values. It takes approximately 10 minutes. It needs no Kata and no runtime class.
+`test/cluster/faults.py` is a check for the kind mode only. It examines warren while something around it is wrong. `run.sh` runs it as the last check of the default list, with the base values and `limits.idleTimeout=10m`. In part 1, alice sends no request while the new process of warren waits for its next test. With the idle time of the base values (90 seconds), that process can stop her sandbox in this time. The check takes approximately 10 minutes. It needs no Kata and no runtime class.
 
 It is in this document because part 1 examines the result of O27. Parts 2 and 3 examine the rules of `isolation.md`, section 10, for an address that a different pod can get.
 
 | Part | Steps | Expected result |
 |---|---|---|
-| 1 | Alice has a sandbox. A network policy of a different owner selects all pods of the sandbox namespace and permits each source. Warren starts again. | The new process of warren is not ready. Its readiness page and its log give the name of the policy. The process with an earlier result continues, and alice uses her sandbox. A new sandbox does not start, because the configuration does not accept the policy. |
+| 1 | Alice has a sandbox. A network policy of a different owner selects all pods of the sandbox namespace and permits each source. Warren starts again. | The new process of warren is not ready. Its readiness page and its log give the name of the policy. The process with an earlier result continues, and its log also gives the name of the policy. After that record, alice uses her sandbox. A new sandbox does not start, because the configuration does not accept the policy. |
 | 1 | The policy gets the exception for the test pod (`isolation.md`, section 3.6). | The new process becomes ready, and alice has the same sandbox. |
 | 2 | The Role of warren loses `list` and `watch` for pods, and a reset ends the connections of warren to the API server. | Alice uses her sandbox that operates, and her open terminal operates. |
-| 2 | The pod of alice goes away, and a pod of a different namespace gets its address. Alice sends a read and a write, and opens a terminal. | The different pod gets no request, no key, and no text of alice. |
+| 2 | The pods of alice and bob go away, and two pods of a different namespace get their addresses. Alice sends a read and a write. Bob opens a terminal. | The two different pods get no request, no key, and no text of alice. |
 | 2 | The Role gets its verbs again. | Alice gets a new sandbox with her files. |
-| 3 | The API server refuses the connections of warren for 40 seconds, and then gives no answer for 80 seconds. | Each request of alice gets the status 200, and none takes 5 seconds. Alice keeps the same sandbox. Her open terminal and a new terminal operate, in that time and after it. |
+| 3 | The API server refuses the connections of warren for 40 seconds, and then gives no answer for 80 seconds. | Each request of alice gets the status 200, and none takes 5 seconds. Alice keeps the same sandbox. The log of warren shows that her requests use the last known address of the sandbox. Her open terminal operates, and also a new terminal that opens after that record, in that time and after it. |
 
 Part 2 needs Calico: the annotation `cni.projectcalico.org/ipAddrs` gives a pod the address. `setup.sh` installs Calico.
+
+Part 2 needs two users. After the answer that a pod is gone, warren sends nothing more to that pod. The requests of alice give that answer, thus a terminal of alice after them examines nothing. The two different pods also get a control request of the program. Without it, an empty log does not show that no request came.
 
 ## 7. Changes
 
@@ -1105,7 +1108,7 @@ Cluster checks, in `test/cluster/`:
 | File | Change |
 |---|---|
 | `run.sh`, `isolation.py`, `storage.py`, `lifecycle.py`, `templates.py`, `README.md` | The changes of section 6.2.3. |
-| `common.py`, `kata.py`, `runtimeclass.py`, `values-cluster.yaml` | New files (sections 6.2.1, 6.2.2, 6.2.5, and 6.4). |
+| `common.py`, `kata.py`, `runtimeclass.py`, `faults.py`, `values-cluster.yaml` | New files (sections 6.2.1, 6.2.2, 6.2.5, 6.4, and 6.5). |
 
 Documents:
 
@@ -1134,10 +1137,10 @@ Documents:
 | `docs/install.md` (specification 02) | One paragraph: the runtime class, the result for each class in `/readyz`, and the metrics for an alert. It refers to `isolation.md`. Sections 3.4, 6, 6.1, and 9.1: the network policies that permit warren, and the read of `/readyz` before an upgrade (section 5.2.9). The file `NOTES.txt` of the chart also tells about a line after `ok`. |
 | `docs/feature-parity.md`, section 9, row "Runtime class" | Remove the sentence "No test starts a sandbox with a runtime class on a cluster." Remove the sentence that starts with "Not in the code at this time:". Say that warren does one test of the network plugin for each runtime class in use, and that the check `runtimeclass` starts a sandbox with a runtime class on the kind cluster. The Kata configuration is "tested" only after the record of section 6.3 exists. The row then gives the date and the commit of the record (rule N6). |
 | `docs/feature-parity.md`, section 14, row of the NetworkPolicy objects | Remove the last three sentences of the note. The first of them is "The test pod has no runtime class at this time." Write in their place: "Warren does one test for each runtime class in use (`isolation.md`, section 4)." |
-| `docs/specs/01-end-to-end-test.md`, section 7 | The value 200 of `timeout-minutes`, and the time of the check `runtimeclass` (section 6.4). The rule for the default list of `run.sh` has the exception of the check `kata` (section 6.2.1). |
-| `docs/specs/02-helm-chart-and-image.md`, section 7.3 | Steps 3 and 4 refer to the policy file and the values file of the run (section 6.2.1). The row `isolation` gives the blocked address in the values file of the run. The rows `runtimeclass` and `kata`. The default sequence ends with `runtimeclass`. The section refers to the second mode of section 6.2. The rule for a new check has the exception of the check `kata`. |
+| `docs/specs/01-end-to-end-test.md`, section 7 | The value 200 of `timeout-minutes`, and the times of the checks `runtimeclass` and `faults` (sections 6.4 and 6.5). The rule for the default list of `run.sh` has the exception of the check `kata` (section 6.2.1). |
+| `docs/specs/02-helm-chart-and-image.md`, section 7.3 | Steps 3 and 4 refer to the policy file and the values file of the run (section 6.2.1). The row `isolation` gives the blocked address in the values file of the run. The rows `runtimeclass`, `faults`, and `kata`. The default sequence ends with `faults`. The section refers to the second mode of section 6.2. The rule for a new check has the exception of the check `kata`. |
 | `docs/specs/README.md`, section 1, and `docs/specs/06-writable-templates.md`, the status line and sections 4, 7.6, 9, and 13 (O13) | The texts that said that the work of 07 comes later now describe the result: the warning of section 5.4 for `templates.base`, the readiness of section 5.2.6, and the count and the functions of section 5.3. |
-| `.github/workflows/e2e.yml` (specification 01) | The key `timeout-minutes` gets a value that includes the time of the check `runtimeclass`: a maximum of 50 minutes more (section 6.4). The rule is in specification 01, section 7. |
+| `.github/workflows/e2e.yml` (specification 01) | The key `timeout-minutes` gets a value that includes the times of the check `runtimeclass`, a maximum of 50 minutes more (section 6.4), and of the check `faults`, approximately 10 minutes more (section 6.5). The rule is in specification 01, section 7. |
 
 ## 8. Documentation
 

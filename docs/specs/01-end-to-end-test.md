@@ -592,7 +592,7 @@ The owner decided on 2026-11-28: the end-to-end test runs each night and on a ma
 - The check `runtimeclass` of specification 07 adds approximately 25 minutes, and a maximum of 50 minutes (specification 07, section 6.4). Thus a run takes approximately 130 minutes, and a maximum of 155 minutes.
 - The check `faults` adds approximately 10 minutes (specification 07, section 6.5). Thus a run takes approximately 140 minutes, and a maximum of 165 minutes.
 - The work of specification 06 changed the value from 120 to 150. The work of specification 07 changed it from 150 to 200. The comment of the key in `e2e.yml` gives the time of each specification.
-- A specification that adds a cluster check or a case gives the time that it adds. If the run then takes more than the limit permits, that work also changes `timeout-minutes`. Specification 05, section 6.3, specification 06, sections 10.1 and 10.2, and specification 07, section 6.4, give such times.
+- A specification that adds a cluster check or a case gives the time that it adds. If the run then takes more than the limit permits, that work also changes `timeout-minutes`. Specification 05, section 6.3, specification 06, sections 10.1 and 10.2, and specification 07, sections 6.4 and 6.5, give such times.
 - A run is green only when the two scripts end with the status 0. A `SKIP` line that section 5 permits does not make a run fail.
 - It keeps these files as an artifact: the `.out` files of the two scripts, `test/e2e/warren-before-restart.log`, and the last logs of warren, of Open WebUI, and of the model server.
 - The workflow has only the permission `contents: read`. It uses no secret of the repository.

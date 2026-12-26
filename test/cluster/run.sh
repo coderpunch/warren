@@ -276,7 +276,10 @@ for check in "${checks[@]}"; do
     # The base values and no more values (section 6.4).
     runtimeclass) deploy "$check" ;;
     # It is the last check: it stops the packets from warren to the API server.
-    faults) deploy "$check" ;;
+    # In part 1, alice sends no request while a new process of warren waits for
+    # its next test. With the idle time of the base values, that process can
+    # stop her sandbox.
+    faults) deploy "$check" --set limits.idleTimeout=10m ;;
     kata) deploy "$check" ;;
   esac
   # The first line tells "common.py record" which run made the file. The sign

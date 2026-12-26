@@ -104,7 +104,7 @@ The script does these steps:
 | `templates` | `templates.rbac=true` |
 | `chart` | The file `values-chart.yaml` |
 | `runtimeclass` | None: the base values only |
-| `faults` | None: the base values only |
+| `faults` | `limits.idleTimeout=10m` |
 | `kata` | None |
 
 With no argument, the script does eight checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`, `runtimeclass`, `faults`.
@@ -313,7 +313,7 @@ kind delete cluster --name warren-dev
 - At its end, `storage.py` adds the policy `scheduled` to the ConfigMap, and uses the user `dave`. The schedule of the policy is one date and time, 8 minutes after the start of that part. No other check uses that policy or that user.
 - `kata.py` adds the policies `kata-small` and `kata-memory` to the ConfigMap before the policy `tuned`. It uses the users `kata-a`, `kata-b`, `kata-m`, `kata-q`, `kata-s`, and `kata-user`. No other check uses them. It makes three pods and one ResourceQuota in the sandbox namespace, and deletes them.
 - `runtimeclass.py` makes the RuntimeClass objects `warren-check-no-handler` and `warren-check-runc`, and adds the policies `no-class`, `no-handler`, and `class-ok` to the ConfigMap. It uses the users `rc-ok`, `rc-no-class`, `rc-no-handler`, and `rc-new`. No other check uses them. At its end, it deletes the objects and removes the policies.
-- `faults.py` uses the users `alice` and `bob`. It makes the network policy `warren-check-allow` in the sandbox namespace, and the namespace `warren-check-outside` with one pod. It removes two verbs from the Role of warren, and it adds firewall rules on the node for the packets of warren to the API server. At the end of each part, it corrects all of this. If you stop the program in the middle of part 2 or part 3 with the signal `KILL`, a firewall rule can stay: then make the cluster again. The check is the last one of the default list.
+- `faults.py` uses the users `alice` and `bob`. It makes the network policy `warren-check-allow` in the sandbox namespace, and the namespace `warren-check-outside` with two pods. It removes two verbs from the Role of warren, and it adds firewall rules on the node for the packets of warren to the API server. At the end of each part, it corrects all of this, also after Ctrl+C and after the signal `TERM`. After the signal `KILL`, a part of this can stay: then make the cluster again. The check is the last one of the default list.
 - `key.yaml` has the Secret `warren-key` with a fixed connection key, for the kind mode. `common.py` has the same key in the constant `KIND_KEY`.
 - `nodeport.yaml` has the Service `warren-test` with the node ports 30080 and 30090, for the kind mode. It is not a part of the chart.
 - After the check `chart`, the cluster has no release of warren. The next check installs warren again.

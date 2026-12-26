@@ -843,7 +843,7 @@ For each check, `run.sh` does these steps. They replace the function `deploy` an
 | `lifetime` | None (specification 04) |
 | `templates` | `--set templates.rbac=true` (specification 06, section 10.1) |
 | `runtimeclass` | None (specification 07, section 6.4) |
-| `faults` | None (specification 07, section 6.5) |
+| `faults` | `--set limits.idleTimeout=10m` (specification 07, section 6.5) |
 | `kata` | None (specification 07, section 6.2.5) |
 
 `run.sh` with no argument does the checks in the sequence `isolation`, `storage`, `lifecycle`, `lifetime`, `templates`, `chart`, `runtimeclass`, `faults`. Specifications 04, 06, and 07 added `lifetime`, `templates`, `runtimeclass`, and `faults`. Specification 07, section 6.2, adds a second mode for a cluster that exists. This section describes the kind mode.

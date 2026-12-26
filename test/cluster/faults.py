@@ -9,7 +9,7 @@
 # sandbox goes to a different pod (docs/isolation.md, section 10, and
 # docs/threat-model.md, section 4.3).
 # Part 3: the API server does not answer (the same sections).
-import base64, contextlib, json, re, subprocess, sys, time
+import contextlib, json, re, signal, subprocess, sys, time
 import websockets
 from websockets.sync.client import connect
 import common
@@ -24,6 +24,12 @@ OUTSIDE = "warren-check-outside"
 TABLE = "warren_check"
 TEXT = "private text of alice"
 WARNING = "warren cannot test if the cluster applies network policies"
+# The start of the log record for a request that uses the last known address.
+SILENT = "the Kubernetes API does not answer, and the pod watch does not operate. "
+# A request of this program to a recording pod, as that pod prints it.
+CONTROL = ["GET", "/control", "", ""]
+# After the signal TERM, the program also corrects the cluster (the "finally" blocks).
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 # The open connections of the terminals.
 connections = contextlib.ExitStack()
 # This program answers each HTTP request with the status 200, and it prints
@@ -58,14 +64,14 @@ def call(user="alice", method="GET", path="/files/cwd", body=None, timeout=70):
 
 
 class Terminal:
-    """A terminal of alice with an open WebSocket. With no session, it makes one."""
+    """A terminal of a user with an open WebSocket. With no session, it makes one."""
 
-    def __init__(self, session=None):
+    def __init__(self, user="alice", session=None):
         self.count = 1000
-        session = session or json.loads(call(method="POST", path="/api/terminals")[1])["id"]
+        session = session or json.loads(call(user, "POST", "/api/terminals")[1])["id"]
         self.ws = connections.enter_context(connect(
-            common.ws_url(f"/api/terminals/{session}?user_id=alice"), proxy=None,
-            additional_headers={"X-User-Id": "alice", "X-Terminal-Template-Id": "personal", "X-Session-Id": "chat-1"}))
+            common.ws_url(f"/api/terminals/{session}?user_id={user}"), proxy=None,
+            additional_headers={"X-User-Id": user, "X-Terminal-Template-Id": "personal", "X-Session-Id": "chat-1"}))
         self.ws.send(json.dumps({"type": "auth", "token": common.KEY, "chat_id": "chat-1"}))
 
     def state(self):
@@ -85,8 +91,7 @@ class Terminal:
 
 
 def sandbox(user="alice"):
-    """The pod of the sandbox of a user that is not in deletion, or None. The
-    base values stop a sandbox after 90 seconds with no request."""
+    """The pod of the sandbox of a user that is not in deletion, or None."""
     p = [x for x in items("pods") if x["metadata"].get("annotations", {}).get(P + "context-id") == "user:" + user and "deletionTimestamp" not in x["metadata"]]
     return p[0] if p else None
 
@@ -113,7 +118,8 @@ def firewall(verdict):
     """A firewall rule on the node for the packets of the warren pod to the
     API server. The rule has a table of its own: Calico puts its rules before
     each other rule of a table that it uses, and they accept the packets of a
-    pod."""
+    pod. An old rule of this program goes away."""
+    firewall_off()
     address = common.warren_pods()[-1]["status"]["podIP"]
     r = node("nft", f"add table inet {TABLE}; add chain inet {TABLE} input {{ type filter hook input priority -10; }}; "
              f"add rule inet {TABLE} input {'ip6' if ':' in address else 'ip'} saddr {address} tcp dport 6443 counter {verdict}")
@@ -147,7 +153,7 @@ def measure(n):
 
 
 # ---------- part 1: a network policy of a different owner ----------
-s, b = call(method="POST", path="/files/write", body={"path": "/home/user/kept.txt", "content": "kept"})
+s, b = call(method="POST", path="/files/write", body={"path": "/home/user/kept.txt", "content": "a file of alice"})
 check("setup: alice has a sandbox with a file", s == 200, (s, b[:200]))
 alice = sandbox()
 old = {x["metadata"]["name"] for x in common.warren_pods()}
@@ -169,11 +175,15 @@ try:
           page[1].startswith("the test of the network policies is not complete: "), page)
     log = records(WARNING)
     check("part 1: the log of the new process gives the name of the policy", bool(log) and ALLOW in log[-1].get("error", ""), log[-1:])
+    # That process examines the policies each 30 seconds. Before that, it does
+    # not know the policy, and the next two checks examine nothing.
+    check("part 1: the log of the process with an earlier result gives the name of the policy", wait(lambda: any(ALLOW in common.read_log(x) for x in old), 60))
+    named()
     check("part 1: the process with an earlier result continues, and alice uses her sandbox", set(used) == {200} and uid(sandbox()) == uid(alice), used)
     s, b = call(user="bob")
     check("part 1: no new sandbox starts while the configuration does not accept the policy", s not in (0, 200) and sandbox("bob") is None, (s, b[:200]))
     policy({"matchExpressions": [{"key": P + "canary", "operator": "DoesNotExist"}]})
-    check("part 1: with the exception for the test pod, the new process becomes ready", common.warren_ready(200), page)
+    check("part 1: with the exception for the test pod, the new process becomes ready", common.warren_ready(200), readyz(common.warren_pods()[-1]))
 finally:
     kubectl("-n", SBX, "delete", "networkpolicy", ALLOW, "--ignore-not-found")
 time.sleep(5)
@@ -182,11 +192,9 @@ check("part 1: after the change of the process, alice has the same sandbox", s =
 check("part 1: without the policy, a new sandbox starts", wait(lambda: call(user="bob")[0] == 200, 90, 5))
 
 # ---------- part 2: the watch of the pods is broken ----------
-wait(lambda: call()[0] == 200, 90)
-alice = sandbox()
-address = alice["status"]["podIP"]
-secret = [e for e in alice["spec"]["containers"][0]["env"] if e["name"] == "OPEN_TERMINAL_API_KEY"][0]["valueFrom"]["secretKeyRef"]["name"]
-key = base64.b64decode(json.loads(kubectl("-n", SBX, "get", "secret", secret, "-o", "json"))["data"]["api-key"]).decode()
+users = ("alice", "bob")
+wait(lambda: all(call(user)[0] == 200 for user in users), 90)
+pods = {user: sandbox(user) for user in users}
 original = json.loads(kubectl("-n", SBX, "get", "role", "warren", "-o", "json"))
 rules = original["rules"]
 broken = [dict(r, verbs=[v for v in r["verbs"] if v not in ("list", "watch")]) if r["resources"] == ["pods"] else r for r in rules]
@@ -201,17 +209,37 @@ def role(value):
         "apiVersion": original["apiVersion"], "kind": "Role", "metadata": metadata, "rules": value}))
 
 
-def instance():
-    """The status of the sandbox of alice as warren knows it."""
-    s, _, b = common.call("GET", "/api/v1/terminals/templates/personal/instance?user_id=alice")
+def instance(user):
+    """The status of the sandbox of a user as warren knows it."""
+    s, _, b = common.call("GET", "/api/v1/terminals/templates/personal/instance?user_id=" + user)
     return json.loads(b).get("status") if s == 200 else s
 
 
-def requests():
-    """The HTTP requests that the recording pod got. The start of a WebSocket is such a request."""
-    return [json.loads(l[8:]) for l in kubectl("-n", OUTSIDE, "logs", "recorder").splitlines() if l.startswith("REQUEST ")]
+def replace(user):
+    """Delete the pod of a user, and give its address to a recording pod of a different namespace."""
+    kubectl("-n", SBX, "delete", "pod", pods[user]["metadata"]["name"], "--grace-period=1", "--wait=true")
+    kubectl("apply", "-f", "-", stdin=json.dumps({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "recorder-" + user, "namespace": OUTSIDE, "annotations": {"cni.projectcalico.org/ipAddrs": json.dumps([pods[user]["status"]["podIP"]])}},
+        "spec": {"terminationGracePeriodSeconds": 1, "containers": [{
+            "name": "recorder", "image": common.IMG, "imagePullPolicy": "IfNotPresent",
+            "command": ["/usr/local/bin/python3", "-I", "-u", "-c", RECORDER],
+            "readinessProbe": {"tcpSocket": {"port": 8000}, "periodSeconds": 1}}]}}))
 
 
+def ready_address(pod):
+    """The address of a pod with the condition Ready, or None."""
+    ready = {c["status"] for c in pod["status"].get("conditions", []) if c["type"] == "Ready"}
+    return pod["status"].get("podIP") if ready == {"True"} else None
+
+
+def requests(user):
+    """The HTTP requests that the recording pod of a user got. The start of a WebSocket is such a request."""
+    return [json.loads(l[8:]) for l in kubectl("-n", OUTSIDE, "logs", "recorder-" + user).splitlines() if l.startswith("REQUEST ")]
+
+
+# A run that somebody stopped can leave the namespace.
+kubectl("delete", "namespace", OUTSIDE, "--ignore-not-found", "--wait=true")
 kubectl("create", "namespace", OUTSIDE)
 terminal = Terminal()
 check("part 2: alice has a terminal", terminal.state() == "operates")
@@ -231,50 +259,64 @@ try:
     check("part 2: the watch is broken, and alice uses her sandbox that operates", all(s == 200 and "/home/user" in b for s, b in replies), replies)
     state = terminal.state()
     check("part 2: the watch is broken, and the terminal of alice operates", state == "operates", state)
-    kubectl("-n", SBX, "delete", "pod", alice["metadata"]["name"], "--grace-period=1", "--wait=true")
-    kubectl("apply", "-f", "-", stdin=json.dumps({
-        "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": "recorder", "namespace": OUTSIDE, "annotations": {"cni.projectcalico.org/ipAddrs": json.dumps([address])}},
-        "spec": {"terminationGracePeriodSeconds": 1, "containers": [{
-            "name": "recorder", "image": common.IMG, "imagePullPolicy": "IfNotPresent",
-            "command": ["/usr/local/bin/python3", "-I", "-u", "-c", RECORDER],
-            "readinessProbe": {"tcpSocket": {"port": 8000}, "periodSeconds": 1}}]}}))
-    kubectl("-n", OUTSIDE, "wait", "--for=condition=Ready", "pod/recorder", "--timeout=90s")
-    got = kubectl("-n", OUTSIDE, "get", "pod", "recorder", "-o", "jsonpath={.status.podIP} {.status.conditions[?(@.type=='Ready')].status}")
-    check("part 2: a different pod has the address of the removed sandbox", got == address + " True", (got, address))
-    check("part 2: warren did not see the delete of the sandbox", instance() == "running", instance())
+    # Warren also reads the pod of an open terminal. After an answer that a pod
+    # is gone, it sends nothing more to that pod. Thus the next request of
+    # alice, and the terminal of bob, must be the first to ask for their pods.
+    terminal.ws.close()
+    for user in users:
+        replace(user)
+    kubectl("-n", OUTSIDE, "wait", "--for=condition=Ready", "pod", "--all", f"--timeout={int(common.seconds(90))}s")
+    got = {x["metadata"]["name"]: ready_address(x) for x in items("pods", OUTSIDE)}
+    want = {"recorder-" + user: pods[user]["status"]["podIP"] for user in users}
+    check("part 2: two different pods have the addresses of the removed sandboxes", got == want, (got, want))
+    states = [instance(user) for user in users]
+    check("part 2: warren did not see the delete of the sandboxes", states == ["running", "running"], states)
     replies = [call(timeout=15), call(method="POST", path="/files/write", body={"path": "/home/user/x.txt", "content": TEXT}, timeout=15)]
     check("part 2: alice gets no reply of the different pod", not any("recorder" in b for _, b in replies), replies)
     # Warren accepts the WebSocket, and then waits for the sandbox.
-    late = Terminal("warren-check")
+    late = Terminal("bob", "warren-check")
     time.sleep(5)
     late.ws.close()
-    got = requests()
-    check("part 2: the different pod gets no request, no key, and no text of alice", not got,
-          f"{len(got)} requests, {len([r for r in got if key in r[2]])} with the key, {len([r for r in got if TEXT in r[3]])} with the text")
+    # Without a control request, an empty log does not show that no request came.
+    for user in users:
+        node("curl", "-sS", "-m", "5", f"http://{pods[user]['status']['podIP']}:8000/control")
+    got = [requests(user) for user in users]
+    check("part 2: the two different pods get no request, no key, and no text of alice", got == [[CONTROL], [CONTROL]],
+          [f"{r.count(CONTROL)} control requests, {len(r) - r.count(CONTROL)} requests of warren: {len([x for x in r if x[2]])} with a key, {len([x for x in r if TEXT in x[3]])} with the text" for r in got])
 finally:
     firewall_off()
     role(rules)
-    kubectl("delete", "namespace", OUTSIDE, "--wait=true")
-start = time.time()
-check("part 2: after the repair of the Role, alice gets a new sandbox", wait(lambda: call()[0] == 200, 180) and uid(sandbox()) not in (None, uid(alice)))
+    start = time.time()
+    kubectl("delete", "namespace", OUTSIDE, "--wait=false")
+check("part 2: after the repair of the Role, alice gets a new sandbox", wait(lambda: call()[0] == 200, 180) and uid(sandbox()) not in (None, uid(pods["alice"])))
 info("part 2: seconds from the repair to the new sandbox", round(time.time() - start))
 s, b = call(path="/files/read?path=/home/user/kept.txt")
-check("part 2: the new sandbox has the file of alice", s == 200 and "kept" in b, (s, b[:200]))
+check("part 2: the new sandbox has the file of alice", s == 200 and "a file of alice" in b, (s, b[:200]))
 
 # ---------- part 3: the API server does not answer ----------
+def silent():
+    """The number of log records for requests that use the last known address.
+    Warren writes a maximum of one record each minute."""
+    return len([r for r in records() if r.get("msg", "").startswith(SILENT)])
+
+
 wait(lambda: call()[0] == 200, 90)
 alice = sandbox()
 terminals = [Terminal()]
 for name, n, verdict in (("refuses the connections of warren", 40, "reject with tcp reset"), ("does not answer", 80, "drop")):
+    before = silent()
     firewall(verdict)
     try:
-        terminals.append(Terminal())
         bad, count, longest = measure(n)
+        # Warren finds the loss of its connections after some time. Before
+        # that, it uses its pod cache, and a new terminal examines nothing.
+        last_known = wait(lambda: call()[0] and silent() > before, 60, 1)
+        terminals.append(Terminal())
         lost, states = packets(), [t.state() for t in terminals]
     finally:
         firewall_off()
     check(f"part 3: the API server {name}: the node takes the packets of warren", lost > 0, lost)
+    check(f"part 3: the API server {name}, and warren uses the last known address of the sandbox", last_known)
     check(f"part 3: the API server {name} for {n} seconds, and alice uses her sandbox", count > n / 3 and not bad, bad[:5])
     check(f"part 3: the API server {name}, and no request of alice takes 5 seconds", longest < 5, (count, longest))
     check(f"part 3: the API server {name}, and each terminal of alice operates, also a new one", set(states) == {"operates"}, states)
