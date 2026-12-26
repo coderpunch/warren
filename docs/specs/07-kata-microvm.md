@@ -905,7 +905,7 @@ The line numbers are approximate. They are the lines of the files before the cha
 | File and lines | Change |
 |---|---|
 | `run.sh`, lines 10-11 and 17-47 | The two modes, the inputs, and the variables of section 6.2.1. The image build and the image copy are only for the kind mode. |
-| `run.sh`, lines 28-36 and 49-62 | The policy file of the run, the rules of section 6.2.2, and the names `kata` and `runtimeclass`. The names and the default list of each mode (section 6.2.1). The result line of a check also has the number of `SKIP` lines. |
+| `run.sh`, lines 28-36 and 49-62 | The policy file of the run, the rules of section 6.2.2, and the names `kata`, `runtimeclass`, and `faults`. The names and the default list of each mode (section 6.2.1). The result line of a check also has the number of `SKIP` lines. |
 | `common.py` | New. Refer to section 6.2.1. |
 | `isolation.py`, lines 5-7, 14-23, and 63-64; `storage.py`, lines 5-8, 13-15, and 31-35; `lifecycle.py`, lines 6-9, 13-15, 32, and 35 | The constants and the functions come from `common.py`. Each namespace name comes from a variable. |
 | `lifecycle.py`, line 99 | The WebSocket address comes from `WARREN_URL`. |

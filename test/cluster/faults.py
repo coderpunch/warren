@@ -280,7 +280,13 @@ try:
     # Without a control request, an empty log does not show that no request came.
     for user in users:
         node("curl", "-sS", "-m", "5", f"http://{pods[user]['status']['podIP']}:8000/control")
-    got = [requests(user) for user in users]
+
+    def complete():
+        global got
+        got = [requests(user) for user in users]
+        return all(CONTROL in r for r in got)
+
+    wait(complete, 10, 1)
     check("part 2: the two different pods get no request, no key, and no text of alice", got == [[CONTROL], [CONTROL]],
           [f"{r.count(CONTROL)} control requests, {len(r) - r.count(CONTROL)} requests of warren: {len([x for x in r if x[2]])} with a key, {len([x for x in r if TEXT in x[3]])} with the text" for r in got])
 finally:
@@ -311,8 +317,13 @@ for name, n, verdict in (("refuses the connections of warren", 40, "reject with 
         # Warren finds the loss of its connections after some time. Before
         # that, it uses its pod cache, and a new terminal examines nothing.
         last_known = wait(lambda: call()[0] and silent() > before, 60, 1)
-        terminals.append(Terminal())
-        lost, states = packets(), [t.state() for t in terminals]
+        states = []
+        try:
+            terminals.append(Terminal())
+        except Exception as e:
+            states.append(f"no new terminal: {type(e).__name__} {e}")
+        lost = packets()
+        states += [t.state() for t in terminals]
     finally:
         firewall_off()
     check(f"part 3: the API server {name}: the node takes the packets of warren", lost > 0, lost)
