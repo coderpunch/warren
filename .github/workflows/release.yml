@@ -43,7 +43,7 @@ env:
   # helm-<version>-linux-amd64.tar.gz and helm-<version>-linux-arm64.tar.gz,
   # from the .sha256sum files of the Helm release. Keep the version and the
   # amd64 checksum the same as in ci.yml and e2e.yml.
-  HELM_VERSION: v4.3.2
+  HELM_VERSION: v4.3.3
   HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
   HELM_SHA256_ARM64: df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0
   # The exact kind version for test/cluster/setup.sh, as in e2e.yml. With a
