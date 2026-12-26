@@ -7,17 +7,19 @@ package kube
 // for the tests that count test pods.
 const oneClass = "policies:\n  - {id: personal, name: Personal, scope: user}\n"
 
-// setEnforcement gives the result r to each runtime class of the list.
+// setEnforcement gives the result r to each runtime class of the list. A
+// result has no problem text.
 func (m *Manager) setEnforcement(r int32) {
 	m.syncClasses(m.classList(), m.canaryNow())
 	m.classMu.Lock()
 	defer m.classMu.Unlock()
 	for _, st := range m.classes {
-		st.result = r
+		st.result, st.problem = r, ""
 	}
 }
 
-// setClassResult gives the result r to one runtime class.
+// setClassResult gives the result r to one runtime class. A result has no
+// problem text.
 func (m *Manager) setClassResult(class string, r int32) {
 	m.classMu.Lock()
 	defer m.classMu.Unlock()
@@ -26,7 +28,7 @@ func (m *Manager) setClassResult(class string, r int32) {
 		st = &classState{result: enforcementUnknown, due: m.canaryNow()}
 		m.classes[class] = st
 	}
-	st.result = r
+	st.result, st.problem = r, ""
 }
 
 // enforcementOf returns the result of one runtime class.

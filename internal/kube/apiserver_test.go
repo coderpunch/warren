@@ -66,6 +66,8 @@ var policyResource = networkingv1.SchemeGroupVersion.WithResource("networkpolici
 //
 //   - Each write that changes the policy gives it a new resource version.
 //   - An update with no change keeps the resource version.
+//   - A new policy has the generation 1, and each write that changes its
+//     rules gives it the next generation.
 //   - An update with a resource version that is not the current version gets
 //     the status 409. An update with no resource version has no condition.
 //
@@ -75,6 +77,7 @@ func (e *testEnv) strictNetworkPolicies() {
 	e.client.PrependReactor("create", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		np := action.(k8stesting.CreateAction).GetObject().(*networkingv1.NetworkPolicy)
 		np.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
+		np.Generation = 1
 		return false, nil, nil
 	})
 	e.client.PrependReactor("update", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -88,7 +91,10 @@ func (e *testEnv) strictNetworkPolicies() {
 			e.policyConflicts.Add(1)
 			return true, nil, apierrors.NewConflict(networkingv1.Resource("networkpolicies"), np.Name, errors.New("the object has been modified"))
 		}
-		np.ResourceVersion = cur.ResourceVersion
+		np.ResourceVersion, np.Generation = cur.ResourceVersion, cur.Generation
+		if !apiequality.Semantic.DeepEqual(np.Spec, cur.Spec) {
+			np.Generation++
+		}
 		if !apiequality.Semantic.DeepEqual(np, cur) {
 			np.ResourceVersion = strconv.FormatInt(e.version.Add(1), 10)
 		}

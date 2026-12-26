@@ -21,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -42,6 +43,8 @@ import (
 //     time, the cluster does not apply network policies, and warren starts
 //     no sandbox. This result needs the policy of the namespace. If that
 //     policy is absent or changes during the step, the test has no result.
+//     A policy of a different owner can permit the connection on a correct
+//     cluster. The test then also has no result: refer to permit.go.
 //  3. Warren makes the policy again, and it must get a connection again. A
 //     connection can fail for a different cause: the pod is gone, or warren
 //     has a fault of its own. Without this step, such a failure would look
@@ -104,9 +107,16 @@ const (
 type classState struct {
 	// result is enforcementUnknown, enforcementProven, or enforcementAbsent.
 	result int32
-	// problem is the text of the last problem of the test, with no line
-	// feed. The readiness report uses it.
+	// problem is the cause for which the last test had no result, with no
+	// line feed. It is empty after a test with a result. The readiness
+	// report uses it.
 	problem string
+	// resultAt is the time of the last test with a result. It is zero before
+	// the first such test. A metric uses it.
+	resultAt time.Time
+	// harmless has the generation of each network policy that did not permit
+	// warren in the last test with the proof, by UID: refer to keepHarmless.
+	harmless map[types.UID]int64
 	// due is the time of the next test.
 	due time.Time
 	// misses is the number of tests in sequence in which the test pod did
@@ -214,12 +224,14 @@ func (m *Manager) classProven(class string) bool {
 	return st != nil && st.result == enforcementProven
 }
 
-// classLine returns the line of the readiness report for a class with no
-// proof, or an empty text for a class with the proof
-// (docs/specs/07-kata-microvm.md, section 5.2.6).
-func (m *Manager) classLine(class string) string {
-	if m.classProven(class) {
-		return ""
+// classReport reports whether a class has the proof, and returns the line of
+// the class in the readiness report (docs/specs/07-kata-microvm.md, section
+// 5.2.6). For a class with the proof, the line is empty unless the last test
+// had no result: the class keeps its proof, but a new start of warren has
+// none. With the flag --skip-network-policy-test, the line is always empty.
+func (m *Manager) classReport(class string) (proven bool, line string) {
+	if m.cfg.Network.SkipEnforcementCheck {
+		return true, ""
 	}
 	m.classMu.Lock()
 	var result int32
@@ -228,17 +240,27 @@ func (m *Manager) classLine(class string) string {
 		result, problem = st.result, st.problem
 	}
 	m.classMu.Unlock()
-	line := "the test of the network policies is not complete"
-	switch {
-	case result == enforcementAbsent:
+	switch result {
+	case enforcementProven:
+		if problem == "" {
+			return true, ""
+		}
+		line = "the last test of the network policies had no result: " + problem
+	case enforcementAbsent:
 		line = "the cluster does not apply network policies"
-	case problem != "":
-		line += ": " + problem
+		if problem != "" {
+			line += ". The last test had no result: " + problem
+		}
+	default:
+		line = "the test of the network policies is not complete"
+		if problem != "" {
+			line += ": " + problem
+		}
 	}
 	if class != "" {
 		line += " (runtime class " + class + ")"
 	}
-	return line
+	return result == enforcementProven, line
 }
 
 // retryWait returns the time before the next test of a class with no
@@ -550,8 +572,10 @@ func (m *Manager) namespacePolicy(ctx context.Context) (*networkingv1.NetworkPol
 // nil if the cluster lets warren connect to a sandbox of the class and
 // refuses a connection with no permission. It returns errUnreachable or
 // errNotEnforced if one of the two steps gives the wrong result, and a
-// different error if the test was not possible. The error of a test pod
-// that did not start is a canaryStartError.
+// different error if the test was not possible or had no result. The error
+// of a test pod that did not start is a canaryStartError. The error of a test
+// in which a network policy possibly permitted warren is a
+// maybePermittedError.
 func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 	pods := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace)
 	policies := m.cfg.Client.NetworkingV1().NetworkPolicies(m.cfg.Namespace)
@@ -667,21 +691,21 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 		}
 	}
 
-	// present makes sure that the test pod operates with the same address.
-	// The pod can go away in the middle of the test: a second warren
-	// process, an eviction, or the time limit of the pod can remove it. The
-	// result of a connection then shows nothing about the network plugin,
-	// and a different pod can have the address.
-	present := func() error {
+	// present makes sure that the test pod operates with the same address,
+	// and returns the pod. The pod can go away in the middle of the test: a
+	// second warren process, an eviction, or the time limit of the pod can
+	// remove it. The result of a connection then shows nothing about the
+	// network plugin, and a different pod can have the address.
+	present := func() (*corev1.Pod, error) {
 		pod, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("read the test pod in the middle of the test: %w", err)
+			return nil, fmt.Errorf("read the test pod in the middle of the test: %w", err)
 		}
 		if pod.UID != made.UID || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning ||
 			net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(m.cfg.Port)) != address {
-			return errors.New("the test pod stopped in the middle of the test")
+			return nil, errors.New("the test pod stopped in the middle of the test")
 		}
-		return nil
+		return pod, nil
 	}
 
 	// Step 1: the policy of the test pod permits warren. A network plugin
@@ -697,7 +721,7 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 		if attempt >= canaryAttempts {
 			// The failure is a fault of the configuration only if the pod
 			// operates.
-			if err := present(); err != nil {
+			if _, err := present(); err != nil {
 				return err
 			}
 			return fmt.Errorf("%w: %v", errUnreachable, err)
@@ -710,11 +734,12 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 	// Step 2: with no policy of its own, the test pod must refuse warren.
 	// Only the policy of the namespace refuses that connection. Without it,
 	// no policy selects the test pod, and each cluster permits the
-	// connection.
+	// connection. A policy of a different owner can also permit it.
 	deny, err := m.namespacePolicy(ctx)
 	if err != nil {
 		return err
 	}
+	permits := m.searchPermits(ctx, class, address, last, madePolicy.UID)
 	if err := removePolicy(ctx); err != nil {
 		return fmt.Errorf("delete the network policy of the test pod: %w", err)
 	}
@@ -742,7 +767,8 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 			lastSuccess = m.now()
 			if attempt >= canaryAttempts {
 				// The connections must be connections to the test pod.
-				if err := present(); err != nil {
+				pod, err := present()
+				if err != nil {
 					return err
 				}
 				// The policy of the namespace must be the same object, with
@@ -757,7 +783,8 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 				if cur.UID != deny.UID || cur.ResourceVersion != deny.ResourceVersion {
 					return fmt.Errorf("the network policy %s changed in the middle of the test", defaultDenyName)
 				}
-				return errNotEnforced
+				// No other policy must permit warren.
+				return permits.result(ctx, pod)
 			}
 		}
 		if refusals < canaryRefusals {
@@ -768,7 +795,7 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 	}
 	// A connection to a pod that is gone fails on each cluster. The error is
 	// the proof only if the test pod operates at this time.
-	if err := present(); err != nil {
+	if _, err := present(); err != nil {
 		return err
 	}
 
@@ -806,6 +833,7 @@ func (m *Manager) checkEnforcement(ctx context.Context, class string) error {
 			"If it is also slow for a new pod, a sandbox has no network isolation in its first seconds. Examine the configuration of the network plugin.",
 			"seconds", int(late.Seconds()), "runtime_class", class)
 	}
+	permits.keepHarmless()
 	return nil
 }
 
@@ -833,19 +861,21 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 	end := m.canaryNow()
 	var started canaryStartError
 	notStarted := errors.As(err, &started)
+	var permitted maybePermittedError
+	maybePermitted := errors.As(err, &permitted)
 	text := ""
 	if err != nil {
 		text = strings.ReplaceAll(err.Error(), "\n", " ")
 	}
 
 	m.classMu.Lock()
-	wasProven := rec.result == enforcementProven
+	wasProven, hadProblem := rec.result == enforcementProven, rec.problem != ""
 	warn := true
 	switch {
 	case err == nil:
-		rec.result = enforcementProven
+		rec.result, rec.problem, rec.resultAt = enforcementProven, "", end
 	case errors.Is(err, errNotEnforced):
-		rec.result = enforcementAbsent
+		rec.result, rec.problem, rec.resultAt = enforcementAbsent, "", end
 		// That test used the data path of one runtime. Each other class
 		// keeps its proof until its own test ends, and that test is due
 		// now. A class with no proof keeps its time: two classes with no
@@ -859,9 +889,9 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 			}
 		}
 	default:
-		// errUnreachable, or a test that was not possible. The result of a
-		// previous test stays. With no previous test, warren starts no
-		// sandbox of the class.
+		// errUnreachable, or a test that was not possible or had no result.
+		// The result of a previous test stays. With no previous test, warren
+		// starts no sandbox of the class.
 		rec.problem = text
 		if !errors.Is(err, errUnreachable) {
 			// The warning comes only for a new text, or after warnAgain.
@@ -878,16 +908,22 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 	} else {
 		rec.misses = 0
 	}
-	if rec.result == enforcementProven {
-		rec.due = end.Add(m.cfg.CanaryInterval)
-	} else {
+	switch {
+	case rec.result != enforcementProven:
 		rec.due = end.Add(m.retryWait(rec.misses))
+	case maybePermitted:
+		// A connection with no policy of the test pod was successful. The
+		// network plugin possibly stopped, thus do not wait for one hour.
+		rec.due = end.Add(min(m.cfg.CanaryInterval, maxRetryFactor*m.cfg.CanaryRetry))
+	default:
+		rec.due = end.Add(m.cfg.CanaryInterval)
 	}
 	m.classMu.Unlock()
 
 	switch {
 	case err == nil:
-		if !wasProven {
+		// The record also ends a time in which the tests had no result.
+		if !wasProven || hadProblem {
 			m.cfg.Logger.Info("the cluster applies network policies", "log", "audit", "runtime_class", class)
 		}
 	case errors.Is(err, errUnreachable):
@@ -897,7 +933,9 @@ func (m *Manager) examineEnforcement(ctx context.Context, class string) {
 			"namespace", m.cfg.Network.WarrenNamespace, "labels", m.cfg.Network.WarrenPodLabels, "error", err.Error(), "runtime_class", class)
 	case errors.Is(err, errNotEnforced):
 		m.cfg.Logger.Error("THE CLUSTER DOES NOT APPLY NETWORK POLICIES. A pod with no permission could connect to a pod in the sandbox namespace. "+
-			"Warren starts no sandbox. Install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "runtime_class", class)
+			"Warren starts no sandbox. Warren cannot see two other causes: a policy that is not a NetworkPolicy object of the API group networking.k8s.io in the sandbox namespace "+
+			"(for example a cluster-wide policy of the network plugin), and a pod of warren that uses the network of the node of the test pod. Examine these causes first. "+
+			"Then install a network plugin that applies NetworkPolicy objects, or turn that function on.", "log", "audit", "error", err.Error(), "runtime_class", class)
 	case warn:
 		m.cfg.Logger.Warn("warren cannot test if the cluster applies network policies", "error", err.Error(), "runtime_class", class)
 	}

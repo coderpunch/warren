@@ -115,7 +115,9 @@ type Config struct {
 	// its recorded result is not "the cluster applies network policies". A
 	// test that was not possible keeps the recorded result of a previous
 	// test. After tests in sequence whose test pod did not start, the wait
-	// becomes longer, to a maximum of 15 times CanaryRetry.
+	// becomes longer, to a maximum of 15 times CanaryRetry. That maximum is
+	// also the time after a test in which a network policy possibly
+	// permitted warren, for a class with the proof.
 	CanaryRetry time.Duration
 	// Verify makes sure that a key operates on a target. Tests change it.
 	Verify func(ctx context.Context, target backend.Target) error
@@ -330,6 +332,9 @@ type Manager struct {
 	// canaryWait is the maximum time that the test waits until its pod is
 	// ready: canaryStartTimeout. Tests change it.
 	canaryWait time.Duration
+	// canarySource gives the address from which warren connects to the
+	// address of the test pod: sourceAddress. Tests change it.
+	canarySource func(address string) netip.Addr
 	// classesReported is the policy time for which warren wrote the log
 	// records about the pods with a different runtime class. m.mu protects
 	// it.
@@ -503,6 +508,7 @@ func New(cfg Config) (*Manager, error) {
 		canaryWait:    canaryStartTimeout,
 		podWatch:      newPodWatch(),
 		confirmLimit:  confirmLimit,
+		canarySource:  sourceAddress,
 	}
 	if m.cfg.Verify == nil {
 		m.cfg.Verify = verifyKey
@@ -541,6 +547,7 @@ func New(cfg Config) (*Manager, error) {
 	cfg.Metrics.SetVolumeCount(func() int { return len(m.volumes.GetStore().List()) })
 	cfg.Metrics.SetScheduledResetsDue(func() int { return int(m.resetsDue.Load()) })
 	cfg.Metrics.SetNetworkTestProven(m.provenClasses)
+	cfg.Metrics.SetNetworkTestLastResult(m.lastResults)
 	return m, nil
 }
 
@@ -712,7 +719,7 @@ func (m *Manager) readyFor(class string) bool {
 //   - No class of the list has the proof: false, and one line for each class
 //     of the list.
 //   - One class or more has the proof: true, the line "ok", and one line for
-//     each class with no proof.
+//     each class that has no proof or whose last test had no result.
 //
 // The lines of the classes are in the order of classList.
 func (m *Manager) Readiness() (ready bool, lines []string) {
@@ -720,10 +727,10 @@ func (m *Manager) Readiness() (ready bool, lines []string) {
 		return false, []string{strings.ReplaceAll(reason, "\n", " ")}
 	}
 	for _, class := range m.classList() {
-		if line := m.classLine(class); line != "" {
+		proven, line := m.classReport(class)
+		ready = ready || proven
+		if line != "" {
 			lines = append(lines, line)
-		} else {
-			ready = true
 		}
 	}
 	if ready {
@@ -750,6 +757,22 @@ func (m *Manager) provenClasses() map[string]bool {
 	out := map[string]bool{}
 	for _, class := range m.classList() {
 		out[class] = m.classProven(class)
+	}
+	return out
+}
+
+// lastResults returns the time of the last test with a result for each
+// runtime class of the list that had such a test. It is the function of the
+// metric warren_network_test_last_result_timestamp_seconds.
+func (m *Manager) lastResults() map[string]time.Time {
+	out := map[string]time.Time{}
+	list := m.classList()
+	m.classMu.Lock()
+	defer m.classMu.Unlock()
+	for _, class := range list {
+		if st := m.classes[class]; st != nil && !st.resultAt.IsZero() {
+			out[class] = st.resultAt
+		}
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The metric warren_build_info has the version of the build in its label,
@@ -84,4 +85,33 @@ func TestNetworkTestProven(t *testing.T) {
 	}
 	var none *Metrics
 	none.SetNetworkTestProven(func() map[string]bool { return nil })
+}
+
+// The gauge warren_network_test_last_result_timestamp_seconds has one series
+// for each class of the result of its function, at each scrape. The value is
+// the Unix time.
+func TestNetworkTestLastResult(t *testing.T) {
+	m := New("1")
+	result := map[string]time.Time{}
+	m.SetNetworkTestLastResult(func() map[string]time.Time { return result })
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		return rec.Body.String()
+	}
+	if body := scrape(); strings.Contains(body, "warren_network_test_last_result_timestamp_seconds{") {
+		t.Errorf("a class with no result has a series:\n%s", body)
+	}
+	result = map[string]time.Time{"": time.Unix(1767225600, 5e8), "kata-sandbox": time.Unix(1767229200, 0)}
+	body := scrape()
+	for _, want := range []string{
+		`warren_network_test_last_result_timestamp_seconds{runtime_class=""} 1.7672256e+09`,
+		`warren_network_test_last_result_timestamp_seconds{runtime_class="kata-sandbox"} 1.7672292e+09`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("the metrics have no line %q:\n%s", want, body)
+		}
+	}
+	var none *Metrics
+	none.SetNetworkTestLastResult(func() map[string]time.Time { return nil })
 }

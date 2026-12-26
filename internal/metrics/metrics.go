@@ -127,29 +127,57 @@ func (m *Metrics) SetNetworkTestProven(proven func() map[string]bool) {
 	if m == nil {
 		return
 	}
-	m.registry.MustRegister(&provenCollector{
+	m.registry.MustRegister(&classCollector{
 		desc: prometheus.NewDesc("warren_network_test_proven",
 			"1 when the test of the network plugin proved that the cluster applies network policies to a pod of the runtime class, and 0 when not.",
 			[]string{"runtime_class"}, nil),
-		proven: proven,
+		values: func() map[string]float64 {
+			out := map[string]float64{}
+			for class, ok := range proven() {
+				out[class] = 0
+				if ok {
+					out[class] = 1
+				}
+			}
+			return out
+		},
 	})
 }
 
-// provenCollector gives the series of warren_network_test_proven at each
-// read of the metrics.
-type provenCollector struct {
-	desc   *prometheus.Desc
-	proven func() map[string]bool
+// SetNetworkTestLastResult registers the function that gives the time of the
+// last test of the network plugin with a result for each runtime class in use
+// (docs/specs/07-kata-microvm.md, section 5.2.6). The gauge
+// warren_network_test_last_result_timestamp_seconds has one series for each
+// class of the result.
+func (m *Metrics) SetNetworkTestLastResult(last func() map[string]time.Time) {
+	if m == nil {
+		return
+	}
+	m.registry.MustRegister(&classCollector{
+		desc: prometheus.NewDesc("warren_network_test_last_result_timestamp_seconds",
+			"The Unix time of the last test of the network plugin that had a result for a pod of the runtime class.",
+			[]string{"runtime_class"}, nil),
+		values: func() map[string]float64 {
+			out := map[string]float64{}
+			for class, at := range last() {
+				out[class] = float64(at.Unix())
+			}
+			return out
+		},
+	})
 }
 
-func (c *provenCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+// classCollector gives one series of a gauge for each runtime class of its
+// function at each read of the metrics.
+type classCollector struct {
+	desc   *prometheus.Desc
+	values func() map[string]float64
+}
 
-func (c *provenCollector) Collect(ch chan<- prometheus.Metric) {
-	for class, ok := range c.proven() {
-		value := 0.0
-		if ok {
-			value = 1
-		}
+func (c *classCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *classCollector) Collect(ch chan<- prometheus.Metric) {
+	for class, value := range c.values() {
 		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, value, class)
 	}
 }

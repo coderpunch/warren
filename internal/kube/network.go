@@ -426,12 +426,8 @@ func (m *Manager) otherPods(ctx context.Context) error {
 	if len(names) == 0 {
 		return nil
 	}
-	sort.Strings(names)
-	if len(names) > 5 {
-		names = append(names[:5], "...")
-	}
 	return fmt.Errorf("the sandbox namespace %s has pods that warren did not make (%s). The network policy of warren would stop all their connections. "+
-		"Give the sandboxes a namespace of their own", m.cfg.Namespace, strings.Join(names, ", "))
+		"Give the sandboxes a namespace of their own", m.cfg.Namespace, nameList(names))
 }
 
 // reconcileNetworkPolicies makes sure that each pod has the network policy

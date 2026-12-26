@@ -130,6 +130,9 @@ func TestClusterThatIgnoresNetworkPolicies(t *testing.T) {
 	if e.m.Ready() {
 		t.Fatal("the manager is ready on a cluster that ignores network policies")
 	}
+	if got := e.m.enforcementOf(""); got != enforcementAbsent {
+		t.Errorf("result = %d, want %d: %q", got, enforcementAbsent, e.m.classProblem(""))
+	}
 	if got := attempts.Load(); got != canaryAttempts {
 		t.Errorf("connection attempts = %d, want %d: a network plugin can be slow", got, canaryAttempts)
 	}

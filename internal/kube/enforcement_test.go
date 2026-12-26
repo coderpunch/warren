@@ -427,9 +427,8 @@ func TestOwnNodeAddressComesWithTheNextReaperRun(t *testing.T) {
 //
 //   - A pod that no policy with the type Ingress selects is not isolated: each
 //     connection to it is successful.
-//   - A pod that such a policy selects accepts a connection only if one of
-//     these policies has an ingress rule. The cluster does not compare the
-//     peers of a rule.
+//   - A pod that such a policy selects accepts a connection only if a rule of
+//     one of these policies permits it: refer to permitsWarren.
 //
 // Each write that changes a network policy gives it a new resource version,
 // as an API server does: refer to strictNetworkPolicies. afterDial runs
@@ -471,7 +470,7 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 				continue
 			}
 			isolated = true
-			permitted = permitted || len(np.Spec.Ingress) > 0
+			permitted = permitted || permitsWarren(np)
 			own = own || np.Name == pod.Name
 		}
 		return isolated, permitted, own
@@ -490,7 +489,7 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 		}
 		return nil
 	}
-	e = newTestEnv(t, func(c *Config) { c.Dial = dial })
+	e = newTestEnv(t, func(c *Config) { c.Dial, c.Port = dial, terminalPort })
 	e.client.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		pod := a.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
 		if pod.Labels[LabelCanary] == "true" {
@@ -504,6 +503,34 @@ func enforcingCluster(t *testing.T, afterDial func(e *testEnv, ownPolicy bool)) 
 	e.strictDeletes(policiesResource)
 	e.m.setEnforcement(enforcementUnknown)
 	return e
+}
+
+// permitsWarren reports whether a network policy permits a connection of the
+// pod of warren to the port of a sandbox. It decides as the network plugin of
+// enforcingCluster, which knows all labels of that pod and of its namespace.
+// Warren does not know the label "team" of its namespace. The pod has no
+// address on the simulated cluster, thus a network never permits it.
+func permitsWarren(np *networkingv1.NetworkPolicy) bool {
+	matches := func(selector *metav1.LabelSelector, labels map[string]string) bool {
+		s, err := metav1.LabelSelectorAsSelector(selector)
+		return err == nil && s.Matches(k8slabels.Set(labels))
+	}
+	namespace := map[string]string{corev1.LabelMetadataName: "warren-system", "team": "platform"}
+	pod := map[string]string{"app.kubernetes.io/name": "warren"}
+	for _, rule := range np.Spec.Ingress {
+		port, from := len(rule.Ports) == 0, len(rule.From) == 0
+		for _, p := range rule.Ports {
+			port = port || p.Port.IntVal == terminalPort
+		}
+		for _, peer := range rule.From {
+			from = from || peer.NamespaceSelector != nil && matches(peer.NamespaceSelector, namespace) &&
+				(peer.PodSelector == nil || matches(peer.PodSelector, pod))
+		}
+		if port && from {
+			return true
+		}
+	}
+	return false
 }
 
 // The second step of the test shows a cluster that ignores network policies
