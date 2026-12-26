@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -839,6 +840,62 @@ func TestResponseRewrites(t *testing.T) {
 	}
 	if resp.Header.Get("X-Request-Id") == "" {
 		t.Error("the response has no request ID")
+	}
+}
+
+// The connection of a request breaks with no reply. If the connection was an
+// idle connection from a request before, the HTTP client of Go sends the
+// request again on a new connection. The backend does not examine the address
+// again, and a different sandbox can have it. Thus each request must have its
+// own connection, and warren must send it one time only.
+func TestEachRequestHasItsOwnConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var got []string
+	go func() {
+		for n := 1; ; n++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for br := bufio.NewReader(conn); ; {
+					r, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					got = append(got, fmt.Sprintf("%d %s", n, r.URL.Path))
+					mu.Unlock()
+					if r.URL.Path == "/break" {
+						return
+					}
+					io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				}
+			}()
+		}
+	}()
+	e := newEnv(t)
+	e.resolver.targets[sandboxName("alice")] = backend.Target{URL: &url.URL{Scheme: "http", Host: ln.Addr().String()}, APIKey: "k"}
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{{"/files/list", http.StatusOK}, {"/files/cwd", http.StatusOK}, {"/break", http.StatusBadGateway}} {
+		resp := e.request("GET", tc.path, "alice", nil)
+		body(t, resp)
+		if resp.StatusCode != tc.status {
+			t.Errorf("%s: status = %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"1 /files/list", "2 /files/cwd", "3 /break"}; !slices.Equal(got, want) {
+		t.Errorf("connections and requests = %q, want %q", got, want)
 	}
 }
 

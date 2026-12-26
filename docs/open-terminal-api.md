@@ -710,7 +710,7 @@ No result of these checks is recorded at this time. Add each result after the fi
 | Message size | A maximum of 16 MiB for agent messages and browser relay messages. Open WebUI permits 20 MiB on the agent WebSocket. | `open_terminal/agents/sessions.py:45`, `open_terminal/browser/router.py:448` |
 | Body size | Uploads and downloads have no size limit. Warren must not buffer them. | Section 3.3 |
 | Streams | Open Terminal sends no server-sent events of its own. The port proxy and the browser `frame` route can carry event streams and long downloads. | Sections 7.1 and 7.2 |
-| Keep-alive | Test result: the default keep-alive time of uvicorn is 5 seconds. Warren must set `OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE`, or it must not use an idle connection again. | `env.py:214-220` |
+| Keep-alive | Test result: the default keep-alive time of uvicorn is 5 seconds. Warren must set `OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE`, or it must not use an idle connection again. Warren uses a new connection for each request (`isolation.md`, section 10). | `env.py:214-220` |
 
 ## 10. Differences between the Open Terminal routes and the Open WebUI proxy
 

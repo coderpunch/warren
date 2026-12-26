@@ -433,7 +433,9 @@ func TestExactSandboxHeaders(t *testing.T) {
 		}
 		return strings.Join(out, ",")
 	}
-	if got := names(e.alice.last().Header); got != "Accept-Encoding,Authorization,User-Agent,X-Session-Id,X-User-Id" {
+	// The HTTP client of warren adds the header Connection with the value
+	// "close".
+	if got := names(e.alice.last().Header); got != "Accept-Encoding,Authorization,Connection,User-Agent,X-Session-Id,X-User-Id" {
 		t.Errorf("HTTP headers for the sandbox = %s", got)
 	}
 

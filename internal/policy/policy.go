@@ -711,9 +711,9 @@ var reservedEnv = map[string]string{
 	"OPEN_TERMINAL_CPU_COUNT":    "warren sets it from the limits of the policy",
 	"OPEN_TERMINAL_MEMORY_LIMIT": "warren sets it from the limits of the policy",
 	"OPEN_TERMINAL_MEMORY_BYTES": "warren sets it from the limits of the policy",
-	// The proxy closes an idle connection before the server does. A
-	// different time on the server breaks requests.
-	"OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE": "warren depends on the default value",
+	// The proxy sends one request on each connection
+	// (internal/proxy, New).
+	"OPEN_TERMINAL_UVICORN_TIMEOUT_KEEP_ALIVE": "it has no effect: warren uses a new connection for each request",
 	"HOME":            "warren mounts the home directory at a fixed path",
 	"XDG_CONFIG_HOME": "the server reads its configuration from this directory",
 	"XDG_STATE_HOME":  "the server writes its logs to this directory",

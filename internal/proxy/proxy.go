@@ -138,12 +138,13 @@ func New(opts Options) *Proxy {
 			}
 			return &writeDeadlineConn{Conn: conn, timeout: opts.WriteTimeout}, nil
 		},
-		DisableCompression:  true,
-		MaxIdleConnsPerHost: 8,
-		// The keep-alive time of the Open Terminal server is 5 seconds by
-		// default. Warren must stop the use of an idle connection before
-		// that time (docs/open-terminal-api.md, section 9).
-		IdleConnTimeout:        3 * time.Second,
+		DisableCompression: true,
+		// Each request has its own connection, which starts directly after
+		// the lease. If an idle connection breaks, the transport sends the
+		// request again on a new connection to the same address. The backend
+		// does not examine that address again. A different sandbox can have
+		// it, and would get the request and the key.
+		DisableKeepAlives:      true,
 		ExpectContinueTimeout:  time.Second,
 		MaxResponseHeaderBytes: maxSandboxHeaderBytes,
 	}
