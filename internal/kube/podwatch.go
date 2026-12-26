@@ -46,8 +46,12 @@ type podWatch struct {
 	cur    *trackedWatch
 	opened time.Time
 	// lost is the end of the last watch that was fresh. Before the first one,
-	// it is the time of newPodWatch.
-	lost time.Time
+	// it is the time of newPodWatch, and operated is false.
+	lost     time.Time
+	operated bool
+	// long is the start of the last long loss that warren knows. It is zero
+	// before the first one: refer to longLoss.
+	long time.Time
 }
 
 func newPodWatch() *podWatch {
@@ -74,14 +78,42 @@ func (p *podWatch) lostSince() (time.Time, bool) {
 	return p.lost, !p.freshLocked()
 }
 
+// longLoss returns the start of the last long loss: the cache was not fresh for
+// podWatchCheck or more. It returns false if there was none. The loss continues,
+// or it is at its end: a loss can start and end between two looks.
+//
+// A short loss does not count. Each watch has a normal end after 5 to 10 minutes,
+// and the next watch then gives the missed changes immediately. The time before
+// the first fresh watch does not count: no lease is that old.
+func (p *podWatch) longLoss() (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.freshLocked() {
+		p.keepLongLocked(time.Now())
+	}
+	return p.long, !p.long.IsZero()
+}
+
+// keepLongLocked records the loss that continues if it is long at the time now.
+// The caller must hold p.mu.
+func (p *podWatch) keepLongLocked(now time.Time) {
+	if p.operated && now.Sub(p.lost) >= p.check {
+		p.long = p.lost
+	}
+}
+
 // begin records the start of a watch.
 func (p *podWatch) begin(w *trackedWatch) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := time.Now()
 	if p.freshLocked() {
-		p.lost = time.Now()
+		p.lost, p.operated = now, true
+	} else {
+		// The loss continues for podWatchSettle or more.
+		p.keepLongLocked(now.Add(p.settle))
 	}
-	p.cur, p.opened = w, time.Now()
+	p.cur, p.opened = w, now
 }
 
 // end records the end of a watch. A new watch can operate already.
@@ -92,7 +124,7 @@ func (p *podWatch) end(w *trackedWatch) {
 		return
 	}
 	if p.freshLocked() {
-		p.lost = time.Now()
+		p.lost, p.operated = time.Now(), true
 	}
 	p.cur = nil
 }

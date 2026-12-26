@@ -32,6 +32,9 @@ const (
 	// confirmWarnInterval is the minimum time between two log records about
 	// the same problem with the reads.
 	confirmWarnInterval = time.Minute
+	// confirmGroup is the maximum number of pods that confirmLeases reads at
+	// the same time.
+	confirmGroup = 20
 )
 
 // errPodChanged means that no request can use a pod now, or that the pod has
@@ -221,7 +224,7 @@ func (m *Manager) podReadEnded(name string, r *podRead, pod *corev1.Pod, err err
 	if r.result == readState {
 		// An event in the middle of the read can have removed the state.
 		m.stateLocked(name).keepAnswer(r)
-		m.announceMovedLocked(name)
+		m.announceLostLocked(name)
 		m.dropLocked(name)
 	}
 	warn := r.result == readRefused && now.Sub(m.reads.refusedWarned) >= confirmWarnInterval
@@ -279,8 +282,11 @@ func (r *podRead) olderThan(a *podRead) bool {
 
 // keepAnswer records an answer, if warren has no newer answer about the
 // sandbox. The caller must hold m.mu.
+//
+// Only an answer that shows a ready pod confirms its address. The status of a
+// different pod can have an address that the pod lost.
 func (st *state) keepAnswer(r *podRead) {
-	if r.started.After(st.unconfirmed) {
+	if r.started.After(st.unconfirmed) && usablePod(r.pod, r.uid) != nil {
 		st.unconfirmed = time.Time{}
 	}
 	if st.answer == nil || !r.olderThan(st.answer) {
@@ -385,59 +391,103 @@ func (m *Manager) addressMovedLocked(pod *corev1.Pod) bool {
 	return false
 }
 
-// confirmLeases reads the pod of each sandbox that has a lease on an address
-// with no confirmation, until the API server answers. A WebSocket on that lease
-// can stay open for hours. The next request to the sandbox would read the pod,
-// but it does not always come. A fresh cache does not replace the read: the new
-// watch can be behind. confirmLeases ends with the context.
+// confirmLeases looks each podWatchCheck for the leases on an address with no
+// confirmation, and it reads their pods. It ends with the context.
+//
+// Two types of leases have no confirmation:
+//
+//   - A lease on the last known address (refer to lastKnownPod).
+//   - A lease from before a long loss of the pod watch. Warren finds a loss late
+//     if the connection gives no error, and the cache was old before that.
 func (m *Manager) confirmLeases(ctx context.Context) {
 	ticker := time.NewTicker(m.podWatch.check)
 	defer ticker.Stop()
+	// marked is the last loss after which the leases got the mark.
+	var marked time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		var pods []*corev1.Pod
+		lost, long := m.podWatch.longLoss()
+		mark := long && !lost.Equal(marked)
+		if mark {
+			marked = lost
+		}
+		m.readLeasePods(ctx, mark)
+	}
+}
+
+// readLeasePods reads the pod of each sandbox that has a lease on an address with
+// no confirmation, one time. This continues at each look, until an answer
+// confirms the address or gives the notice to the lease. A WebSocket on that
+// lease can stay open for hours. The next request to the sandbox would read the
+// pod, but it does not always come. A fresh cache does not replace the read: the
+// new watch can be behind. With mark, each lease of this time needs a new
+// confirmation.
+func (m *Manager) readLeasePods(ctx context.Context, mark bool) {
+	var pods []*corev1.Pod
+	m.mu.Lock()
+	for name, st := range m.sandboxes {
+		if len(st.leases) == 0 {
+			continue
+		}
+		if mark && st.unconfirmed.IsZero() {
+			st.unconfirmed = m.now()
+		}
+		if pod := m.pod(name); pod != nil && !st.unconfirmed.IsZero() {
+			pods = append(pods, pod)
+		}
+	}
+	m.mu.Unlock()
+	// The reads of a group are at the same time. If not, a lease with an old
+	// address waits for the reads of all others.
+	for group := range slices.Chunk(pods, confirmGroup) {
+		var reads []*podRead
 		m.mu.Lock()
-		for name, st := range m.sandboxes {
-			if pod := m.pod(name); pod != nil && len(st.leases) > 0 && !st.unconfirmed.IsZero() {
-				pods = append(pods, pod)
-			}
+		for _, pod := range group {
+			reads = append(reads, m.readPodLocked(ctx, m.stateLocked(pod.Name), pod))
 		}
 		m.mu.Unlock()
-		for _, pod := range pods {
-			m.mu.Lock()
-			r := m.readPodLocked(ctx, m.stateLocked(pod.Name), pod)
-			m.mu.Unlock()
-			// The answer gives the notice to the leases: refer to podReadEnded.
-			// With no answer, the other reads would have none too.
-			if <-r.done; r.result != readState {
-				break
-			}
+		// An answer gives the notice to the leases: refer to podReadEnded. If no
+		// read of a group has one, the next group would have none too.
+		answer := false
+		for _, r := range reads {
+			<-r.done
+			answer = answer || r.result == readState
+		}
+		if !answer {
+			return
 		}
 	}
 }
 
-// announceMovedLocked gives the notice to the leases on the pod of the cache, if
-// the pod is gone or if it does not have the address of the lease. A lease can
-// have an old address, because the pod watch and the API server did not operate
-// at its start. A WebSocket on that lease would continue with no end, and a
-// different sandbox can have the old address.
+// announceLostLocked gives the notice to the leases on the pod of the cache that
+// lost their pod. The pod is gone, or it stops, or it failed, or it does not have
+// the address of the lease. A lease can have an old address, because the pod
+// watch and the API server did not operate at its start. A WebSocket on that
+// lease would continue with no end, and a different sandbox can have the old
+// address. The status of a pod that stops or failed keeps its old address, thus
+// the address alone does not show the loss.
 //
 // The newest state of the pod counts, and not the last event. That event can be
 // older than the last answer of the API server, and a lease with the correct
 // address would get the notice. The caller must hold m.mu.
-func (m *Manager) announceMovedLocked(name string) {
+func (m *Manager) announceLostLocked(name string) {
 	cached, st := m.pod(name), m.sandboxes[name]
 	if cached == nil || st == nil {
 		return
 	}
+	reason, ends := "", true
 	pod := m.knownPodLocked(name, cached.UID)
+	if pod != nil {
+		reason = pod.Annotations[AnnotationStopReason]
+		ends = pod.DeletionTimestamp != nil || stopDecided(pod) || podTerminal(pod)
+	}
 	for l := range st.leases {
-		if l.uid == cached.UID && (pod == nil || pod.Status.PodIP != "" && !slices.Contains(podAddresses(pod), l.target.URL.Hostname())) {
-			l.announceLocked("")
+		if l.uid == cached.UID && (ends || pod.Status.PodIP != "" && !slices.Contains(podAddresses(pod), l.target.URL.Hostname())) {
+			l.announceLocked(reason)
 		}
 	}
 }

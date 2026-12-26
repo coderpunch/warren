@@ -186,9 +186,9 @@ type state struct {
 	// currentPod). answer is the newest read that showed the state of the pod.
 	// The cache can be older than answer: refer to knownPodLocked.
 	read, answer *podRead
-	// unconfirmed is the time of the last request that got the last known
-	// address, because the API server did not answer. It is zero after an
-	// answer to a later read (refer to confirmLeases).
+	// unconfirmed is the time of the last lease on the last known address, or of
+	// the mark after a loss of the pod watch. It is zero after a later read
+	// that confirms the address (refer to confirmLeases).
 	unconfirmed time.Time
 
 	// creating is true from the start request until the informer shows
@@ -795,7 +795,7 @@ func (m *Manager) podChanged(obj any, deleted bool) {
 		if _, decided := pod.Annotations[AnnotationStopReason]; decided || deleted || pod.DeletionTimestamp != nil {
 			m.announceLocked(pod.Name, pod.UID, pod.Annotations[AnnotationStopReason])
 		}
-		m.announceMovedLocked(pod.Name)
+		m.announceLostLocked(pod.Name)
 		if deleted {
 			if st.deleting == pod.UID {
 				st.deleting = ""

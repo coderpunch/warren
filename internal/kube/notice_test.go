@@ -632,6 +632,20 @@ func TestDeletionTimeGivesTheNotice(t *testing.T) {
 	waitDone(t, l, causeDefault)
 }
 
+// A pod fails, for example because its node has no memory. It is never ready
+// again. Done of its lease closes before the next run of the reaper.
+func TestFailedPodGivesTheNotice(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.usePolicies(noticePolicies)
+	req := templateRef("personal", "alice")
+	l := e.acquire(req)
+	defer l.Release()
+	e.setStatus(req.Ref.Name(), func(p *corev1.Pod) {
+		p.Status.Phase, p.Status.Reason, p.Status.Conditions = corev1.PodFailed, "Evicted", nil
+	})
+	waitDone(t, l, causeDefault)
+}
+
 // A pod goes away with no event that shows a deletion time before, as after
 // a delete with the grace period 0. Done of its lease closes with the
 // default text.

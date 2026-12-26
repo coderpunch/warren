@@ -865,8 +865,11 @@ Warren makes this read only for a pod that its cache shows as ready. A request f
 - Warren does not see a restart of the container in the outage. It then uses the key that it examined before.
 - If warren starts again in the outage, it is not ready: each request to a sandbox gets the status 503 until the Kubernetes API answers (section 4.4).
 - The last known address can come from the last reply. If that reply showed that the pod is gone, the request waits. It also waits if a newer reply showed that address for the pod of a different sandbox.
-- An open connection stays open. But a reply or the pod watch can show that the pod is gone or has a new address. The connection then gets the notice of section 7.2. A pod gets a new address when its node starts again.
-- A connection that started on the last known address has no confirmation. Warren tries to read its pod each 10 seconds, also with no new request, until the Kubernetes API answers.
+- An open connection stays open. But a reply or the pod watch can show that the pod is gone, stops, or failed, or that it has a new address. The connection then gets the notice of section 7.2. A pod gets a new address when its node starts again.
+- Two types of connections have no confirmation of their address:
+  - A connection that started on the last known address.
+  - A connection from the time before the pod watch stopped. Warren can find that stop late, and its cache is old in that time. This applies when the pod watch does not operate for 10 seconds or more.
+- Warren tries to read the pod of such a connection each 10 seconds, also with no new request. It continues until a reply shows that the pod is ready, or until the connection gets the notice. It reads a maximum of 20 pods at the same time. With very many connections and a slow Kubernetes API, the time between two attempts is thus longer.
 - Warren stays ready. The readiness address (section 4.4) does not show this condition.
 
 The rule for an API that does not answer is a decision of the owner of the project ([protocol.md](protocol.md), section 9.5, decision 8). An outage of the Kubernetes API thus does not stop the terminals.

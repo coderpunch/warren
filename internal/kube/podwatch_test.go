@@ -97,6 +97,78 @@ func TestPodWatchLateEnd(t *testing.T) {
 	})
 }
 
+// A loss is long after podWatchCheck. The normal end of a watch gives only a short
+// loss, because the next watch starts immediately. A new watch that does not
+// operate for podWatchSettle does not end the loss. The start of a long loss stays
+// after its end, until the next long loss: no look is necessary during the loss.
+// The time before the first fresh watch is no loss, also when the first list is
+// slow.
+func TestPodWatchLongLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPodWatch()
+		want := func(want time.Time, when string) {
+			t.Helper()
+			synctest.Wait()
+			if got, long := p.longLoss(); !got.Equal(want) || long == want.IsZero() {
+				t.Errorf("%s: long loss = %v %v, want %v", when, got, long, want)
+			}
+		}
+		var none time.Time
+		time.Sleep(time.Minute)
+		want(none, "before the first watch")
+		w := p.track(watch.NewFake(), false)
+		want(none, "at the start of the first watch")
+		w.Stop()
+		time.Sleep(time.Minute)
+		want(none, "after a first watch that was not fresh")
+		w = p.track(watch.NewFake(), false)
+		for range 3 {
+			time.Sleep(5 * podWatchCheck)
+			want(none, "with a fresh cache")
+			w.Stop()
+			want(none, "at the end of a watch")
+			w = p.track(watch.NewFake(), false)
+			time.Sleep(podWatchSettle - time.Nanosecond)
+			want(none, "before the next watch is fresh")
+		}
+
+		// A loss that continues.
+		time.Sleep(time.Minute)
+		w.Stop()
+		synctest.Wait()
+		first := time.Now()
+		time.Sleep(podWatchCheck - time.Nanosecond)
+		want(none, "before podWatchCheck")
+		time.Sleep(time.Nanosecond)
+		want(first, "after podWatchCheck")
+		w = p.track(watch.NewFake(), false)
+		time.Sleep(podWatchSettle - time.Nanosecond)
+		w.Stop()
+		want(first, "after a watch that was not fresh")
+		w = p.track(watch.NewFake(), false)
+		time.Sleep(time.Minute)
+		want(first, "with a fresh cache after the loss")
+
+		// A loss that is at its end before the next look.
+		loss := func(d time.Duration) time.Time {
+			w.Stop()
+			synctest.Wait()
+			start := time.Now()
+			time.Sleep(d - podWatchSettle)
+			w = p.track(watch.NewFake(), false)
+			time.Sleep(time.Minute)
+			return start
+		}
+		loss(podWatchCheck - time.Nanosecond)
+		want(first, "after a short loss")
+		second := loss(podWatchCheck)
+		want(second, "after a long loss")
+		loss(podWatchSettle)
+		want(second, "after the normal end of a watch")
+		w.Stop()
+	})
+}
+
 // A connection that is lost gives no error and no event. Warren ends its watch
 // after podWatchQuiet. A bookmark starts that time again.
 func TestPodWatchEndsASilentWatch(t *testing.T) {

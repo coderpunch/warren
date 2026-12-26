@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1448,19 +1449,37 @@ func TestLeaseWithAnOldAddressGetsTheNotice(t *testing.T) {
 // answer. Then the API server answers, and no new request comes. The pod watch
 // does not operate, or the instance of the API server that has the new watch is
 // behind. Warren reads the pods of these two WebSockets, and the one with an
-// old address gets the notice. A WebSocket that had an answer at its start needs
-// no read.
+// old address gets the notice.
+//
+// The status of a pod that stops, failed, or is not ready has the old address.
+// A pod that stops or failed is never ready again, thus the first answer gives
+// the notice. A pod that is not ready can come back, thus the reads continue.
 func TestLeaseWithNoConfirmationGetsTheNotice(t *testing.T) {
 	newAddress := func(e *testEnv, name string) { e.setStatus(name, at("10.0.0.7", 1)) }
+	notReady := func(e *testEnv, name string) {
+		e.setStatus(name, func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse })
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(e *testEnv, name string)
+		// then is a change after the first answer, or nil.
+		then   func(e *testEnv, name string)
 		behind bool
+		cause  string
 	}{
-		{"new address", newAddress, false},
-		{"pod gone", (*testEnv).remove, false},
-		{"new address, and the new watch is behind", newAddress, true},
-		{"pod gone, and the new watch is behind", (*testEnv).remove, true},
+		{name: "new address", change: newAddress, cause: causeDefault},
+		{name: "pod gone", change: (*testEnv).remove, cause: causeDefault},
+		{name: "pod failed", change: func(e *testEnv, name string) {
+			e.setStatus(name, func(p *corev1.Pod) { p.Status.Phase, p.Status.Conditions = corev1.PodFailed, nil })
+		}, cause: causeDefault},
+		{name: "pod in deletion", change: func(e *testEnv, name string) {
+			e.setStatus(name, func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: e.clock.Now()} })
+		}, cause: causeDefault},
+		{name: "pod that a different warren process stops", change: func(e *testEnv, name string) { e.markPod(e.m, name, "api") }, cause: causeAPI},
+		{name: "pod not ready, then a new address", change: notReady, then: newAddress, cause: causeDefault},
+		{name: "pod not ready, then gone", change: notReady, then: (*testEnv).remove, cause: causeDefault},
+		{name: "new address, and the new watch is behind", change: newAddress, behind: true, cause: causeDefault},
+		{name: "pod gone, and the new watch is behind", change: (*testEnv).remove, behind: true, cause: causeDefault},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1503,13 +1522,25 @@ func TestLeaseWithNoConfirmationGetsTheNotice(t *testing.T) {
 			if isDone(old) {
 				t.Fatal("the lease has the notice before warren can know the change")
 			}
+			// The first look of confirmLeases put a mark on each sandbox, because
+			// the loss is long. Only a read after that time removes the mark.
+			o.e.clock.Advance(confirmAge)
 			o.answerWith(nil)
-			waitDone(t, old, causeDefault)
-			waitFor(t, "end of the reads", func() bool {
-				reads := o.count()
-				time.Sleep(50 * time.Millisecond)
-				return o.count() == reads
-			})
+			if tc.then != nil {
+				waitFor(t, "answer about a pod that is not ready", func() bool {
+					o.m.mu.Lock()
+					defer o.m.mu.Unlock()
+					a := o.m.sandboxes[name].answer
+					return a != nil && a.pod != nil && !podReady(a.pod)
+				})
+				if isDone(old) {
+					t.Fatal("the lease has the notice, but its pod is only not ready")
+				}
+				tc.then(e, name)
+			}
+			waitDone(t, old, tc.cause)
+			old.Release()
+			o.wantEndOfReads()
 			if isDone(same) || isDone(confirmed) {
 				t.Errorf("notice = %v %v for a lease with the correct address, want none", isDone(same), isDone(confirmed))
 			}
@@ -1518,9 +1549,153 @@ func TestLeaseWithNoConfirmationGetsTheNotice(t *testing.T) {
 			if a := o.m.sandboxes[bob.Ref.Name()].answer; a == nil || a.gone() {
 				t.Error("warren did not read the pod of the second WebSocket")
 			}
-			if a := o.m.sandboxes[carol.Ref.Name()].answer; !a.started.Before(e.clock.Now()) {
-				t.Error("warren read the pod of the WebSocket with an answer again")
+		})
+	}
+}
+
+// wantEndOfReads waits until warren reads no pod.
+func (o *outage) wantEndOfReads() {
+	o.e.t.Helper()
+	waitFor(o.e.t, "end of the reads", func() bool {
+		reads := o.count()
+		time.Sleep(50 * time.Millisecond)
+		return o.count() == reads
+	})
+}
+
+// The connection to the API server is lost with no sign. In that time, a
+// WebSocket starts on the address of the cache, and that address is old. Then
+// warren finds the loss. The pod watch does not operate, but the API server
+// answers the reads. No new request comes. Warren reads the pod of each
+// WebSocket, and the one with the old address gets the notice. This is also
+// necessary when a new watch operates before the next look of confirmLeases: the
+// instance of the API server that has the watch can be behind.
+func TestLeaseFromBeforeALossGetsTheNotice(t *testing.T) {
+	newAddress := func(e *testEnv, name string) { e.setStatus(name, at("10.0.0.7", 1)) }
+	for _, tc := range []struct {
+		name   string
+		change func(e *testEnv, name string)
+		// ended is true if the loss is at its end before the first look.
+		ended bool
+	}{
+		{"new address", newAddress, false},
+		{"pod gone", (*testEnv).remove, false},
+		{"new address, and the loss is at its end", newAddress, true},
+		{"pod gone, and the loss is at its end", (*testEnv).remove, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			e.prepare = func(m *Manager) { m.podWatch.check = 5 * time.Millisecond }
+			o := newOutage(e, e.m.cfg)
+			alice, bob := userRef("alice"), userRef("bob")
+			name := o.start(o.m, alice, "10.0.0.1")
+			o.start(o.m, bob, "10.0.0.2")
+			o.mu.Lock()
+			o.silent = true
+			o.mu.Unlock()
+			tc.change(e, name)
+			old := o.lease(alice, "10.0.0.1", "with a watch that gives nothing")
+			defer old.Release()
+			same := o.lease(bob, "10.0.0.2", "with a watch that gives nothing")
+			defer same.Release()
+			if tc.ended {
+				o.begin()
+				time.Sleep(o.m.podWatch.check)
+				o.endBehind(0, name, func(pod *corev1.Pod) bool { return pod != nil })
 			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				o.m.confirmLeases(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-ended
+			}()
+			if !tc.ended {
+				o.wantReads(0, "before warren finds the loss")
+				o.begin()
+			}
+			waitDone(t, old, causeDefault)
+			old.Release()
+			// Only a read after the time of the mark removes the mark.
+			e.clock.Advance(confirmAge)
+			o.wantEndOfReads()
+			if isDone(same) {
+				t.Error("the lease with the correct address has the notice")
+			}
+		})
+	}
+}
+
+// Many WebSockets have no confirmation of their address, and the API server
+// needs time for each answer. Warren reads some pods at the same time, thus one
+// WebSocket with an old address does not wait for the reads of all others. One
+// read with no answer does not stop the other reads. When no read of a group has
+// an answer, warren sends no more reads until the next look.
+func TestReadsOfManyLeases(t *testing.T) {
+	const leases = 2*confirmGroup + 5
+	for _, tc := range []struct {
+		name string
+		// answers reports whether the read with this number, from 1, gets an
+		// answer. It comes after one second.
+		answers        func(read int) bool
+		reads, notices int
+		duration       time.Duration
+	}{
+		{"an answer to each read", func(int) bool { return true }, leases, leases, 3 * time.Second},
+		{"only the first read of each group has an answer", func(read int) bool { return read%confirmGroup == 1 }, leases, 3, 3 * confirmLimit},
+		{"only the second read of each group has an answer", func(read int) bool { return read%confirmGroup == 2 }, leases, 3, 3 * confirmLimit},
+		{"no answer", func(int) bool { return false }, confirmGroup, 0, confirmLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := fake.NewSimpleClientset()
+				m := bareManager(t, client)
+				o := &outage{e: &testEnv{t: t}, m: m}
+				var reads atomic.Int32
+				o.answer = func(ctx context.Context) error {
+					if tc.answers(int(reads.Add(1))) {
+						time.Sleep(time.Second)
+						return nil
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				m.cfg.ConfirmClient = readClient{client, o}
+				// The cluster does not have the pods, thus each answer gives a notice.
+				var all []*lease
+				m.mu.Lock()
+				for i := range leases {
+					pod := podVersion(types.UID(fmt.Sprint("uid-", i)), "9")
+					pod.Name = fmt.Sprint("p-", i)
+					if err := m.informer.GetStore().Add(pod); err != nil {
+						t.Fatal(err)
+					}
+					l := &lease{m: m, name: pod.Name, uid: pod.UID, done: make(chan struct{}), notified: make(chan struct{})}
+					st := m.stateLocked(pod.Name)
+					st.leases, st.unconfirmed = map[*lease]struct{}{l: {}}, m.now()
+					all = append(all, l)
+				}
+				m.mu.Unlock()
+				start := time.Now()
+				m.readLeasePods(context.Background(), false)
+				if got := time.Since(start); got != tc.duration {
+					t.Errorf("duration = %s, want %s", got, tc.duration)
+				}
+				notices := 0
+				for _, l := range all {
+					if isDone(l) {
+						notices++
+					}
+				}
+				if got := int(reads.Load()); got != tc.reads || notices != tc.notices {
+					t.Errorf("%d reads and %d notices, want %d and %d", got, notices, tc.reads, tc.notices)
+				}
+			})
 		})
 	}
 }
@@ -1547,7 +1722,7 @@ func TestNoticeOnlyForAnOldAddress(t *testing.T) {
 		if err := m.informer.GetStore().Add(pod); err != nil {
 			t.Fatal(err)
 		}
-		m.announceMovedLocked("p")
+		m.announceLostLocked("p")
 	}
 	pod := podVersion("b", "9")
 	show(pod)
@@ -1563,7 +1738,7 @@ func TestNoticeOnlyForAnOldAddress(t *testing.T) {
 	}
 	// An answer shows that the sandbox has a different pod now.
 	m.stateLocked("p").answer = &podRead{uid: "a", pod: podVersion("c", "10")}
-	m.announceMovedLocked("p")
+	m.announceLostLocked("p")
 	if !isDone(first) || !isDone(second) || isDone(other) {
 		t.Errorf("notice = %v %v %v, want the two leases on the pod of the cache", isDone(first), isDone(second), isDone(other))
 	}
