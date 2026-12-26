@@ -1089,6 +1089,8 @@ Part 2 needs Calico: the annotation `cni.projectcalico.org/ipAddrs` gives a pod 
 
 Part 2 needs two users. After the answer that a pod is gone, warren sends nothing more to that pod. The requests of alice give that answer, thus a terminal of alice after them examines nothing. The two different pods also get a control request of the program. Without it, an empty log does not show that no request came.
 
+Each part corrects the cluster at its end, also after Ctrl+C and after the signal `TERM`. If the program cannot do that, for example after the signal `KILL`, `run.sh` corrects the cluster before the next check. It removes the network policy, the namespace, and the firewall rule, and Helm corrects the Role.
+
 ## 7. Changes
 
 Code:

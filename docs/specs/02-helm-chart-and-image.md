@@ -827,7 +827,7 @@ The requirements change: `run.sh` needs Helm on the host. The `kubectl` commands
 
 For each check, `run.sh` does these steps. They replace the function `deploy` and the `sed` command:
 
-1. Delete all pods and all volumes, and the ConfigMaps with the label `warren.coderpunch.io/kind=template`, in the namespace `warren-sandboxes`. Specification 06, section 8, added the ConfigMaps. Specification 07, section 6.2.5 (row C11), adds the delete of the ResourceQuota `warren-check-quota`.
+1. Delete all pods and all volumes, and the ConfigMaps with the label `warren.coderpunch.io/kind=template`, in the namespace `warren-sandboxes`. Specification 06, section 8, added the ConfigMaps. Specification 07, section 6.2.5 (row C11), adds the delete of the ResourceQuota `warren-check-quota`. Its section 6.5 adds the correction after a check `faults` that stopped too early.
 2. Make the namespace `warren-system` if it is absent.
 3. Make the ConfigMap `warren-test-policies` from the file `policies.yaml`, with `kubectl apply`. Apply `key.yaml`. Specification 07, section 6.2.1, adds lines to a copy of the file when its variables have a value.
 4. Run `helm upgrade --install warren ../../deploy/helm/warren --namespace warren-system -f values.yaml`, with the values of the check from the table below. Specification 07, section 6.2.1, adds a values file of the run with the lists of the network values.

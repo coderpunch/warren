@@ -206,6 +206,12 @@ deploy() {
   "${K[@]}" -n "$SBX_NS" delete resourcequota warren-check-quota --ignore-not-found --wait=true >/dev/null 2>&1 </dev/null
   "${K[@]}" -n "$SBX_NS" delete configmap -l warren.coderpunch.io/kind=template --wait=true --timeout=60s >/dev/null 2>&1 </dev/null
   if [ "$MODE" = kind ]; then
+    # The changes of faults.py, if that program stopped before it corrected the
+    # cluster. With that network policy, warren does not become ready. Helm
+    # corrects the Role.
+    "${K[@]}" -n "$SBX_NS" delete networkpolicy warren-check-allow --ignore-not-found >/dev/null 2>&1 </dev/null
+    "${K[@]}" delete namespace warren-check-outside --ignore-not-found --wait=false >/dev/null 2>&1 </dev/null
+    docker exec "$NODE" nft delete table inet warren_check >/dev/null 2>&1 </dev/null
     "${K[@]}" get namespace "$SYS_NS" >/dev/null 2>&1 </dev/null || "${K[@]}" create namespace "$SYS_NS" >/dev/null </dev/null || exit 1
   fi
   # The policy file is in a ConfigMap that Helm does not own. The checks

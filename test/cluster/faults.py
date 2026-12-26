@@ -19,6 +19,7 @@ if CLUSTER:
     print("FAIL the check faults is only for the kind mode", flush=True)
     sys.exit(1)
 
+# If this program stops too early, run.sh removes these three before the next check.
 ALLOW = "warren-check-allow"
 OUTSIDE = "warren-check-outside"
 TABLE = "warren_check"
@@ -311,8 +312,8 @@ alice = sandbox()
 terminals = [Terminal()]
 for name, n, verdict in (("refuses the connections of warren", 40, "reject with tcp reset"), ("does not answer", 80, "drop")):
     before = silent()
-    firewall(verdict)
     try:
+        firewall(verdict)
         bad, count, longest = measure(n)
         # Warren finds the loss of its connections after some time. Before
         # that, it uses its pod cache, and a new terminal examines nothing.
