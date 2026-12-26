@@ -699,8 +699,11 @@ func TestTemplateStartLosesAgainstADifferentProcess(t *testing.T) {
 				t.Fatalf("%d pods after the start", n)
 			}
 			if fails {
-				e.makeReady(name)
-				waitFor(t, "ready pod in the cache", func() bool { p := m.pod(name); return p != nil && podReady(p) })
+				// The cache can still have the pod of the file policy, which was
+				// also ready.
+				uid := e.pods()[0].UID
+				e.setStatus(name, readyStatus)
+				waitFor(t, "ready pod in the cache", func() bool { p := m.pod(name); return p != nil && p.UID == uid && podReady(p) })
 				waitFor(t, "source in the cache", func() bool { return !templateMade(m.volume(name).Labels) })
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

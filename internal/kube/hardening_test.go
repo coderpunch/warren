@@ -208,7 +208,9 @@ func TestRefusedKeyCountsEachPodOneTime(t *testing.T) {
 	}
 	waitFor(t, "first pod", func() bool { return e.m.pod(name) != nil })
 	uid := e.m.pod(name).UID
-	e.makeReady(name)
+	// Do not wait for the ready pod in the cache: warren stops that pod some
+	// milliseconds later.
+	e.setStatus(name, readyStatus)
 	// With a wrong count, no second pod starts and each request gets an error.
 	waitFor(t, "second pod", func() bool { p := e.m.pod(name); return p != nil && p.UID != uid })
 	e.m.mu.Lock()

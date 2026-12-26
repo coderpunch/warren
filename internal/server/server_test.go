@@ -452,7 +452,7 @@ func (l *mapLease) notifiedTime() (at time.Time, called bool) {
 // message before that call.
 func (l *mapLease) waitNotified(t *testing.T) time.Time {
 	t.Helper()
-	waitFor(t, "call of Notified", func() bool { _, called := l.notifiedTime(); return called })
+	waitFor(t, "call of Notified", func() bool { at, called := l.notifiedTime(); return called && !at.IsZero() })
 	at, _ := l.notifiedTime()
 	return at
 }
@@ -1403,10 +1403,8 @@ func TestWebSocketNoticeWithASandboxThatDoesNotAnswer(t *testing.T) {
 	if code, text := closeOf(t, conn); code != websocket.CloseServiceRestart || text != stopText {
 		t.Errorf("close = %d %q, want 1012 %q", code, text, stopText)
 	}
-	waitFor(t, "Notified", func() bool { at, _ := l.notifiedTime(); return !at.IsZero() })
-	at, called := l.notifiedTime()
-	if !called || at.Sub(start) > time.Second {
-		t.Errorf("Notified called = %v, %v after Done; want a call before the close wait", called, at.Sub(start))
+	if d := l.waitNotified(t).Sub(start); d > time.Second {
+		t.Errorf("Notified came %v after Done; want a call before the close wait", d)
 	}
 }
 
@@ -1431,12 +1429,10 @@ func TestWebSocketNoticeWithAClientThatDoesNotRead(t *testing.T) {
 	})
 	start := time.Now()
 	e.resolver.stop(sandboxName("alice"), stopText)
-	waitFor(t, "Notified", func() bool { at, _ := l.notifiedTime(); return !at.IsZero() })
-	at, called := l.notifiedTime()
 	// The write of the close message waits for the write that is in
 	// progress, for a maximum of 3 seconds.
-	if !called || at.Sub(start) < 2*time.Second {
-		t.Errorf("Notified called = %v, %v after Done; want a call after the write to the client", called, at.Sub(start))
+	if d := l.waitNotified(t).Sub(start); d < 2*time.Second {
+		t.Errorf("Notified came %v after Done; want a call after the write to the client", d)
 	}
 }
 

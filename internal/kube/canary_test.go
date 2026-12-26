@@ -242,26 +242,38 @@ func TestReadyPodThatWarrenCannotUse(t *testing.T) {
 	})
 	req := userRef("alice")
 	name := req.Ref.Name()
-	try := func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	// failedCheck sends a request, and ends it after warren could not connect
+	// to the ready pod at this time.
+	failedCheck := func() error {
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		starts := e.m.pod(name) == nil
 		res := e.acquireAsync(ctx, e.m, req)
-		waitFor(t, "pod", func() bool { return e.m.pod(name) != nil })
-		if !podReady(e.m.pod(name)) {
+		if starts {
+			waitFor(t, "pod", func() bool { return e.m.pod(name) != nil })
 			e.makeReady(name)
 		}
+		waitFor(t, "failed connection", func() bool {
+			e.m.mu.Lock()
+			defer e.m.mu.Unlock()
+			st := e.m.sandboxes[name]
+			return st != nil && st.unreachable != "" && st.unreachableLast.Equal(e.m.now())
+		})
+		cancel()
 		return (<-res).err
 	}
-	if err := try(); !errors.Is(err, backend.ErrNotReady) {
-		t.Fatalf("first request: %v, want ErrNotReady", err)
+	if err := failedCheck(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first request: %v, want no result before its end", err)
 	}
 	e.clock.Advance(30 * time.Second)
-	if err := try(); !errors.Is(err, backend.ErrNotReady) || e.m.pod(name) == nil {
+	if err := failedCheck(); !errors.Is(err, context.Canceled) || e.m.pod(name) == nil {
 		t.Fatalf("request after 30 seconds: %v, pod present = %v", err, e.m.pod(name) != nil)
 	}
 	uid := e.m.pod(name).UID
 	e.clock.Advance(40 * time.Second)
-	if err := try(); err == nil || errors.Is(err, backend.ErrNotReady) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := e.m.Acquire(ctx, req); err == nil || errors.Is(err, backend.ErrNotReady) {
 		t.Errorf("request after 70 seconds: %v, want an error that names the cause", err)
 	}
 	waitFor(t, "stop of the pod that warren cannot use", func() bool { p := e.m.pod(name); return p == nil || p.UID != uid })
