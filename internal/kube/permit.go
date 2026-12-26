@@ -24,11 +24,12 @@ import (
 // policy permit warren, and did a policy of the sandbox namespace possibly
 // permit the connections of a test?
 //
-// Warren does not know each label of its namespace, and it does not know how
-// each network plugin reads a rule. A policy that warren cannot exclude
-// counts as a policy that can permit warren. The result "the cluster does not
-// apply network policies" stops all sandboxes of a runtime class. Thus the
-// connections must have no other cause that warren can see.
+// Warren reads the labels of its namespace and of its pod in each test. But it
+// does not know how each network plugin reads a rule, and one of these reads
+// can fail. A policy that warren cannot exclude counts as a policy that can
+// permit warren. The result "the cluster does not apply network policies" stops
+// all sandboxes of a runtime class. Thus the connections must have no other
+// cause that warren can see.
 
 // meshPorts are the TCP ports on which the proxy of a service mesh accepts
 // the connections for all ports of a pod: Istio in the ambient mode, and
@@ -237,26 +238,32 @@ func (m *Manager) searchPermits(ctx context.Context, address string, pod *corev1
 }
 
 // readLabels reads the labels that warren has at this time. They can change at
-// each time. If warren cannot read its pod, it knows only the labels of the
-// configuration.
+// each time. If warren cannot read its namespace, it knows only the name of it.
+// If warren cannot read its pod, it knows only the labels of the configuration.
 func (s *permitSearch) readLabels(ctx context.Context) {
-	network := s.m.cfg.Network
+	network, client := s.m.cfg.Network, s.m.cfg.Client.CoreV1()
 	s.conn.namespace = knownLabels{set: map[string]string{corev1.LabelMetadataName: network.WarrenNamespace}}
 	s.conn.pod = knownLabels{set: network.WarrenPodLabels}
-	switch {
-	case network.WarrenNamespace == "":
+	if network.WarrenNamespace == "" {
 		// Warren is not a pod of the cluster.
 		return
-	case network.WarrenPodName == "":
-		s.unknown = "the configuration does not have the name of the pod of warren"
-		return
 	}
-	pod, err := s.m.cfg.Client.CoreV1().Pods(network.WarrenNamespace).Get(ctx, network.WarrenPodName, metav1.GetOptions{})
-	if err != nil {
-		s.unknown = "read the pod of warren: " + err.Error()
-		return
+	var failed []string
+	if namespace, err := client.Namespaces().Get(ctx, network.WarrenNamespace, metav1.GetOptions{}); err != nil {
+		failed = append(failed, "read the namespace of warren: "+err.Error())
+	} else {
+		s.conn.namespace = knownLabels{set: namespace.Labels, all: true}
 	}
-	s.conn.pod = knownLabels{set: pod.Labels, all: true}
+	if network.WarrenPodName == "" {
+		failed = append(failed, "the configuration does not have the name of the pod of warren")
+	} else if pod, err := client.Pods(network.WarrenNamespace).Get(ctx, network.WarrenPodName, metav1.GetOptions{}); err != nil {
+		failed = append(failed, "read the pod of warren: "+err.Error())
+	} else {
+		s.conn.pod = knownLabels{set: pod.Labels, all: true}
+	}
+	if len(failed) > 0 {
+		s.unknown = strings.Join(failed, ", ")
+	}
 }
 
 // list returns the network policies of the namespace at this time that can
@@ -290,8 +297,10 @@ func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
 		item  = "add the item {key: " + LabelCanary + ", operator: DoesNotExist} to the matchExpressions of the podSelector. "
 	)
 	causes := "Refer to docs/isolation.md, section 4.5, for the other causes"
+	different := "a policy that the network plugin applied only after that test"
 	if s.unknown != "" {
 		causes += ". Warren does not know all its labels, thus these names can include a policy that does not permit warren: " + s.unknown
+		different = "a new label that warren cannot read"
 	}
 	// names has each policy. usual is true if one of them was not in the last
 	// test with the proof.
@@ -312,7 +321,7 @@ func (s *permitSearch) result(ctx context.Context, pod *corev1.Pod) error {
 	case len(names) > 0:
 		return maybePermittedError{refusedBefore: true, error: fmt.Errorf(found+"An earlier test with the proof had the same policies, and the cluster refused warren. "+
 			"Thus examine the network plugin first: the cluster possibly does not apply network policies. "+
-			"A different cause is, for example, a new label of the namespace of warren. "+
+			"A different cause is, for example, "+different+". "+
 			"To get a result, exclude the test pod from these policies: "+item+causes, s.m.cfg.Namespace, nameList(names))}
 	}
 	return errNotEnforced
@@ -348,8 +357,9 @@ func (s *permitSearch) refusedBefore(np *networkingv1.NetworkPolicy) bool {
 // text and a higher log level. But the test has no result, because the record
 // does not prove that the policies do not permit warren now:
 //
-//   - The namespace of warren can get a label that warren does not know. A
-//     policy that permits this label then permits warren.
+//   - If warren cannot read its namespace or its pod, that object can have a new
+//     label that warren does not know. A policy for this label then permits
+//     warren.
 //   - A network plugin does not always apply the changes in sequence. It can
 //     apply a new policy some time after the delete of the policy of the test
 //     pod, and thus after the test.

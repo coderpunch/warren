@@ -514,7 +514,7 @@ The file `values.schema.json` of the chart gives the types. Helm refuses a value
 |---|---|---|
 | ServiceAccount | `<release>` | Release |
 | Role and RoleBinding | `<release>` | Sandbox. The permissions of [policies.md](policies.md), section 12, and [isolation.md](isolation.md), section 9. |
-| Role and RoleBinding | `<release>-self` | Release. `get` on `pods`, so that warren can examine its own pod. |
+| Role and RoleBinding | `<release>-self` | Release. `get` on `pods`, and `get` on the Namespace object of the release namespace, so that warren can examine its own pod and the labels of its own namespace. |
 | Namespace | `sandboxNamespace.name` | Only with `sandboxNamespace.create: true`. |
 | ConfigMap | `<release>-policies` | Release. Only when `existingPolicyConfigMap` is empty. |
 | Deployment | `<release>` | Release. One replica. |

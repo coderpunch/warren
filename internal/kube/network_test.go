@@ -641,6 +641,57 @@ func TestSelfCheck(t *testing.T) {
 	}
 }
 
+// Warren reads the labels of its namespace for the test of the network plugin.
+// Without the permission, warren starts and writes one warning at its start.
+// With the test off, or if warren is not a pod, warren does not need them.
+//
+// The read comes after the checks of the pod. If the Kubernetes API does not
+// answer the read, warren thus finds a wrong pod, and it does not start.
+func TestSelfCheckNamespace(t *testing.T) {
+	ctx := context.Background()
+	const warning = `"msg":"warren cannot read its own namespace`
+	const cause = `"namespace":"warren-system","error":"namespaces \"warren-system\" is forbidden: no permission"`
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "warren-1", Namespace: "warren-system"}, Spec: corev1.PodSpec{HostNetwork: true}}
+	cases := map[string]struct {
+		net      NetworkConfig
+		readable bool
+		// reads is the number of the reads of the namespace, and warnings is
+		// the number of the warnings about it.
+		reads, warnings int
+		err             string
+	}{
+		"with the permission":    {NetworkConfig{WarrenNamespace: "warren-system"}, true, 1, 0, ""},
+		"without the permission": {NetworkConfig{WarrenNamespace: "warren-system"}, false, 1, 1, ""},
+		"the test is off":        {NetworkConfig{WarrenNamespace: "warren-system", SkipEnforcementCheck: true}, false, 0, 0, ""},
+		"warren is not a pod":    {NetworkConfig{}, false, 0, 0, ""},
+		"a wrong pod":            {NetworkConfig{WarrenNamespace: "warren-system", WarrenPodName: "warren-1"}, false, 0, 0, "hostNetwork"},
+		"a wrong pod, and the test is off": {NetworkConfig{WarrenNamespace: "warren-system", WarrenPodName: "warren-1", SkipEnforcementCheck: true},
+			false, 0, 0, "hostNetwork"},
+	}
+	for name, c := range cases {
+		reads := 0
+		client := fake.NewSimpleClientset(pod, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "warren-system"}})
+		client.PrependReactor("get", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			reads++
+			if got := a.(k8stesting.GetAction).GetName(); got != "warren-system" {
+				t.Errorf("%s: warren read the namespace %q", name, got)
+			}
+			return !c.readable, nil, apierrors.NewForbidden(corev1.Resource("namespaces"), "warren-system", errors.New("no permission"))
+		})
+		logs := &syncBuffer{}
+		err := SelfCheck(ctx, client, c.net, "10.96.0.1", slog.New(slog.NewJSONHandler(logs, nil)))
+		if (err != nil) != (c.err != "") || err != nil && !strings.Contains(err.Error(), c.err) {
+			t.Errorf("%s: error = %v, want %q", name, err, c.err)
+		}
+		if reads != c.reads {
+			t.Errorf("%s: %d reads of the namespace, want %d", name, reads, c.reads)
+		}
+		if n, m := strings.Count(logs.String(), warning), strings.Count(logs.String(), cause); n != c.warnings || m != c.warnings {
+			t.Errorf("%s: %d warnings and %d causes, want %d: %s", name, n, m, c.warnings, logs)
+		}
+	}
+}
+
 func TestNetworkPolicyForPodsOfTheCluster(t *testing.T) {
 	e := newTestEnv(t, nil)
 	e.usePolicies(`

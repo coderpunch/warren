@@ -826,15 +826,39 @@ func podOwner(pod *corev1.Pod) metav1.OwnerReference {
 // sandbox. A wrong configuration here has a bad result with no message: no
 // request gets to a sandbox, or a sandbox can connect to the cluster.
 //
-// If warren is not a pod, or if warren cannot read its pod, the function
-// examines what it can.
+// If warren is not a pod, or if warren cannot read its pod or its namespace,
+// the function examines what it can.
 func SelfCheck(ctx context.Context, client kubernetes.Interface, net NetworkConfig, serviceHost string, logger *slog.Logger) error {
-	hint := "Add the network to the blocked networks of the configuration (--egress-blocked-cidrs)."
 	if addr, err := netip.ParseAddr(serviceHost); err == nil && !net.Blocked(addr) {
 		return fmt.Errorf("the address %s of the Kubernetes API is not in a network that the internet mode refuses. "+
-			"A sandbox could connect to the services of the cluster. %s", addr, hint)
+			"A sandbox could connect to the services of the cluster. %s", addr, blockedHint)
 	}
-	if net.WarrenNamespace == "" || net.WarrenPodName == "" {
+	if net.WarrenNamespace == "" {
+		return nil
+	}
+	if err := checkOwnPod(ctx, client, net, logger); err != nil {
+		return err
+	}
+	if net.SkipEnforcementCheck {
+		return nil
+	}
+	// The test of the network plugin reads the labels of the namespace: refer to
+	// permit.go. This read is optional, thus it comes last. A Kubernetes API that
+	// does not answer it must not use the time of the checks of the pod.
+	if _, err := client.CoreV1().Namespaces().Get(ctx, net.WarrenNamespace, metav1.GetOptions{}); err != nil {
+		logger.Warn("warren cannot read its own namespace, thus it does not know each label of that namespace. "+
+			"In the test of the network plugin, a network policy of a different owner for a namespace label can then hide a network plugin that stopped (docs/isolation.md, section 4.5). "+
+			"Give the service account of warren the permission of docs/isolation.md, section 9.", "namespace", net.WarrenNamespace, "error", err.Error())
+	}
+	return nil
+}
+
+const blockedHint = "Add the network to the blocked networks of the configuration (--egress-blocked-cidrs)."
+
+// checkOwnPod examines the labels, the network, and the addresses of the pod of
+// warren.
+func checkOwnPod(ctx context.Context, client kubernetes.Interface, net NetworkConfig, logger *slog.Logger) error {
+	if net.WarrenPodName == "" {
 		return nil
 	}
 	pod, err := client.CoreV1().Pods(net.WarrenNamespace).Get(ctx, net.WarrenPodName, metav1.GetOptions{})
@@ -859,7 +883,7 @@ func SelfCheck(ctx context.Context, client kubernetes.Interface, net NetworkConf
 	for _, ip := range pod.Status.PodIPs {
 		if addr, err := netip.ParseAddr(ip.IP); err == nil && !net.Blocked(addr) {
 			return fmt.Errorf("the pod address %s is not in a network that the internet mode refuses. "+
-				"A sandbox could connect to the other pods of the cluster. %s", addr, hint)
+				"A sandbox could connect to the other pods of the cluster. %s", addr, blockedHint)
 		}
 	}
 	return nil

@@ -49,7 +49,9 @@ subjects:
 ---
 {{- /*
 Warren examines its own pod: its labels, its address, and its use of the
-node network (docs/isolation.md, section 5).
+node network (docs/isolation.md, section 5). It also reads the labels of its
+own namespace, to know if a network policy permits it (section 4.5). A Role
+can permit the read of only one Namespace object: that of its own namespace.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -61,6 +63,10 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [pods]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [{{ .Release.Namespace | quote }}]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -834,8 +834,12 @@ func TestRT10RoleAndDeployment(t *testing.T) {
 			docs := mustRender(t, file(name)...)
 			checkRole(t, docs, false)
 			self := object[rbacv1.Role](t, docs, "Role", "warren-self")
-			if got := items(t, self.Rules); !maps.Equal(got, map[item]bool{{"", "pods", "get"}: true}) {
-				t.Errorf("Role warren-self: permissions %v, want only get on pods", got)
+			wantSelf := []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get"}},
+				{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{releaseNamespace}, Verbs: []string{"get"}},
+			}
+			if !reflect.DeepEqual(self.Rules, wantSelf) {
+				t.Errorf("Role warren-self: rules %+v, want only get on pods, and get on the release namespace", self.Rules)
 			}
 			checkDeployment(t, docs, name == fullA)
 		})
@@ -1228,6 +1232,10 @@ func TestRT15NamesAreText(t *testing.T) {
 		if rb.RoleRef.Name != n || !reflect.DeepEqual(rb.Subjects, wantSubjects) {
 			t.Errorf("RoleBinding %s: %+v %+v", n, rb.RoleRef, rb.Subjects)
 		}
+	}
+	self := object[rbacv1.Role](t, docs, "Role", name+"-self")
+	if got := self.Rules[len(self.Rules)-1].ResourceNames; !slices.Equal(got, []string{namespace}) {
+		t.Errorf("Role %s-self: the names of the namespaces are %q, want %q", name, got, namespace)
 	}
 	dep := object[appsv1.Deployment](t, docs, "Deployment", name)
 	pod := dep.Spec.Template.Spec
