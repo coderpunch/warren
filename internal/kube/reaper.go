@@ -456,7 +456,7 @@ func (m *Manager) deleteOrphanSecrets(ctx context.Context, live map[string]bool,
 		st := m.sandboxes[s.Labels[LabelSandbox]]
 		starting := st != nil && (st.starting || st.creating)
 		m.mu.Unlock()
-		if starting {
+		if starting || m.podUses(ctx, s.Labels[LabelSandbox], s.Name) {
 			continue
 		}
 		if err := secrets.Delete(ctx, s.Name, metav1.DeleteOptions{
@@ -465,6 +465,27 @@ func (m *Manager) deleteOrphanSecrets(ctx context.Context, live map[string]bool,
 			m.cfg.Logger.Info("deleted a Secret that had no sandbox", "secret", s.Name)
 		}
 	}
+}
+
+// podUses reports whether the pod of a sandbox uses the Secret and the network
+// policy with this name. The question goes to the API server, because the pod
+// cache can be old: in a rollout, the other warren process can start the pod
+// while the pod watch of this process does not operate. Without the Secret, the
+// next warren process has no key of the pod, and it stops the sandbox. Without
+// the network policy, no request gets to the sandbox. If the API server does not
+// answer, the function returns true.
+//
+// An object with no sandbox label has no pod, for example a copy that a person
+// made. The client refuses a request with no name.
+func (m *Manager) podUses(ctx context.Context, sandbox, name string) bool {
+	if sandbox == "" {
+		return false
+	}
+	pod, err := m.cfg.Client.CoreV1().Pods(m.cfg.Namespace).Get(ctx, sandbox, metav1.GetOptions{})
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return podSecretName(pod) == name
 }
 
 // unschedulableAfter is the time after which warren writes a log record for

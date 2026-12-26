@@ -3,11 +3,16 @@ package kube
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
@@ -241,5 +246,107 @@ func TestStopOfAGonePodHasAPause(t *testing.T) {
 				return st == nil || st.deleting == ""
 			})
 		})
+	}
+}
+
+// In a rollout, two warren processes operate. The pod watch of this process does
+// not operate, and the other process starts a sandbox. The reaper of this process
+// does not know the pod. The Secret and the network policy of the pod must stay:
+// without them, the sandbox does not operate. The reaper deletes those of a start
+// that made no pod.
+func TestReaperWithAnOldPodCache(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t, nil)
+	g := newWatchGap(e, e.m.cfg)
+	g.begin()
+	req := userRef("alice")
+	name := req.Ref.Name()
+	e.acquire(req).Release()
+	if g.m.pod(name) != nil {
+		t.Fatal("this process knows the pod")
+	}
+	used, unused := podSecretName(e.m.pod(name)), name+"-unused"
+	secret, err := e.client.CoreV1().Secrets(testNamespace).Get(ctx, used, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	np, err := e.client.NetworkingV1().NetworkPolicies(testNamespace).Get(ctx, used, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret.Name, np.Name = unused, unused
+	secret.UID, np.UID = "unused-secret", "unused-policy"
+	if _, err := e.client.CoreV1().Secrets(testNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.client.NetworkingV1().NetworkPolicies(testNamespace).Create(ctx, np, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := func(when string, names ...string) {
+		t.Helper()
+		var secrets, policies []string
+		for _, s := range e.secrets() {
+			secrets = append(secrets, s.Name)
+		}
+		for name := range e.networkPolicies() {
+			if name != defaultDenyName {
+				policies = append(policies, name)
+			}
+		}
+		slices.Sort(names)
+		slices.Sort(secrets)
+		slices.Sort(policies)
+		if !slices.Equal(secrets, names) || !slices.Equal(policies, names) {
+			t.Errorf("%s: Secrets %v and network policies %v, want %v", when, secrets, policies, names)
+		}
+	}
+	var silent atomic.Bool
+	e.client.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return silent.Load(), nil, apierrors.NewServiceUnavailable("no answer")
+	})
+	e.clock.Advance(orphanAge + time.Minute)
+	silent.Store(true)
+	g.m.Reap(ctx)
+	want("the API server does not answer", used, unused)
+	silent.Store(false)
+	g.m.Reap(ctx)
+	want("the API server answers", used)
+}
+
+// A person can copy a network policy or a Secret of warren with no sandbox label.
+// No pod uses such an object, and the reaper deletes it. If not, the copy of a
+// network policy can permit connections with no sign: warren shows only the
+// policies that do not have its label. The client of Kubernetes refuses a request
+// with no name, and that error is no answer about a pod. The simulated client
+// does not do this.
+func TestReaperWithAnObjectOfNoSandbox(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t, nil)
+	e.client.PrependReactor("get", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return a.(k8stesting.GetAction).GetName() == "", nil, errors.New("resource name may not be empty")
+	})
+	req := userRef("alice")
+	e.acquire(req).Release()
+	used := podSecretName(e.m.pod(req.Ref.Name()))
+	deny, ok := e.networkPolicies()[defaultDenyName]
+	if !ok {
+		t.Fatal("the sandbox namespace has no policy")
+	}
+	deny.Name, deny.UID, deny.Spec.Ingress = "copy", "copy-policy", []networkingv1.NetworkPolicyIngressRule{{}}
+	if _, err := e.client.NetworkingV1().NetworkPolicies(testNamespace).Create(ctx, &deny, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "copy", Namespace: testNamespace, UID: "copy-secret", Labels: deny.Labels}}
+	if _, err := e.client.CoreV1().Secrets(testNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(orphanAge + time.Minute)
+	e.m.Reap(ctx)
+	policies := slices.Sorted(maps.Keys(e.networkPolicies()))
+	if want := slices.Sorted(slices.Values([]string{defaultDenyName, used})); !slices.Equal(policies, want) {
+		t.Errorf("network policies = %v, want %v", policies, want)
+	}
+	if secrets := e.secrets(); len(secrets) != 1 || secrets[0].Name != used {
+		t.Errorf("%d Secrets, want only the Secret of the sandbox", len(secrets))
 	}
 }

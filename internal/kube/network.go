@@ -624,7 +624,7 @@ func (m *Manager) reconcileNetworkPolicies(ctx context.Context, pods []*corev1.P
 		st := m.sandboxes[np.Labels[LabelSandbox]]
 		starting := st != nil && (st.starting || st.creating)
 		m.mu.Unlock()
-		if starting {
+		if starting || m.podUses(ctx, np.Labels[LabelSandbox], name) {
 			continue
 		}
 		if err := policies.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &np.UID}}); err == nil {
