@@ -59,7 +59,7 @@ env:
   # installs it with the installer of that Syft release. Syft 1.57.2 writes
   # SPDX 2.3. Thus the predicate type of the SBOM attestation is
   # https://spdx.dev/Document/v2.3 (docs/install.md, section 2).
-  SYFT_VERSION: v1.57.2
+  SYFT_VERSION: v1.58.0
   # The BuildKit image of the builder of the job image. It has a digest,
   # thus each release uses the same BuildKit.
   BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
