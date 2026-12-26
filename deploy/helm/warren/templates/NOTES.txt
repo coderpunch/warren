@@ -9,8 +9,8 @@ Warren is installed as the release {{ .Release.Name }} in the namespace {{ .Rele
 
 3. These commands show if warren is ready, and the cause if it is not ready.
    The reply has the status 200, or the status 503 with the cause. With the
-   status 200, a line after "ok" gives a problem of the test of the network
-   plugin (docs/isolation.md, section 4.4):
+   status 200, each line after "ok" is for a runtime class with no proof, or
+   for a class whose last test had no result (docs/isolation.md, section 4.4):
 
    kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ .Release.Name }} 9090:9090
    curl -i http://127.0.0.1:9090/readyz

@@ -255,6 +255,7 @@ A class name with no RuntimeClass object, and a class whose handler a node does 
 - When the test pod has a node and its node did not make the pod sandbox, the problem text names the node. It gives the command for the cause: `kubectl -n <sandbox namespace> get events --field-selector reason=FailedCreatePodSandBox`. Warren does not read the events of Kubernetes.
 - After each test in sequence whose test pod did not start, the retry wait becomes 2 times longer: 1, 2, 4, 8, and then 15 minutes. Thus from the fifth such test in sequence, the cluster gets a maximum of one test pod in each 15 minutes for that class.
 - After you correct the fault, the class gets its proof at the next test. That test comes after a maximum of 15 minutes. A new start of warren (`kubectl rollout restart`) does the test immediately.
+- The next test of a class that kept its proof comes one hour after its last test. The line of `/readyz` stays until that test.
 
 A sandbox pod of a class with the proof can also not start, for example on a node that does not have the handler, or after a person deleted the RuntimeClass object. Section 7.3 gives the count and the wait for such a sandbox.
 
@@ -423,7 +424,7 @@ Some platforms make such policies in each namespace.
 Warren examines the namespace each 30 seconds. It looks for policies that it did not make and that have a rule.
 If it finds one, it starts no new sandbox and writes an error to its log.
 A sandbox that operates continues. A restart operation then gets an error and does not stop the pod.
-To accept such a policy, give its name in the flag `--accepted-network-policies`.
+To accept such a policy, give its name in the flag `--accepted-network-policies`. Before that, exclude the test pod from the policy, as this section shows.
 
 An accepted policy must also not permit warren to connect to the test pod of section 4. If it does, the test of the network plugin has no result:
 
@@ -434,6 +435,8 @@ An example is a policy that selects all pods and has an ingress rule with no `fr
 
 - Exclude the test pod from the `podSelector` of the policy. The test pod has the label `warren.coderpunch.io/canary`, and no sandbox has that label.
 - Change the ingress rules of the policy. The `from` of each rule must not include warren.
+
+The first method is better. Some policies do not permit warren, but warren cannot know it (section 4.5). An example is a policy for the router of a platform, whose `from` has a namespace label that warren does not know. Such a policy also hides a network plugin that stopped, and it can permit warren after a new label of the namespace of warren. Thus exclude the test pod from each policy of a different owner, also when the policy does not permit warren.
 
 This `podSelector` excludes the test pod. The policy continues to apply to the other pods of the namespace:
 
@@ -475,7 +478,7 @@ Warren keeps one result for each class. A class has the proof when its last test
 | A connection in step 4 is still successful after 20 seconds, and a network policy of the sandbox namespace can permit warren | The test has no result, because that policy can be the cause on a correct cluster. The result of the previous test of the class stays. With no previous test, the class has no proof. The log and the line of the class in `/readyz` give the names of the policies. Section 3.6 tells how to correct them. |
 | Step 5 fails, or the test is not possible | The result of the previous test of the class stays. With no previous test, the class has no proof. |
 
-Thus a network plugin that stopped takes the proof from each class after one test for each class, and not after one hour.
+Thus a network plugin that stopped takes the proof from each class after one test for each class, and not after one hour. This applies only while no network policy of the sandbox namespace can permit warren (section 4.5).
 
 A network policy can permit warren when these three conditions are true:
 
@@ -487,8 +490,8 @@ Warren examines each NetworkPolicy object of the sandbox namespace, in its state
 
 - The name and the owner of a policy are not important. A policy that warren accepts also counts.
 - Warren does not have all data for the three conditions. A policy that warren cannot exclude counts as a policy that can permit warren (section 4.5).
-- Exception: the last test that showed the proof of the class had the same policy with the same rules. The cluster refused warren in that test. Thus the policy does not permit warren, and it does not hide a network plugin that stopped.
-- Warren keeps the data for this exception in its memory. It has no such data after a new start.
+- A policy that was in an earlier test with the proof also counts. The cluster refused warren in that test, but the policy can permit warren now, for example after a new label of the namespace of warren. Warren cannot know if this is the cause, or if the network plugin stopped.
+- In that case, the problem text tells you to examine the network plugin first, and the log record has the level ERROR. The condition is that the last test with the proof had each of the policies with the same rules, and that the address of warren did not change. The class of that test is not important. Warren keeps the data for this in its memory. It has no such data after a new start.
 
 The test is not possible in these conditions, for example:
 
@@ -559,6 +562,8 @@ When a test is not possible, or when a network policy possibly permitted the con
 - The problem text is different from the text of the last such warning of the class. A different name of the test pod is not a different text.
 - One hour passed since the last such warning of the class.
 
+The record has the level WARN. It has the level ERROR when the problem text tells you to examine the network plugin first (section 4).
+
 The two error records come after each test with such a result: for step 2, and for the result "the cluster does not apply network policies".
 
 ### 4.3 The class that a request needs
@@ -607,6 +612,9 @@ A class with the proof has no line when its last test had a result. The lines ar
 
 A line after `ok` is important before each new start and each upgrade of warren. The new process has no result of an earlier test. If the cause of the line stays, the new process gets no proof for that class. If no class gets the proof, the new process does not become ready. After the stop of the old process, no sandbox can then be used. Correct the cause first.
 
+- A line with the text `the test of the network policies is not complete` and no problem text shows no fault. It stays only until the end of the first test of the class.
+- The body shows the last test of each class, which can be one hour old. For a class with no line, the second metric of the next table gives the time of that test. Before a new start, also examine each network policy that came or changed after that time: `kubectl -n <sandbox namespace> get networkpolicy`.
+
 With one class or more that has the proof, `/readyz` has the status 200. Thus an alert must use these two metrics:
 
 | Metric | Value | Alert |
@@ -636,15 +644,16 @@ But a request must get to warren first. If the readiness probe of the warren pod
 
 - It examines connections to a pod, not connections from a pod. A test of the connections from a pod needs a control step: the test pod must first get a connection to a destination in the cluster. That needs a rule that permits connections from the sandbox namespace, and such a rule makes the isolation weaker. Without the control step, a destination that does not answer gives the same result as a refused connection. Thus warren has no such test. The cluster check examines that direction (section 2.3.9).
 - It examines one node for each class, and only the first address of the test pod.
-- While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. A class with the proof keeps it for all that time. Correct the network policy (section 3.6).
+- While a network policy of the sandbox namespace can permit warren (section 4), the test cannot find a network plugin that stopped. Each class with the proof keeps it for all that time. If the network plugin stopped, the sandboxes thus continue with no isolation. Exclude the test pod from the policy (section 3.6).
 - Warren cannot exclude the network policies of the next list. They count as policies that can permit warren, also when they do not permit it:
   - A `from` with a namespace label that warren does not know. Warren knows only the label `kubernetes.io/metadata.name` of its namespace, because it has no permission to read Namespace objects.
   - A `from` with a pod label of warren that is not in the flag `--warren-pod-labels`.
-  - A rule with the name of a TCP port in place of its number. The test pod has no port with a name, but some network plugins then permit a port of a different pod, or all ports. The exception of section 4 does not apply to such a policy.
+  - A rule with the name of a TCP port in place of its number. The test pod has no port with a name, but some network plugins then permit a port of a different pod, or all ports.
   - A rule for the TCP port 15008 or 4143. On such a port, the proxy of a service mesh gets the connections for all ports of a pod. Examples are Istio in the ambient mode, and Linkerd.
   - A rule with a network that has a form that warren cannot compare, for example `10.0.0.0/08`.
-- The exception of section 4 is correct only while the address of warren and the labels of its namespace stay the same. After a change, a policy that did not permit warren can permit it. The result is then "the cluster does not apply network policies". The field `error` of the log record gives the names of such policies.
+- A policy that did not permit warren in an earlier test can permit it after one of three changes: a new label of the namespace of warren, a new label of the pod of warren, or a new address of warren.
 - Warren reads the network policies two times: before step 3 and after step 4. It does not see a policy that comes and goes away between these times.
+- A fault of the network in step 4 can look like a refused connection. The fault must continue for a minimum of 8 seconds, because 3 connections with 4 seconds between them must fail. If the fault stops before the end of step 5, the test shows the proof, also on a cluster that does not apply network policies, and also while a network policy permits warren. The next test comes after one hour.
 - Warren cannot see two causes of a successful connection in step 4. The result is then "the cluster does not apply network policies" on a correct cluster, and the log record names the two causes:
   - A policy of a different type permits warren, for example a cluster-wide policy of the network plugin.
   - The pod of warren uses the network of the node of the test pod. Some network plugins permit each connection from the node of a pod.

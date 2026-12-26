@@ -466,7 +466,7 @@ kubectl -n <release namespace> port-forward deploy/<release> 9090:9090
 curl -i http://127.0.0.1:9090/readyz
 ```
 
-- The file gives the two commands with the names of the release. The reply has the status 200, or the status 503 with the cause. With the status 200, a line after `ok` gives a problem of the test of the network plugin (`isolation.md`, section 4.4).
+- The file gives the two commands with the names of the release. The reply has the status 200, or the status 503 with the cause. With the status 200, each line after `ok` is for a runtime class with no proof, or for a class whose last test had no result (`isolation.md`, section 4.4).
 - These commands operate also with the network policy of section 4.7, because the connection does not come from a different pod.
 - A command in the container is not possible: the image has no shell. The Service has no port 9090.
 - The file also gives the command for the log: `kubectl -n <release namespace> logs deploy/<release>`.

@@ -158,13 +158,13 @@ curl -i http://127.0.0.1:9090/readyz
 ```
 
 - The reply has the status 200, or the status 503 with the cause ([isolation.md](isolation.md), sections 4 and 5).
-- With the status 200, the body has the line `ok`. Each line after it is a problem of the test of the network plugin ([isolation.md](isolation.md), section 4.4). Correct it before the next new start of warren.
+- With the status 200, the body has the line `ok`. Each line after it is for a runtime class with no proof, or for a class whose last test had no result ([isolation.md](isolation.md), section 4.4). Correct the cause before the next new start of warren. The line `the test of the network policies is not complete` with no cause stays only until the end of the first test of the class.
 - The commands operate also with the network policy of warren, because the connection does not come from a different pod.
 - A command in the container is not possible, because the image has no shell.
 
 Runtime class: warren does the test of the network plugin one time for each runtime class in use, for example a Kata class (`runtimeClassName`, [policies.md](policies.md), section 4). A sandbox starts only when the class of its policy has the proof. Warren is ready when one class or more has the proof. The body of `/readyz` then has the line `ok`. It also has one line for each class that has no proof, or whose last test had no result. The line of a named class has the name of the class. The line of the class of pods with no runtime class has no name. Thus the status 200 does not show that each class operates. For an alert, use the two metrics of [isolation.md](isolation.md), section 4.4. `warren_network_test_proven` has the value 0 for a class with no proof. `warren_network_test_last_result_timestamp_seconds` is older than 2 hours for a class whose tests have no result. The runtime class is a key of the policy file. The chart needs no other value for it, and its Role needs no rule for it. Refer to [isolation.md](isolation.md), sections 2.3 and 4.
 
-Network policies of a platform: some platforms put a network policy into each namespace. If such a policy permits warren to connect to the pod of the test, the test has no result. After the installation, warren then does not become ready. The body of `/readyz` has the name of the policy. Refer to [isolation.md](isolation.md), section 3.6.
+Network policies of a platform: some platforms put a network policy into each namespace. If such a policy permits warren to connect to the pod of the test, the test has no result. After the installation, warren then does not become ready. The body of `/readyz` has the name of the policy. Exclude the pod of the test from each such policy ([isolation.md](isolation.md), section 3.6).
 
 This command shows the log of warren:
 
@@ -379,6 +379,7 @@ helm upgrade warren oci://ghcr.io/coderpunch/charts/warren --version <version> -
 - The option `--rollback-on-failure` puts the previous revision back in that condition.
 - After each change of the policy file, read the log of warren (section 5.3).
 - Before each upgrade, read `/readyz` (section 3.4). A line after `ok` shows a test of the network plugin that has no result or no proof. If the cause stays, the new pod possibly does not become ready (section 6.1, T5).
+- `/readyz` shows the last test, which can be one hour old. Thus also examine each network policy that came or changed after that test: `kubectl -n <sandbox namespace> get networkpolicy` ([isolation.md](isolation.md), sections 3.6 and 4.4).
 - A change of the policy key `templates.enabled` applies only after a new start of warren (section 5.3).
 
 For the chart of the repository, use the directory `deploy/helm/warren` and the image values of section 3.5 in place of the chart reference.
