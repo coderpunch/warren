@@ -1855,6 +1855,84 @@ func TestToolListWhenTheSandboxStops(t *testing.T) {
 	waitFor(t, "release of the lease", func() bool { return e.resolver.openLeases() == 0 })
 }
 
+// Done closes while warren waits for the document of the sandbox. Warren must
+// not wait until the time limit of the read: the address of the lease can
+// belong to a different sandbox now.
+func TestToolListReadStopsOnDone(t *testing.T) {
+	e := newEnv(t)
+	started, free := make(chan struct{}), make(chan struct{})
+	defer close(free)
+	e.alice.setHook(func() {
+		close(started)
+		<-free
+	})
+	res := e.sendRequest(context.Background(), "/openapi.json")
+	wait(t, "request for the document", started)
+	l := e.oneLease(sandboxName("alice"))
+	stopped := time.Now()
+	e.resolver.stop(sandboxName("alice"), stopText)
+	resp := <-res
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("response = %v, want the complete tool list", resp)
+	}
+	resp.Body.Close()
+	if at, _ := l.notifiedTime(); at.IsZero() || at.Sub(stopped) > time.Second {
+		t.Errorf("end of the lease = %v after Done, want no wait", at.Sub(stopped))
+	}
+}
+
+// All places for the reads of documents are in use. A request that waits for a
+// place has no lease: at the end of the wait, a different sandbox can have the
+// address. It gets a new lease for its read.
+func TestToolListWaitsWithNoLease(t *testing.T) {
+	const places = 4
+	e := newEnv(t)
+	started, free := make(chan struct{}, places), make(chan struct{})
+	e.bob.setHook(func() {
+		started <- struct{}{}
+		<-free
+	})
+	for range places {
+		go func() {
+			req, _ := http.NewRequest("GET", e.url+"/openapi.json", nil)
+			req.Header.Set("Authorization", "Bearer "+connectionKey)
+			req.Header.Set("X-User-Id", "bob")
+			req.Header.Set("X-Terminal-Template-Id", "personal")
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	for range places {
+		wait(t, "read of a document", started)
+	}
+	acquired := func() (n int) {
+		e.resolver.mu.Lock()
+		defer e.resolver.mu.Unlock()
+		for _, call := range e.resolver.calls {
+			if call.Ref.Name() == sandboxName("alice") {
+				n++
+			}
+		}
+		return n
+	}
+	res := e.sendRequest(context.Background(), "/openapi.json")
+	waitFor(t, "wait with no lease", func() bool { return acquired() == 1 && len(e.resolver.leasesOf(sandboxName("alice"))) == 0 })
+	close(free)
+	resp := <-res
+	if resp == nil {
+		t.Fatal("no response")
+	}
+	defer resp.Body.Close()
+	if text := body(t, resp); !strings.Contains(text, `"/execute"`) || strings.Contains(text, `"/files/read"`) {
+		t.Errorf("the reply is not the tool list of the sandbox: %.200s", text)
+	}
+	if n := acquired(); n != 2 {
+		t.Errorf("leases = %d, want a new lease for the read", n)
+	}
+	waitFor(t, "release of all leases", func() bool { return e.resolver.openLeases() == 0 })
+}
+
 // Wait has a limit: a handler that does not return does not hold the stop of
 // warren.
 func TestWaitForRequests(t *testing.T) {
