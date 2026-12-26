@@ -745,11 +745,11 @@ The render tests are a Go test: `test/chart/chart_test.go`.
 
 The schema check:
 
-- The test decodes each object of the output into the Go type of `k8s.io/api` for its kind, with `yaml.UnmarshalStrict` of `sigs.k8s.io/yaml`.
-- A field that the type does not have, or a value with a wrong type, fails the test.
+- The test decodes each object of the output into the Go type of `k8s.io/api` for its kind, with the strict decoder of the Kubernetes API (`serializer.EnableStrict` of `k8s.io/apimachinery`).
+- A field that the type does not have, or a value with a wrong type, fails the test. A number with no quotes, where Kubernetes needs a text, is such a value.
 - The permitted kinds are ServiceAccount, Role, RoleBinding, Namespace, ConfigMap, Deployment, Service, NetworkPolicy, and ServiceMonitor. A different kind fails the test.
 - Thus a Secret, a ClusterRole, or a ClusterRoleBinding in the output fails the test (section 4.1).
-- The ServiceMonitor is a custom resource, and the module has no type for it. The test reads it as a map and examines the `apiVersion`, the selector, the port name, and the path of section 4.7.
+- The ServiceMonitor is a custom resource, and the module has no type for it. The test examines its name, its namespace, and its labels as those of each other object. It reads the other part as a map and examines the `apiVersion`, the selector, the port name, and the path of section 4.7.
 - This check needs no download and no new module. The module `sigs.k8s.io/yaml` is already in `go.sum`. It moves to the direct requirements of `go.mod`.
 - The check uses the API types of the `k8s.io/api` version in `go.mod`. The cluster checks give the objects to a real API server, which examines the values.
 
@@ -780,7 +780,7 @@ The `extraVolumes` item of `full-a.yaml` is a ConfigMap volume for the flag `--o
 | RT12 | The six rows of the table of section 4.9. The work of specification 06 adds this case. | The Role rule, the annotation, and the failure are as the table says. A change of the switch changes the pod template. A change of a different key of `policies` does not. A key `warren.coderpunch.io/user-templates` in `podAnnotations` does not change the annotation, and the other keys of `podAnnotations` stay. |
 | RT13 | `policies` with the keys `defaults` and `policies`, two policies, the text value `"007"` in a variable of `env`, and the number `1000000` for `runAsUser`. Then names such as `N`, `Y`, `on`, and `off` in the maps of section 4.4, with and without quotation marks. | The test reads the key `policies.yaml` of the ConfigMap as YAML. The result is equal to the value. The text stays a text. The number has no exponent. `policy.Parse` accepts the content of the key. Helm fails for the names with no quotation marks, and the names in quotation marks stay. |
 | RT14 | `extraArgs` with `--log-level=debug` and the value `logLevel: info`. | The container has the argument, and the variable `WARREN_LOG_LEVEL` has the value `info`. The chart does not remove the variable (section 4.6). |
-| RT15 | The release name `1234` in the namespace `5678`, with the text values `sandboxNamespace.name: "null"`, `connectionKey.existingSecret.name: "0x10"`, `tls.existingSecret: "123"`, `existingPolicyConfigMap: "true"`, and `priorityClassName: "1e3"`, and the two `metrics` switches. This case does not use the release name `warren`. | The schema check passes. Each name, each namespace, and the label `app.kubernetes.io/instance` have the text of the values. The Role and the RoleBinding of the sandbox namespace are in the namespace `null`, not in the release namespace (section 4.1). |
+| RT15 | The release name `1234` in the namespace `5678`, with the text values `sandboxNamespace.name: "null"`, `connectionKey.existingSecret.name: "0x10"`, `tls.existingSecret: "123"`, `existingPolicyConfigMap: "true"`, `priorityClassName: "1e3"`, `sandboxImage: "0x20"`, `network.dnsNamespace: "1e4"`, and `network.acceptedNetworkPolicies: ["456"]`, with `network.dnsPorts: [5353]`, and with the two `metrics` switches. Then again with only `minimal.yaml`, for the ConfigMap of the policy file. This case does not use the release name `warren`. | The schema check passes. Each name, each namespace, the label `app.kubernetes.io/instance`, and the variables have the text of the values. The Role and the RoleBinding of the sandbox namespace are in the namespace `null`, not in the release namespace (section 4.1). |
 
 ### 7.3 Cluster checks with the chart
 

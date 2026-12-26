@@ -10,6 +10,7 @@ package chart
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -27,7 +28,10 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/yaml"
 
 	"github.com/coderpunch/warren/internal/kube"
@@ -103,9 +107,15 @@ func renderRelease(t *testing.T, name, namespace, dir string, args ...string) ([
 	}
 	var docs []doc
 	for _, part := range separator.Split(stdout.String(), -1) {
+		// A name, a namespace, or a label that is a number is an error here, as
+		// in the Kubernetes API: refer to strict.
 		var d doc
-		if err := yaml.Unmarshal([]byte(part), &d); err != nil {
-			t.Fatalf("helm wrote an object that is not YAML: %v\n%s", err, part)
+		data, err := yaml.YAMLToJSONStrict([]byte(part))
+		if err == nil {
+			err = json.Unmarshal(data, &d)
+		}
+		if err != nil {
+			t.Fatalf("helm wrote an object that the Kubernetes API refuses: %v\n%s", err, part)
 		}
 		if d.Kind == "" {
 			// A part with only comments.
@@ -172,6 +182,18 @@ func find(docs []doc, kind string) []doc {
 	return out
 }
 
+// strict decodes an object as the Kubernetes API does. A field that the type
+// does not have is an error, and also a number or a boolean where the type needs
+// a text. The package yaml changes such a number into a text, thus a test with
+// that package does not find a name with no quotes.
+var strict = serializer.NewCodecFactory(scheme.Scheme, serializer.EnableStrict).UniversalDeserializer()
+
+// decode decodes an object into its Go type.
+func decode(raw []byte, into any) error {
+	_, _, err := strict.Decode(raw, nil, into.(runtime.Object))
+	return err
+}
+
 // object decodes the object of a kind and a name into its Go type, with the
 // strict rules of the schema check.
 func object[T any](t *testing.T, docs []doc, kind, name string) *T {
@@ -179,7 +201,7 @@ func object[T any](t *testing.T, docs []doc, kind, name string) *T {
 	for _, d := range docs {
 		if d.Kind == kind && d.Metadata.Name == name {
 			v := new(T)
-			if err := yaml.UnmarshalStrict(d.raw, v); err != nil {
+			if err := decode(d.raw, v); err != nil {
 				t.Fatalf("%s %s: %v", kind, name, err)
 			}
 			return v
@@ -223,7 +245,7 @@ func checkSchema(t *testing.T, docs []doc) {
 		}
 		if k.new == nil {
 			checkServiceMonitor(t, docs, d)
-		} else if err := yaml.UnmarshalStrict(d.raw, k.new()); err != nil {
+		} else if err := decode(d.raw, k.new()); err != nil {
 			t.Errorf("%s %s: %v", d.Kind, d.Metadata.Name, err)
 		}
 		for key, value := range podLabels {
@@ -1159,8 +1181,8 @@ func TestRT14ExtraArgs(t *testing.T) {
 }
 
 // RT15: each name and each namespace is a text in the output, also when it
-// looks like a number, a boolean, or null in YAML. The decode with the Go
-// types refuses a number where Kubernetes needs a text. A namespace "null"
+// looks like a number, a boolean, or null in YAML. Kubernetes refuses a number
+// where it needs a text, and decode does the same. A namespace "null"
 // that YAML reads as null puts the Role of the sandbox namespace into the
 // release namespace.
 func TestRT15NamesAreText(t *testing.T) {
@@ -1168,6 +1190,8 @@ func TestRT15NamesAreText(t *testing.T) {
 	const name, namespace = "1234", "5678"
 	docs, errText, ok := renderRelease(t, name, namespace, chartDir, args(file(minimal),
 		[]string{"--set-string", "sandboxNamespace.name=null,connectionKey.existingSecret.name=0x10,tls.existingSecret=123,existingPolicyConfigMap=true,priorityClassName=1e3"},
+		[]string{"--set-string", "sandboxImage=0x20,network.dnsNamespace=1e4,network.acceptedNetworkPolicies={456}"},
+		[]string{"--set", "network.dnsPorts={5353}"},
 		[]string{"--set", "metrics.service.enabled=true,metrics.serviceMonitor.enabled=true"})...)
 	if !ok {
 		t.Fatalf("helm template failed: %s", errText)
@@ -1190,7 +1214,7 @@ func TestRT15NamesAreText(t *testing.T) {
 	}
 	for _, d := range docs {
 		if k := kinds[d.Kind]; k.new != nil {
-			if err := yaml.UnmarshalStrict(d.raw, k.new()); err != nil {
+			if err := decode(d.raw, k.new()); err != nil {
 				t.Errorf("%s %s: %v", d.Kind, d.Metadata.Name, err)
 			}
 		}
@@ -1225,9 +1249,28 @@ func TestRT15NamesAreText(t *testing.T) {
 	if wantVolumes := map[string]string{"key": "0x10", "policies": "true", "tls": "123"}; !maps.Equal(volumes, wantVolumes) {
 		t.Errorf("volumes %v, want %v", volumes, wantVolumes)
 	}
+	values := map[string]string{}
 	for _, e := range pod.Containers[0].Env {
-		if e.Name == "WARREN_SANDBOX_NAMESPACE" && e.Value != "null" {
-			t.Errorf("WARREN_SANDBOX_NAMESPACE = %q, want null", e.Value)
+		values[e.Name] = e.Value
+	}
+	for variable, want := range map[string]string{
+		"WARREN_SANDBOX_NAMESPACE":         "null",
+		"WARREN_SANDBOX_IMAGE":             "0x20",
+		"WARREN_DNS_NAMESPACE":             "1e4",
+		"WARREN_DNS_PORTS":                 "5353",
+		"WARREN_ACCEPTED_NETWORK_POLICIES": "456",
+	} {
+		if values[variable] != want {
+			t.Errorf("%s = %q, want %q", variable, values[variable], want)
 		}
+	}
+
+	// The chart makes the ConfigMap of the policy file.
+	docs, errText, ok = renderRelease(t, name, namespace, chartDir, file(minimal)...)
+	if !ok {
+		t.Fatalf("helm template failed: %s", errText)
+	}
+	if cm := object[corev1.ConfigMap](t, docs, "ConfigMap", name+"-policies"); cm.Namespace != namespace {
+		t.Errorf("the ConfigMap is in the namespace %q, want %q", cm.Namespace, namespace)
 	}
 }
