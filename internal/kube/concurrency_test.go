@@ -141,12 +141,13 @@ func TestStartPastItsTimeLimitRemovesItsVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := New(Config{
-		Client:    client,
-		Namespace: testNamespace,
-		Image:     "example.test/terminal:1",
-		Policies:  policy.NewStore(testPolicies(t)),
-		Network:   NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Client:        client,
+		ConfirmClient: client,
+		Namespace:     testNamespace,
+		Image:         "example.test/terminal:1",
+		Policies:      policy.NewStore(testPolicies(t)),
+		Network:       NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)

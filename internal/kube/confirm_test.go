@@ -31,6 +31,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/coderpunch/warren/internal/backend"
+	"github.com/coderpunch/warren/internal/kubetest"
 	"github.com/coderpunch/warren/internal/policy"
 )
 
@@ -46,23 +47,34 @@ import (
 type outage struct {
 	e *testEnv
 	m *Manager
+	// pods gives each change of a pod a higher resource version, as the API
+	// server does.
+	pods *kubetest.Strict
 
 	mu     sync.Mutex
 	events []watch.Event
 	sent   int
+	// behind is true while the instance of the API server that has the watch
+	// is behind. It gives only the first limit events.
+	behind bool
+	limit  int
 	// conn is the open watch. down is true while the API server refuses each
 	// new watch. silent is true while the open watch gives nothing.
 	conn         *watch.RaceFreeFakeWatcher
 	down, silent bool
 	// answer replaces the answer of the API server to a direct read, if it
-	// returns an error. reads is the number of direct reads.
+	// returns an error. late, if not nil, runs after the API server read the
+	// pod, and before its answer gets to warren. reads is the number of direct
+	// reads.
 	answer func(ctx context.Context) error
+	late   func()
 	reads  int
 }
 
 func newOutage(e *testEnv, cfg Config) *outage {
 	e.t.Helper()
-	o := &outage{e: e}
+	o := &outage{e: e, pods: kubetest.NewStrict(e.client, podResource, kubetest.Options{Versions: &e.version, Now: e.clock.Now})}
+	e.strictPodPatches()
 	in, err := e.client.Tracker().Watch(podResource, testNamespace)
 	if err != nil {
 		e.t.Fatal(err)
@@ -103,9 +115,37 @@ func (o *outage) sendLocked() {
 	if o.conn == nil || o.silent || o.conn.IsStopped() {
 		return
 	}
-	for ; o.sent < len(o.events); o.sent++ {
+	for ; o.sent < len(o.events) && (!o.behind || o.sent < o.limit); o.sent++ {
 		o.conn.Action(o.events[o.sent].Type, o.events[o.sent].Object)
 	}
+}
+
+// endBehind ends the outage with an instance of the API server that is behind:
+// it gives only the first n changes of the outage. The function waits until
+// the pod of the cache has a state. The pod is nil if there is none.
+func (o *outage) endBehind(n int, name string, state func(*corev1.Pod) bool) {
+	o.e.t.Helper()
+	o.mu.Lock()
+	o.behind, o.limit = true, o.sent+n
+	o.mu.Unlock()
+	o.end()
+	waitFor(o.e.t, "first changes after the outage", func() bool { return state(o.m.pod(name)) })
+}
+
+// give gives the next n changes to the open watch of an instance that is behind.
+func (o *outage) give(n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.limit += n
+	o.sendLocked()
+}
+
+// catchUp gives all other changes to the open watch.
+func (o *outage) catchUp() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.behind = false
+	o.sendLocked()
 }
 
 // begin closes the pod watch of the manager and refuses each new one.
@@ -201,14 +241,18 @@ func (p readPods) Get(ctx context.Context, name string, opts metav1.GetOptions) 
 	}
 	p.o.mu.Lock()
 	p.o.reads++
-	answer := p.o.answer
+	answer, late := p.o.answer, p.o.late
 	p.o.mu.Unlock()
 	if answer != nil {
 		if err := answer(ctx); err != nil {
 			return nil, err
 		}
 	}
-	return p.PodInterface.Get(ctx, name, opts)
+	pod, err := p.PodInterface.Get(ctx, name, opts)
+	if late != nil {
+		late()
+	}
+	return pod, err
 }
 
 // refused returns the error of an API server that does not operate.
@@ -451,39 +495,70 @@ func TestRequestsShareOneRead(t *testing.T) {
 	}
 }
 
-// A request can have an older look at the cache than the next request, with a
-// previous pod of the same name. Its read shows nothing about the new pod.
+// A new pod with the same name comes in the middle of a read. The read shows
+// nothing about the new pod: a request for the new pod makes its own read, and
+// the answers can come in each sequence.
 func TestReadOfAPreviousPod(t *testing.T) {
-	e := newTestEnv(t, nil)
-	o := newOutage(e, e.m.cfg)
-	alice := userRef("alice")
-	name := o.start(o.m, alice, "10.0.0.1")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	o.begin()
-	if pod := o.m.currentPod(ctx, name, "previous"); pod != nil {
-		t.Errorf("pod for a different UID = %s", pod.UID)
+	for _, first := range []string{"previous", "new"} {
+		t.Run("first answer: "+first+" pod", func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			o := newOutage(e, e.m.cfg)
+			alice := userRef("alice")
+			name := o.start(o.m, alice, "10.0.0.1")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			o.begin()
+			read := func(uid types.UID, reads int) (chan struct{}, <-chan *corev1.Pod) {
+				free, res := make(chan struct{}), make(chan *corev1.Pod, 1)
+				o.answerWith(answerAt(free))
+				go func() { res <- o.m.currentPod(ctx, name, uid) }()
+				o.waitReads(reads, "read of the pod "+string(uid))
+				return free, res
+			}
+			previous := o.m.pod(name)
+			freePrevious, previousPod := read(previous.UID, 1)
+			next := previous.DeepCopy()
+			next.UID = "next"
+			at("10.0.0.7", 0)(next)
+			if err := o.pods.Store(next); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.m.informer.GetStore().Update(next); err != nil {
+				t.Fatal(err)
+			}
+			if pod := o.m.currentPod(ctx, name, previous.UID); pod != nil {
+				t.Errorf("the previous pod with the new pod in the cache = %s", pod.UID)
+			}
+			// The new pod gets a new address after the event.
+			at("10.0.0.8", 0)(next)
+			if err := o.pods.Store(next); err != nil {
+				t.Fatal(err)
+			}
+			freeNext, nextPod := read("next", 2)
+			wantNext := func() {
+				t.Helper()
+				close(freeNext)
+				if pod := <-nextPod; pod == nil || pod.Status.PodIP != "10.0.0.8" {
+					t.Errorf("the new pod = %v", pod)
+				}
+			}
+			if first == "new" {
+				wantNext()
+			}
+			close(freePrevious)
+			if pod := <-previousPod; pod != nil {
+				t.Errorf("the previous pod = %s", pod.UID)
+			}
+			if first == "previous" {
+				wantNext()
+			}
+			if pod := o.m.currentPod(ctx, name, "next"); pod == nil || pod.Status.PodIP != "10.0.0.8" {
+				t.Errorf("the new pod after the two answers = %v", pod)
+			}
+			o.wantReads(2, "after the two answers")
+		})
 	}
-	o.wantLease(alice, "10.0.0.1", "after the read of the previous pod")
-	o.wantReads(2, "after the read of the previous pod")
-
-	e.clock.Advance(confirmAge)
-	free := make(chan struct{})
-	o.answerWith(answerAt(free))
-	previous := make(chan *corev1.Pod, 1)
-	go func() { previous <- o.m.currentPod(ctx, name, "previous") }()
-	o.waitReads(3, "read of the previous pod")
-	res := e.acquireAsync(ctx, o.m, alice)
-	o.waitReads(4, "own read of the new pod")
-	close(free)
-	if pod := <-previous; pod != nil {
-		t.Errorf("pod for a different UID = %s", pod.UID)
-	}
-	r := <-res
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
-	r.lease.Release()
 }
 
 // With a fresh cache, warren sends no direct read. After an outage, the cache
@@ -579,7 +654,22 @@ func TestLastKnownAddressWithNoAnswer(t *testing.T) {
 	}
 }
 
-// probe returns the read that no request waits for.
+// bareManager makes a manager whose informers do not operate. The test writes
+// the pods to the cache.
+func bareManager(t *testing.T, confirm kubernetes.Interface) *Manager {
+	t.Helper()
+	m, err := New(Config{
+		Client: fake.NewSimpleClientset(), ConfirmClient: confirm, Namespace: testNamespace, Image: "example.test/terminal:1",
+		Policies: policy.NewStore(testPolicies(t)), Logger: slog.New(slog.DiscardHandler),
+		Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// probe returns the read that looks whether the API server answers again.
 func (o *outage) probe() *podRead {
 	o.m.mu.Lock()
 	defer o.m.mu.Unlock()
@@ -607,15 +697,7 @@ func TestDelayOfAnOutage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				o := &outage{answer: answerAt(nil)}
-				client := fake.NewSimpleClientset()
-				m, err := New(Config{
-					Client: client, ConfirmClient: readClient{client, o}, Namespace: testNamespace, Image: "example.test/terminal:1",
-					Policies: policy.NewStore(testPolicies(t)), Logger: slog.New(slog.DiscardHandler),
-					Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
+				m := bareManager(t, readClient{fake.NewSimpleClientset(), o})
 				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: testNamespace, UID: "uid-1"}}
 				at("10.0.0.1", 0)(pod)
 				if err := m.informer.GetStore().Add(pod); err != nil {
@@ -788,6 +870,395 @@ func TestLastAnswerIsNewerThanTheCache(t *testing.T) {
 	}
 }
 
+// After an outage, the API server sends the missed changes in sequence, and its
+// instance can be behind for some time. A change that is older than an answer
+// of the API server must not bring back an old address. It must also give no
+// notice to a lease with the new address.
+func TestChangesThatAreOlderThanAnAnswer(t *testing.T) {
+	newAddress := func(e *testEnv, name string) { e.setStatus(name, at("10.0.0.7", 0)) }
+	for _, tc := range []struct {
+		name string
+		// last is the last change of the pod in the outage. address is the
+		// address of the pod after it. It is empty for no pod.
+		last    func(e *testEnv, name string)
+		address string
+		// given is the number of changes that the new watch gives. The pod had
+		// one other change before the last one.
+		given int
+		// restart is true when warren did not examine the key on the pod
+		// before the outage.
+		restart bool
+	}{
+		{"new address, the watch gives one change", newAddress, "10.0.0.7", 1, false},
+		{"new address, the watch gives nothing", newAddress, "10.0.0.7", 0, false},
+		{"pod gone, the watch gives one change", (*testEnv).remove, "", 1, false},
+		{"pod gone, the watch gives nothing", (*testEnv).remove, "", 0, false},
+		{"pod gone after a restart of warren", (*testEnv).remove, "", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			o := newOutage(e, e.m.cfg)
+			alice, m := userRef("alice"), o.m
+			if tc.restart {
+				m = e.m
+			}
+			name := o.start(m, alice, "10.0.0.1")
+			o.begin()
+			e.setStatus(name, func(pod *corev1.Pod) { pod.Status.Message = "a change" })
+			tc.last(e, name)
+			// want examines a request, and the lease from the outage.
+			var open backend.Lease
+			want := func(when string) {
+				t.Helper()
+				if tc.address != "" {
+					o.wantLease(alice, tc.address, when)
+				} else {
+					o.wantNoLease(alice, when)
+				}
+				if open != nil && isDone(open) {
+					t.Errorf("%s: the lease with the new address has the notice", when)
+				}
+			}
+			if tc.address != "" {
+				open = o.lease(alice, tc.address, "in the outage")
+				defer open.Release()
+			}
+			want("in the outage")
+
+			o.endBehind(tc.given, name, func(pod *corev1.Pod) bool {
+				return pod != nil && pod.Status.PodIP == "10.0.0.1" && (pod.Status.Message != "") == (tc.given == 1)
+			})
+			e.clock.Advance(confirmAge)
+			want("with a cache that is behind")
+			e.clock.Advance(confirmAge)
+			o.answerWith(isRefused)
+			want("with a cache that is behind, and no answer")
+
+			o.answerWith(nil)
+			o.catchUp()
+			waitFor(t, "last change in the cache", func() bool {
+				pod := o.m.pod(name)
+				return pod == nil && tc.address == "" || pod != nil && pod.Status.PodIP == tc.address
+			})
+			if tc.address != "" {
+				reads := o.count()
+				e.clock.Advance(confirmAge)
+				want("with the last change")
+				o.wantReads(reads, "with the last change")
+			}
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(e.verified) != 1 {
+				t.Errorf("%d key checks, want only the check before the outage", len(e.verified))
+			}
+		})
+	}
+}
+
+// The pod of a sandbox goes away in an outage, and a different warren process
+// makes the next pods. Warren knows from the API server that its pod is gone.
+// The instance of the API server that has the new watch is behind: the cache
+// shows a next pod that is also gone. Warren must read this pod before it sends
+// the key.
+func TestNextPodInACacheThatIsBehind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// late is true when the answer comes after the cache shows the end of
+		// the first pod. third is true when the sandbox has a third pod.
+		late, third bool
+	}{
+		{"the answer comes first", false, false},
+		{"the end of the first pod comes first", true, false},
+		{"the answer has a third pod", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			o := newOutage(e, e.m.cfg)
+			// The read must not end before the next watch of the informer.
+			o.m.confirmLimit = 30 * time.Second
+			alice := userRef("alice")
+			name := o.start(o.m, alice, "10.0.0.1")
+			first := o.m.pod(name).UID
+			o.begin()
+			e.remove(name)
+			o.start(e.m, alice, "10.0.0.2")
+			e.remove(name)
+			if tc.third {
+				o.start(e.m, alice, "10.0.0.3")
+			}
+			keyChecks := func() int {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				return len(e.verified)
+			}
+			checks := keyChecks()
+			free, ended := make(chan struct{}), make(chan *corev1.Pod, 1)
+			o.answerWith(answerAt(free))
+			go func() { ended <- o.m.currentPod(context.Background(), name, first) }()
+			o.waitReads(1, "in the outage")
+			end := func() {
+				t.Helper()
+				close(free)
+				if pod := <-ended; pod != nil {
+					t.Errorf("state of a pod that is gone = %v", pod.Status)
+				}
+			}
+			recorded := func() bool {
+				o.m.mu.Lock()
+				defer o.m.mu.Unlock()
+				o.m.dropLocked(name)
+				return o.m.sandboxes[name] != nil
+			}
+			if !tc.late {
+				end()
+			}
+			o.endBehind(1, name, func(pod *corev1.Pod) bool { return pod == nil })
+			if tc.late {
+				waitFor(t, "end of the record", func() bool { return !recorded() })
+				end()
+			}
+			// The start of the second pod, and its status.
+			o.give(2)
+			waitFor(t, "second pod in the cache", func() bool { pod := o.m.pod(name); return pod != nil && podReady(pod) })
+			e.clock.Advance(confirmAge)
+			o.wantNoLease(alice, "with a cache that is behind")
+			o.wantReads(2, "with a cache that is behind")
+			if n := keyChecks() - checks; n != 0 {
+				t.Errorf("warren sent the key %d times", n)
+			}
+			o.catchUp()
+			if tc.third {
+				waitFor(t, "third pod in the cache", func() bool {
+					pod := o.m.pod(name)
+					return pod != nil && podReady(pod) && pod.Status.PodIP == "10.0.0.3"
+				})
+				o.wantLease(alice, "10.0.0.3", "with the third pod")
+				o.wantReads(2, "with the third pod")
+				return
+			}
+			// Warren removes its record some time after the end of the pod.
+			waitFor(t, "end of the second pod in the cache", func() bool { return o.m.pod(name) == nil })
+			if !recorded() {
+				t.Error("warren forgot the answer")
+			}
+			e.clock.Advance(goneTime + time.Second)
+			if recorded() {
+				t.Error("the record of a sandbox with no pod stays")
+			}
+		})
+	}
+}
+
+// The answer in an outage shows that the pod of a sandbox is gone. After the
+// outage, warren makes the next pod. An answer with no pod has no resource
+// version, thus warren reads the next pod one time. After that, the pod watch
+// is sufficient.
+func TestNextPodAfterAnOutage(t *testing.T) {
+	e := newTestEnv(t, nil)
+	o := newOutage(e, e.m.cfg)
+	alice := userRef("alice")
+	name := o.start(o.m, alice, "10.0.0.1")
+	o.begin()
+	e.remove(name)
+	o.wantNoLease(alice, "in the outage")
+	o.wantReads(1, "in the outage")
+	o.end()
+	waitFor(t, "end of the pod in the cache", func() bool { return o.m.pod(name) == nil })
+	o.start(o.m, alice, "10.0.0.2")
+	for range 3 {
+		o.wantReads(2, "with the next pod")
+		e.clock.Advance(confirmAge)
+		o.wantLease(alice, "10.0.0.2", "with the next pod")
+	}
+}
+
+// The newest state of a pod comes from the cache or from an answer.
+func TestNewestStateOfAPod(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// cached is the pod of the cache. changed is true if an event came
+		// after the start of the read. The read was for the pod a, and answer
+		// is the pod of the answer.
+		cached  *corev1.Pod
+		changed bool
+		answer  *corev1.Pod
+		// want is the source of the newest state: "cache", "answer", or empty
+		// for a pod that is gone. behind is true if the cache can be old.
+		want   string
+		behind bool
+	}{
+		{"newer answer", podVersion("a", "9"), false, podVersion("a", "10"), "answer", true},
+		{"newer answer after an event", podVersion("a", "9"), true, podVersion("a", "10"), "answer", true},
+		{"older answer after an event", podVersion("a", "11"), true, podVersion("a", "10"), "cache", false},
+		{"same version", podVersion("a", "10"), true, podVersion("a", "10"), "cache", false},
+		{"no pod in the answer", podVersion("a", "9"), false, nil, "", true},
+		{"no pod in the answer, after an event", podVersion("a", "9"), true, nil, "", true},
+		{"no pod in the answer, next pod in the cache", podVersion("b", "9"), true, nil, "cache", true},
+		{"next pod in the answer", podVersion("a", "9"), false, podVersion("b", "10"), "", true},
+		{"next pod in the two", podVersion("b", "9"), true, podVersion("b", "10"), "answer", true},
+		{"next pod in the two, newer in the cache", podVersion("b", "11"), true, podVersion("b", "10"), "cache", false},
+		{"cache shows a pod from before the answer", podVersion("b", "9"), true, podVersion("c", "10"), "", true},
+		{"cache shows a pod from after the answer", podVersion("c", "11"), true, podVersion("b", "10"), "cache", false},
+		// With no sequence of the versions, an event counts as newer.
+		{"no version", podVersion("a", ""), false, podVersion("a", ""), "answer", false},
+		{"no version, after an event", podVersion("a", ""), true, podVersion("a", ""), "cache", false},
+		{"no version, different pods", podVersion("b", ""), true, podVersion("c", ""), "cache", true},
+		{"a version that is not a number", podVersion("a", "9"), true, podVersion("a", "x10"), "cache", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := bareManager(t, fake.NewSimpleClientset())
+			if err := m.informer.GetStore().Add(tc.cached); err != nil {
+				t.Fatal(err)
+			}
+			a := &podRead{uid: "a", cached: tc.cached, pod: tc.answer}
+			if tc.changed {
+				a.cached = podVersion("a", "1")
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			st := m.stateLocked("p")
+			st.answer = a
+			got := ""
+			switch m.knownPodLocked("p", tc.cached.UID) {
+			case tc.cached:
+				got = "cache"
+			case nil:
+			case tc.answer:
+				got = "answer"
+			}
+			if behind := st.cacheBehind(tc.cached); got != tc.want || behind != tc.behind {
+				t.Errorf("newest state from %q, cache behind = %v, want %q and %v", got, behind, tc.want, tc.behind)
+			}
+			if pod := m.knownPodLocked("p", "d"); pod != nil {
+				t.Errorf("state of a pod that the cache does not show = %v", pod)
+			}
+		})
+	}
+}
+
+// podVersion returns a pod of the sandbox p with a resource version.
+func podVersion(uid types.UID, version string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: testNamespace, UID: uid, ResourceVersion: version}}
+}
+
+// Two reads of one sandbox can operate at the same time. The newer answer
+// stays, in each sequence of the answers.
+func TestNewerOfTwoAnswersStays(t *testing.T) {
+	// answer is the answer of a read of the pod uid that started at a second.
+	answer := func(uid types.UID, second int64, pod *corev1.Pod) *podRead {
+		return &podRead{uid: uid, started: time.Unix(second, 0), stopped: time.Unix(10, 0), pod: pod}
+	}
+	for _, tc := range []struct {
+		name         string
+		older, newer *podRead
+	}{
+		{"two versions", answer("a", 1, podVersion("a", "9")), answer("a", 2, podVersion("a", "10"))},
+		{"two versions, the older one from the last read", answer("a", 2, podVersion("a", "9")), answer("a", 1, podVersion("a", "10"))},
+		{"no version", answer("a", 1, podVersion("a", "")), answer("a", 2, podVersion("a", ""))},
+		{"the end of the pod", answer("a", 2, podVersion("a", "9")), answer("a", 1, nil)},
+		{"the next pod", answer("a", 2, podVersion("a", "9")), answer("a", 1, podVersion("b", "10"))},
+		{"no pod, and then the next pod", answer("a", 1, nil), answer("a", 2, podVersion("b", "9"))},
+		{"the end of the next pod", answer("a", 1, podVersion("b", "9")), answer("a", 2, nil)},
+		{"reads of two pods", answer("b", 2, podVersion("b", "9")), answer("a", 1, podVersion("c", "10"))},
+	} {
+		for _, answers := range [][]*podRead{{tc.older, tc.newer}, {tc.newer, tc.older}} {
+			st := &state{}
+			for _, r := range answers {
+				st.keepAnswer(r)
+			}
+			if st.answer != tc.newer {
+				t.Errorf("%s: the older answer stays, newer answer first = %v", tc.name, answers[0] == tc.newer)
+			}
+		}
+	}
+	// A read that starts after an answer is newer, also after a person restored
+	// the database of the cluster: the resource versions go back then.
+	st := &state{}
+	st.keepAnswer(answer("a", 1, podVersion("a", "1000")))
+	restored := answer("a", 10, podVersion("a", "9"))
+	if st.keepAnswer(restored); st.answer != restored {
+		t.Error("the answer from before the restore stays")
+	}
+}
+
+// The pod of alice goes away, and the pod of bob gets its address. Warren reads
+// the pod of bob, and then the API server does not answer. The last known
+// address of alice is the address of bob now, thus the request of alice waits.
+func TestLastKnownAddressThatADifferentSandboxGot(t *testing.T) {
+	e := newTestEnv(t, nil)
+	o := newOutage(e, e.m.cfg)
+	alice, bob := userRef("alice"), userRef("bob")
+	name := o.start(o.m, alice, "10.0.0.1")
+	bobs := o.start(o.m, bob, "10.0.0.2")
+	o.begin()
+	e.remove(name)
+	e.setStatus(bobs, at("10.0.0.1", 1))
+	o.wantLease(bob, "10.0.0.1", "with an answer")
+	e.clock.Advance(confirmAge)
+	o.answerWith(isRefused)
+	o.wantNoLease(alice, "with no answer")
+	o.wantLease(bob, "10.0.0.1", "with no answer")
+
+	// The API server answers again: the pod of alice is a new one, and it has
+	// its address from the pod of bob. The answer about bob is older.
+	e.clock.Advance(silentTime)
+	o.answerWith(nil)
+	e.setStatus(bobs, at("10.0.0.3", 2))
+	o.start(e.m, alice, "10.0.0.1")
+	o.end()
+	waitFor(t, "new pod in the cache", func() bool {
+		pod := o.m.pod(name)
+		return pod != nil && podReady(pod)
+	})
+	o.wantLease(alice, "10.0.0.1", "after the outage")
+	o.wantLease(bob, "10.0.0.3", "after the outage")
+	o.begin()
+	o.answerWith(isRefused)
+	o.wantLease(alice, "10.0.0.1", "in a second outage")
+	o.wantLease(bob, "10.0.0.3", "in a second outage")
+}
+
+// Only a newer answer about a pod that has the address shows that the address
+// moved.
+func TestAddressMoved(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name    string
+		version string
+		change  func(*corev1.Pod)
+		want    bool
+	}{
+		{"newer answer", "9", func(*corev1.Pod) {}, true},
+		{"newer answer, not ready", "9", func(pod *corev1.Pod) { pod.Status.Conditions = nil }, true},
+		{"newer answer, second address", "9", func(pod *corev1.Pod) {
+			pod.Status.PodIP, pod.Status.PodIPs = "fd00::1", []corev1.PodIP{{IP: "fd00::1"}, {IP: "10.0.0.1"}}
+		}, true},
+		{"newer answer with a different address", "9", at("10.0.0.2", 0), false},
+		{"older answer", "7", func(*corev1.Pod) {}, false},
+		{"no version", "", func(*corev1.Pod) {}, false},
+		// Kubernetes gave the address to the new pod, and then it wrote the
+		// status of the old pod again.
+		{"pod in deletion", "9", func(pod *corev1.Pod) { pod.DeletionTimestamp = &now }, false},
+		{"pod that stopped", "9", func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodSucceeded }, false},
+	} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", UID: "a", ResourceVersion: "8"}}
+		at("10.0.0.1", 0)(pod)
+		other := pod.DeepCopy()
+		other.Name, other.UID, other.ResourceVersion = "b", "b", tc.version
+		tc.change(other)
+		m := &Manager{sandboxes: map[string]*state{
+			"a": {answer: &podRead{uid: "a", pod: pod}}, "b": {answer: &podRead{uid: "b", pod: other}}, "c": {}, "d": {answer: &podRead{uid: "d"}},
+		}}
+		m.mu.Lock()
+		if got := m.addressMovedLocked(pod); got != tc.want {
+			t.Errorf("%s: the address moved = %v, want %v", tc.name, got, tc.want)
+		}
+		m.mu.Unlock()
+	}
+}
+
 // Warren started again in the outage, or it did not use the pod before. It did
 // not examine the key on the pod. With no confirmation, it must send no key
 // to the address of the cache, and a wrong reply from there must not stop the
@@ -857,7 +1328,7 @@ func TestPodChangesBeforeTheKeyCheck(t *testing.T) {
 			}
 			pod := obj.(*corev1.Pod).DeepCopy()
 			at("10.0.0.7", 1)(pod)
-			if err := e.client.Tracker().Update(podResource, pod, testNamespace); err != nil {
+			if err := o.pods.Store(pod); err != nil {
 				t.Error(err)
 			}
 		})
@@ -972,30 +1443,128 @@ func TestLeaseWithAnOldAddressGetsTheNotice(t *testing.T) {
 	}
 }
 
+// Two WebSockets start on the last known address, while the API server does not
+// answer. Then the API server answers, and no new request comes. The pod watch
+// does not operate, or the instance of the API server that has the new watch is
+// behind. Warren reads the pods of these two WebSockets, and the one with an
+// old address gets the notice. A WebSocket that had an answer at its start needs
+// no read.
+func TestLeaseWithNoConfirmationGetsTheNotice(t *testing.T) {
+	newAddress := func(e *testEnv, name string) { e.setStatus(name, at("10.0.0.7", 1)) }
+	for _, tc := range []struct {
+		name   string
+		change func(e *testEnv, name string)
+		behind bool
+	}{
+		{"new address", newAddress, false},
+		{"pod gone", (*testEnv).remove, false},
+		{"new address, and the new watch is behind", newAddress, true},
+		{"pod gone, and the new watch is behind", (*testEnv).remove, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			e.prepare = func(m *Manager) { m.podWatch.check = 5 * time.Millisecond }
+			o := newOutage(e, e.m.cfg)
+			alice, bob, carol := userRef("alice"), userRef("bob"), userRef("carol")
+			name := o.start(o.m, alice, "10.0.0.1")
+			o.start(o.m, bob, "10.0.0.2")
+			o.start(o.m, carol, "10.0.0.3")
+			o.begin()
+			confirmed := o.lease(carol, "10.0.0.3", "with an answer")
+			defer confirmed.Release()
+			o.answerWith(isRefused)
+			old := o.lease(alice, "10.0.0.1", "with no answer")
+			defer old.Release()
+			same := o.lease(bob, "10.0.0.2", "with no answer")
+			defer same.Release()
+			tc.change(e, name)
+			if tc.behind {
+				o.endBehind(0, name, func(pod *corev1.Pod) bool { return pod != nil })
+				// A request that uses the cache confirms nothing.
+				o.wantLease(alice, "10.0.0.1", "with a cache that is behind")
+			}
+
+			// Run starts the loop that reads the pods.
+			ctx, cancel := context.WithCancel(context.Background())
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				_ = o.m.Run(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-ended
+			}()
+			o.e.clock.Advance(confirmAge)
+			reads := o.count()
+			waitFor(t, "reads with no answer", func() bool { return o.count() >= reads+3 })
+			if isDone(old) {
+				t.Fatal("the lease has the notice before warren can know the change")
+			}
+			o.answerWith(nil)
+			waitDone(t, old, causeDefault)
+			waitFor(t, "end of the reads", func() bool {
+				reads := o.count()
+				time.Sleep(50 * time.Millisecond)
+				return o.count() == reads
+			})
+			if isDone(same) || isDone(confirmed) {
+				t.Errorf("notice = %v %v for a lease with the correct address, want none", isDone(same), isDone(confirmed))
+			}
+			o.m.mu.Lock()
+			defer o.m.mu.Unlock()
+			if a := o.m.sandboxes[bob.Ref.Name()].answer; a == nil || a.gone() {
+				t.Error("warren did not read the pod of the second WebSocket")
+			}
+			if a := o.m.sandboxes[carol.Ref.Name()].answer; !a.started.Before(e.clock.Now()) {
+				t.Error("warren read the pod of the WebSocket with an answer again")
+			}
+		})
+	}
+}
+
 // The notice for a new address goes only to a lease with an address that the
 // pod does not have. A pod can have one address of each family.
 func TestNoticeOnlyForAnOldAddress(t *testing.T) {
-	m := &Manager{sandboxes: map[string]*state{"p": {leases: map[*lease]struct{}{}}}}
+	m := bareManager(t, fake.NewSimpleClientset())
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	add := func(uid types.UID, ip string) *lease {
 		l := &lease{m: m, name: "p", uid: uid, done: make(chan struct{}), notified: make(chan struct{}),
 			target: backend.Target{URL: &url.URL{Scheme: "http", Host: net.JoinHostPort(ip, "8000")}}}
-		m.sandboxes["p"].leases[l] = struct{}{}
+		st := m.stateLocked("p")
+		if st.leases == nil {
+			st.leases = map[*lease]struct{}{}
+		}
+		st.leases[l] = struct{}{}
 		return l
 	}
-	old, first, second, other := add("a", "10.0.0.1"), add("a", "10.0.0.7"), add("a", "fd00::7"), add("b", "10.0.0.1")
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", UID: "a"}}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.announceMovedLocked(pod)
+	old, first, second, other := add("b", "10.0.0.1"), add("b", "10.0.0.7"), add("b", "fd00::7"), add("a", "10.0.0.1")
+	show := func(pod *corev1.Pod) {
+		t.Helper()
+		if err := m.informer.GetStore().Add(pod); err != nil {
+			t.Fatal(err)
+		}
+		m.announceMovedLocked("p")
+	}
+	pod := podVersion("b", "9")
+	show(pod)
 	if isDone(old) {
 		t.Error("a pod with no address gives the notice")
 	}
 	pod.Status.PodIP, pod.Status.PodIPs = "10.0.0.7", []corev1.PodIP{{IP: "10.0.0.7"}, {IP: "fd00::7"}}
 	for range 2 {
-		m.announceMovedLocked(pod)
+		show(pod)
 		if !isDone(old) || isDone(first) || isDone(second) || isDone(other) {
 			t.Errorf("notice = %v %v %v %v, want only the first", isDone(old), isDone(first), isDone(second), isDone(other))
 		}
+	}
+	// An answer shows that the sandbox has a different pod now.
+	m.stateLocked("p").answer = &podRead{uid: "a", pod: podVersion("c", "10")}
+	m.announceMovedLocked("p")
+	if !isDone(first) || !isDone(second) || isDone(other) {
+		t.Errorf("notice = %v %v %v, want the two leases on the pod of the cache", isDone(first), isDone(second), isDone(other))
 	}
 }
 
@@ -1121,39 +1690,63 @@ func TestEndOfARequestInASharedRead(t *testing.T) {
 	o.wantNoLease(alice, "after the end of the request")
 }
 
-// An event of the pod can be newer than the answer of a read that started
-// before it. That answer must not replace the state from the event.
-func TestEventAfterTheStartOfARead(t *testing.T) {
-	e := newTestEnv(t, nil)
-	o := newOutage(e, e.m.cfg)
-	alice := userRef("alice")
-	name := o.start(o.m, alice, "10.0.0.1")
-	o.begin()
-	record := func() (read, answer *podRead) {
-		o.m.mu.Lock()
-		defer o.m.mu.Unlock()
-		return o.m.sandboxes[name].read, o.m.sandboxes[name].answer
-	}
-	o.wantLease(alice, "10.0.0.1", "with an answer")
-	if read, answer := record(); read == nil || answer != read {
-		t.Errorf("records after an answer = %v and %v", read, answer)
-	}
-	e.clock.Advance(confirmAge)
-	free := make(chan struct{})
-	o.answerWith(answerAt(free))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	res := e.acquireAsync(ctx, o.m, alice)
-	o.waitReads(2, "second request")
-	o.m.podChanged(o.m.pod(name), false)
-	close(free)
-	if r := <-res; r.err != nil {
-		t.Error(r.err)
-	} else {
-		r.lease.Release()
-	}
-	if read, answer := record(); read != nil || answer != nil {
-		t.Errorf("records after an event = %v and %v, want none", read, answer)
+// An event of the pod comes in the middle of a read. It can be newer than the
+// answer of that read, or older. The newer state counts, also for the next
+// request while the API server does not answer.
+func TestEventInTheMiddleOfARead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// late is true when the API server reads the pod before the change.
+		late bool
+		// address is the address of the pod in the cache after the event.
+		address string
+	}{
+		{"the event is newer", true, "10.0.0.7"},
+		{"the event is older", false, "10.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, nil)
+			o := newOutage(e, e.m.cfg)
+			// The read must not end before the next watch of the informer.
+			o.m.confirmLimit = 30 * time.Second
+			alice := userRef("alice")
+			name := o.start(o.m, alice, "10.0.0.1")
+			o.begin()
+			free := make(chan struct{})
+			if tc.late {
+				o.late = func() { <-free }
+			} else {
+				o.answer = answerAt(free)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			res := e.acquireAsync(ctx, o.m, alice)
+			o.waitReads(1, "first request")
+			before := o.m.pod(name)
+			e.setStatus(name, func(pod *corev1.Pod) { pod.Status.Message = "a change" })
+			e.setStatus(name, at("10.0.0.7", 0))
+			events := 1
+			if tc.late {
+				events = 2
+			}
+			o.endBehind(events, name, func(pod *corev1.Pod) bool { return pod != before && pod.Status.PodIP == tc.address })
+			close(free)
+			r := <-res
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			defer r.lease.Release()
+			if got := r.lease.Target().URL.Hostname(); got != "10.0.0.7" {
+				t.Errorf("address = %s, want 10.0.0.7", got)
+			}
+			e.clock.Advance(confirmAge)
+			o.answerWith(isRefused)
+			o.wantLease(alice, "10.0.0.7", "with no answer")
+			if isDone(r.lease) {
+				t.Error("the lease with the new address has the notice")
+			}
+		})
 	}
 }
 
@@ -1245,11 +1838,9 @@ func TestResultsOfARead(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := &Manager{
-				cfg: Config{ConfirmClient: client, Namespace: testNamespace, Now: time.Now, Logger: slog.New(slog.DiscardHandler)},
-				// The limit is short for the cases with no answer only.
-				confirmLimit: 5 * time.Second, sandboxes: map[string]*state{},
-			}
+			m := bareManager(t, client)
+			// The limit is short for the cases with no answer only.
+			m.confirmLimit = 5 * time.Second
 			if strings.Contains(tc.name, "no answer") || strings.Contains(tc.name, "wait") {
 				m.confirmLimit = 300 * time.Millisecond
 			}
@@ -1258,11 +1849,11 @@ func TestResultsOfARead(t *testing.T) {
 			end()
 			m.mu.Lock()
 			st := m.stateLocked("p")
-			r := m.readPodLocked(ctx, st, "p", "uid-1")
+			r := m.readPodLocked(ctx, st, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", UID: "uid-1"}})
 			m.mu.Unlock()
 			<-r.done
-			if r.result != tc.want || (r.pod != nil) != tc.found {
-				t.Errorf("result = %d with pod %v, want %d: %v", r.result, r.pod != nil, tc.want, r.err)
+			if r.result != tc.want || r.gone() == tc.found {
+				t.Errorf("result = %d with the end of the pod %v, want %d: %v", r.result, r.gone(), tc.want, r.err)
 			}
 			if silent := r.result == readSilent; silent != (r.err != nil) || silent == (m.reads.answers == 1) || silent == m.reads.silentAt.IsZero() {
 				t.Errorf("error = %v, data of the reads = %+v", r.err, m.reads)

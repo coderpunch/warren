@@ -38,9 +38,9 @@ type Lease interface {
 	// Release ends the lease. The caller must call it one time. Release
 	// also counts as Notified: a holder that ends has no client to tell.
 	Release()
-	// Done returns a channel that closes when the sandbox stops, or when the
-	// backend decides to stop it. The holder of the lease must then end its
-	// use of the sandbox.
+	// Done returns a channel that closes when the sandbox stops or gets a new
+	// address, or when the backend decides to stop it. The holder of the
+	// lease must then end its use of the address.
 	Done() <-chan struct{}
 	// Cause returns a short text for the client. It is valid after Done
 	// closes. It has no data of a user and no name of a Kubernetes object.

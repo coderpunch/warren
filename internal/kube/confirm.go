@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,8 +22,13 @@ const (
 	// the API server does not answer.
 	confirmAge = time.Second
 	// silentTime is the time for which warren remembers that the API server
-	// did not answer. No request waits for a read in that time.
+	// did not answer. Without a new answer, no request waits for a read in that
+	// time.
 	silentTime = 5 * time.Second
+	// goneTime is the time for which warren remembers an answer that a pod is
+	// gone, also while the cache shows no pod of the sandbox. Each watch ends
+	// after a maximum of 10 minutes.
+	goneTime = 10 * time.Minute
 	// confirmWarnInterval is the minimum time between two log records about
 	// the same problem with the reads.
 	confirmWarnInterval = time.Minute
@@ -35,16 +41,19 @@ var errPodChanged = errors.New("the pod of the sandbox changed, or the Kubernete
 // podRead is one read of a pod from the API server. The requests to one
 // sandbox share it.
 type podRead struct {
-	uid     types.UID
-	started time.Time
-	// answers is podReads.answers at the start of the read.
+	uid types.UID
+	// started and stopped are the times of the start and of the end.
+	started, stopped time.Time
+	// cached is the pod of the cache at the start of the read, and answers is
+	// podReads.answers at that time.
+	cached  *corev1.Pod
 	answers int
 
 	// done closes at the end of the read. The result is complete then.
 	done   chan struct{}
 	result readResult
-	// pod is the pod of the answer. It is nil if the pod with this UID is
-	// gone. err is the error of a read with no answer.
+	// pod is the pod of the answer, also with a different UID, or nil. err is
+	// the error of a read with no answer.
 	pod *corev1.Pod
 	err error
 }
@@ -70,6 +79,10 @@ func (r *podRead) ended() bool {
 	}
 }
 
+// gone reports whether the answer shows that the pod with the UID of the read
+// is gone. That UID never comes back.
+func (r *podRead) gone() bool { return r.pod == nil || r.pod.UID != r.uid }
+
 // podReads has the data of the reads that is the same for all sandboxes. The
 // caller must hold Manager.mu.
 type podReads struct {
@@ -82,7 +95,8 @@ type podReads struct {
 	silentAnswers int
 	silentErr     error
 	// probe is the read that looks whether the API server answers again, or
-	// nil. No request waits for it.
+	// nil. No request waits for it in silentTime. After that time, a request to
+	// the same sandbox shares it.
 	probe *podRead
 	// silentWarned and refusedWarned are the times of the last log records.
 	silentWarned, refusedWarned time.Time
@@ -92,18 +106,26 @@ type podReads struct {
 // no request can use the pod now. The caller then waits, as for a pod that is
 // not ready.
 //
-// A fresh pod cache has that state, and the function sends no request. With a
-// cache that is not fresh, the pod can be gone, and the sandbox of a different
-// user can have its address. That sandbox would get the request and the key.
-// Thus warren reads the pod from the API server. If the API server does not
-// answer, warren continues with the last state that it knows (docs/protocol.md,
-// section 9.5, decision 8).
+// A fresh pod cache has that state, and the function sends no request. If the
+// cache is not fresh, or if it is older than an answer of the API server, the
+// pod can be gone. The sandbox of a different user can then have its address,
+// and it would get the request and the key. Thus warren reads the pod from the
+// API server. If the API server does not answer, warren continues with the last
+// state that it knows (docs/protocol.md, section 9.5, decision 8).
 func (m *Manager) currentPod(ctx context.Context, name string, uid types.UID) *corev1.Pod {
-	if m.podWatch.fresh() {
-		return usablePod(m.pod(name), uid)
-	}
+	fresh := m.podWatch.fresh()
 	m.mu.Lock()
+	cached := m.pod(name)
+	if cached == nil || cached.UID != uid {
+		// The pod is gone. The caller has an older look at the cache.
+		m.mu.Unlock()
+		return nil
+	}
 	st := m.stateLocked(name)
+	if fresh && !st.cacheBehind(cached) {
+		defer m.mu.Unlock()
+		return usablePod(m.knownPodLocked(name, uid), uid)
+	}
 	now, cause := m.now(), m.reads.silentErr
 	r := st.read
 	switch {
@@ -113,11 +135,11 @@ func (m *Manager) currentPod(ctx context.Context, name string, uid types.UID) *c
 		// The API server did not answer a short time ago. One read at a time
 		// looks whether it answers again.
 		if m.reads.probe == nil && now.Sub(m.reads.silentAt) >= confirmAge {
-			m.reads.probe = m.readPodLocked(ctx, st, name, uid)
+			m.reads.probe = m.readPodLocked(ctx, st, cached)
 		}
 		r = nil
 	case r == nil || r.uid != uid || r.ended():
-		r = m.readPodLocked(ctx, st, name, uid)
+		r = m.readPodLocked(ctx, st, cached)
 	}
 	m.mu.Unlock()
 	if r != nil {
@@ -126,8 +148,14 @@ func (m *Manager) currentPod(ctx context.Context, name string, uid types.UID) *c
 		case <-ctx.Done():
 			return nil
 		}
-		if r.result != readSilent {
-			return usablePod(r.pod, uid)
+		switch r.result {
+		case readState:
+			// An event in the middle of the read can be newer than the answer.
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return usablePod(m.knownPodLocked(name, uid), uid)
+		case readRefused:
+			return nil
 		}
 		cause = r.err
 	}
@@ -150,11 +178,12 @@ func usablePod(pod *corev1.Pod, uid types.UID) *corev1.Pod {
 	return pod
 }
 
-// readPodLocked starts a read of a pod. The read has its own time limit: the
-// end of one request must not end the read of the other requests, and it
-// shows nothing about the API server. The caller must hold m.mu.
-func (m *Manager) readPodLocked(ctx context.Context, st *state, name string, uid types.UID) *podRead {
-	r := &podRead{uid: uid, started: m.now(), answers: m.reads.answers, done: make(chan struct{})}
+// readPodLocked starts a read of a pod of the cache. The read has its own time
+// limit: the end of one request must not end the read of the other requests,
+// and it shows nothing about the API server. The caller must hold m.mu.
+func (m *Manager) readPodLocked(ctx context.Context, st *state, cached *corev1.Pod) *podRead {
+	name := cached.Name
+	r := &podRead{uid: cached.UID, started: m.now(), cached: cached, answers: m.reads.answers, done: make(chan struct{})}
 	st.read = r
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.confirmLimit)
@@ -171,12 +200,10 @@ func (m *Manager) readPodLocked(ctx context.Context, st *state, name string, uid
 func (m *Manager) podReadEnded(name string, r *podRead, pod *corev1.Pod, err error) {
 	m.mu.Lock()
 	now := m.now()
+	r.stopped = now
 	switch {
 	case err == nil:
-		r.result = readState
-		if pod.UID == r.uid {
-			r.pod = pod
-		}
+		r.result, r.pod = readState, pod
 	case !apiAnswer(err):
 		r.err = err
 		m.reads.silentAt, m.reads.silentAnswers, m.reads.silentErr = now, r.answers, err
@@ -191,15 +218,11 @@ func (m *Manager) podReadEnded(name string, r *podRead, pod *corev1.Pod, err err
 	if m.reads.probe == r {
 		m.reads.probe = nil
 	}
-	// An event of the pod after the start of the read can be newer than the
-	// answer. It removed the read from the state (refer to podChanged).
-	if st := m.sandboxes[name]; st != nil && st.read == r && r.result == readState {
-		st.answer = r
-		if r.pod == nil {
-			m.announceLocked(name, r.uid, "")
-		} else {
-			m.announceMovedLocked(r.pod)
-		}
+	if r.result == readState {
+		// An event in the middle of the read can have removed the state.
+		m.stateLocked(name).keepAnswer(r)
+		m.announceMovedLocked(name)
+		m.dropLocked(name)
 	}
 	warn := r.result == readRefused && now.Sub(m.reads.refusedWarned) >= confirmWarnInterval
 	if warn {
@@ -208,8 +231,8 @@ func (m *Manager) podReadEnded(name string, r *podRead, pod *corev1.Pod, err err
 	close(r.done)
 	m.mu.Unlock()
 	if warn {
-		m.cfg.Logger.Warn("the Kubernetes API refuses to show the pod of a sandbox, and the pod watch does not operate. "+
-			"The requests to the sandboxes must wait. Examine the Role and the service account of warren.", "sandbox", name, "error", err.Error())
+		m.cfg.Logger.Warn("the Kubernetes API refuses to show the pod of a sandbox. While the pod watch does not operate, "+
+			"the requests to the sandboxes must wait. Examine the Role and the service account of warren.", "sandbox", name, "error", err.Error())
 	}
 }
 
@@ -226,15 +249,93 @@ func apiAnswer(err error) bool {
 	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusTooManyRequests
 }
 
-// knownPodLocked returns the last state that warren knows of the pod with this
-// UID: the answer of the last read, or the pod of the cache. An answer is newer
-// than the cache, because each event of the pod removes the answer. The caller
-// must hold m.mu.
-func (m *Manager) knownPodLocked(name string, uid types.UID) *corev1.Pod {
-	if st := m.sandboxes[name]; st != nil && st.answer != nil && st.answer.uid == uid {
-		return st.answer.pod
+// olderPod reports whether a is an older state than b. Each change of a pod
+// gives it a higher resource version. The function returns false if a version
+// is not a number.
+func olderPod(a, b *corev1.Pod) bool {
+	versionA, errA := strconv.ParseUint(a.ResourceVersion, 10, 64)
+	versionB, errB := strconv.ParseUint(b.ResourceVersion, 10, 64)
+	return errA == nil && errB == nil && versionA < versionB
+}
+
+// olderThan reports whether an answer is older than the answer a about the same
+// sandbox, which came before. That is possible only for two reads at the same
+// time.
+func (r *podRead) olderThan(a *podRead) bool {
+	switch {
+	case !r.started.Before(a.stopped):
+		// The resource versions do not count here. They go back when a person
+		// restores the database of the cluster.
+		return false
+	case r.uid == a.uid && r.gone() != a.gone():
+		return a.gone()
+	case r.pod != nil && a.pod != nil && olderPod(r.pod, a.pod):
+		return true
+	case r.pod != nil && a.pod != nil && olderPod(a.pod, r.pod):
+		return false
 	}
-	return m.pod(name)
+	return r.started.Before(a.started)
+}
+
+// keepAnswer records an answer, if warren has no newer answer about the
+// sandbox. The caller must hold m.mu.
+func (st *state) keepAnswer(r *podRead) {
+	if r.started.After(st.unconfirmed) {
+		st.unconfirmed = time.Time{}
+	}
+	if st.answer == nil || !r.olderThan(st.answer) {
+		st.answer = r
+	}
+}
+
+// cacheBehind reports whether the pod of the cache can be older than the last
+// answer of the API server. After an outage, the API server sends the missed
+// changes in sequence, thus the first ones are older than the answer. The
+// instance that sends them can also be behind the instance that gave the
+// answer. The new watch does not show that.
+//
+// An answer that shows no pod has no resource version. If the cache then shows
+// a different pod of the sandbox, warren does not know if that pod came before
+// or after the answer. Warren must read that pod one time. The caller must hold
+// m.mu.
+func (st *state) cacheBehind(cached *corev1.Pod) bool {
+	a := st.answer
+	switch {
+	case a == nil:
+		return false
+	case a.pod == nil:
+		return true
+	case a.pod.UID == cached.UID:
+		return olderPod(cached, a.pod)
+	}
+	return !olderPod(a.pod, cached)
+}
+
+// knownPodLocked returns the newest state that warren knows of the pod with
+// this UID: the pod of the cache, or the pod of the last answer of the API
+// server. It returns nil if the pod is gone. A sandbox has one pod at a time,
+// thus a pod is also gone when a newer answer shows a different pod. An event
+// after the start of the read counts as newer than the answer, if its resource
+// version does not show that it is older. The caller must hold m.mu.
+func (m *Manager) knownPodLocked(name string, uid types.UID) *corev1.Pod {
+	cached := m.pod(name)
+	if cached == nil || cached.UID != uid {
+		return nil
+	}
+	st := m.sandboxes[name]
+	if st == nil || st.answer == nil {
+		return cached
+	}
+	switch a := st.answer; {
+	case a.gone() && a.uid == uid:
+		return nil
+	case a.pod == nil || a.cached != cached && !olderPod(cached, a.pod):
+		return cached
+	case a.pod.UID != uid:
+		return nil
+	default:
+		return a.pod
+	}
 }
 
 // lastKnownPod returns the last state that warren knows of a pod, for the time
@@ -243,15 +344,17 @@ func (m *Manager) knownPodLocked(name string, uid types.UID) *corev1.Pod {
 //
 // It returns nil if warren did not examine the key on the pod before. The key
 // check would send the key to an address that nothing confirms, and a wrong
-// reply would delete the pod of the user.
+// reply would delete the pod of the user. It also returns nil if warren knows
+// that a different sandbox got the address.
 func (m *Manager) lastKnownPod(name string, uid types.UID, cause error) *corev1.Pod {
 	m.mu.Lock()
-	pod := usablePod(m.knownPodLocked(name, uid), uid)
-	if pod == nil || !m.stateLocked(name).keyOperates(pod) {
+	st, pod := m.stateLocked(name), usablePod(m.knownPodLocked(name, uid), uid)
+	if pod == nil || !st.keyOperates(pod) || m.addressMovedLocked(pod) {
 		m.mu.Unlock()
 		return nil
 	}
 	now := m.now()
+	st.unconfirmed = now
 	warn := now.Sub(m.reads.silentWarned) >= confirmWarnInterval
 	if warn {
 		m.reads.silentWarned = now
@@ -264,18 +367,76 @@ func (m *Manager) lastKnownPod(name string, uid types.UID, cause error) *corev1.
 	return pod
 }
 
-// announceMovedLocked gives the notice to each lease on the pod whose address
-// is not an address of the pod. A lease can have an old address, because the
-// pod watch and the API server did not operate at its start. A WebSocket on
-// that lease would continue with no end, and a different sandbox can have the
-// old address. The caller must hold m.mu.
-func (m *Manager) announceMovedLocked(pod *corev1.Pod) {
-	st := m.sandboxes[pod.Name]
-	if st == nil || pod.Status.PodIP == "" {
+// addressMovedLocked reports whether a different sandbox has the address of
+// this pod in an answer that is newer than the state of this pod. The pod does
+// not have the address then. The status of a pod that stops keeps its address
+// while a new pod gets it, thus such a pod does not count. The caller must hold
+// m.mu.
+func (m *Manager) addressMovedLocked(pod *corev1.Pod) bool {
+	for _, st := range m.sandboxes {
+		if st.answer == nil || st.answer.pod == nil {
+			continue
+		}
+		if p := st.answer.pod; olderPod(pod, p) && p.DeletionTimestamp == nil && !podTerminal(p) &&
+			slices.Contains(podAddresses(p), pod.Status.PodIP) {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmLeases reads the pod of each sandbox that has a lease on an address
+// with no confirmation, until the API server answers. A WebSocket on that lease
+// can stay open for hours. The next request to the sandbox would read the pod,
+// but it does not always come. A fresh cache does not replace the read: the new
+// watch can be behind. confirmLeases ends with the context.
+func (m *Manager) confirmLeases(ctx context.Context) {
+	ticker := time.NewTicker(m.podWatch.check)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		var pods []*corev1.Pod
+		m.mu.Lock()
+		for name, st := range m.sandboxes {
+			if pod := m.pod(name); pod != nil && len(st.leases) > 0 && !st.unconfirmed.IsZero() {
+				pods = append(pods, pod)
+			}
+		}
+		m.mu.Unlock()
+		for _, pod := range pods {
+			m.mu.Lock()
+			r := m.readPodLocked(ctx, m.stateLocked(pod.Name), pod)
+			m.mu.Unlock()
+			// The answer gives the notice to the leases: refer to podReadEnded.
+			// With no answer, the other reads would have none too.
+			if <-r.done; r.result != readState {
+				break
+			}
+		}
+	}
+}
+
+// announceMovedLocked gives the notice to the leases on the pod of the cache, if
+// the pod is gone or if it does not have the address of the lease. A lease can
+// have an old address, because the pod watch and the API server did not operate
+// at its start. A WebSocket on that lease would continue with no end, and a
+// different sandbox can have the old address.
+//
+// The newest state of the pod counts, and not the last event. That event can be
+// older than the last answer of the API server, and a lease with the correct
+// address would get the notice. The caller must hold m.mu.
+func (m *Manager) announceMovedLocked(name string) {
+	cached, st := m.pod(name), m.sandboxes[name]
+	if cached == nil || st == nil {
 		return
 	}
+	pod := m.knownPodLocked(name, cached.UID)
 	for l := range st.leases {
-		if l.uid == pod.UID && !slices.Contains(podAddresses(pod), l.target.URL.Hostname()) {
+		if l.uid == cached.UID && (pod == nil || pod.Status.PodIP != "" && !slices.Contains(podAddresses(pod), l.target.URL.Hostname())) {
 			l.announceLocked("")
 		}
 	}

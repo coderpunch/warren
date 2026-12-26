@@ -289,8 +289,9 @@ func TestNetworkConfiguration(t *testing.T) {
 
 	// Configurations that warren must refuse.
 	base := func() Config {
+		client := fake.NewSimpleClientset()
 		return Config{
-			Client: fake.NewSimpleClientset(), Namespace: testNamespace, Image: "example.test/terminal:1",
+			Client: client, ConfirmClient: client, Namespace: testNamespace, Image: "example.test/terminal:1",
 			Policies: policy.NewStore(testPolicies(t)), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 			Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
 		}
@@ -304,6 +305,9 @@ func TestNetworkConfiguration(t *testing.T) {
 		"bad ingress network":                  func(c *Config) { c.Network.IngressCIDRs = []string{"10.1.2.3"} },
 		"bad DNS network":                      func(c *Config) { c.Network.DNSCIDRs = []string{"dns.example"} },
 		"blocked network with host bits":       func(c *Config) { c.Network.BlockedCIDRs = []string{"203.0.113.7/24"} },
+		// With the client of the other requests, a read of a pod could wait for
+		// its place in the limit of the request rate.
+		"no client that confirms a pod": func(c *Config) { c.ConfirmClient = nil },
 	}
 	for name, change := range bad {
 		cfg := base()
@@ -342,7 +346,7 @@ func TestNoSandboxBeforeTheNamespacePolicy(t *testing.T) {
 	client.PrependReactor("get", "networkpolicies", refuse)
 	client.PrependReactor("create", "networkpolicies", refuse)
 	m, err := New(Config{
-		Client: client, Namespace: testNamespace, Image: "example.test/terminal:1",
+		Client: client, ConfirmClient: client, Namespace: testNamespace, Image: "example.test/terminal:1",
 		Policies: policy.NewStore(testPolicies(t)), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
 	})

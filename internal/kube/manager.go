@@ -46,7 +46,6 @@ type Config struct {
 	// ConfirmClient reads the pod of a request while the pod watch does not
 	// operate. It must have no limit of the request rate: a read that waits
 	// for its place in a limit looks like an API server that does not answer.
-	// The value nil means Client.
 	ConfirmClient kubernetes.Interface
 	// Namespace is the namespace for all sandboxes.
 	Namespace string
@@ -183,11 +182,14 @@ type state struct {
 	// restarts is the restart count of the container at the key check. A
 	// container that started again can have a different key.
 	restarts int32
-	// read is the last read of the pod from the API server while the pod
-	// cache was not fresh, and answer is the last such read that showed the
-	// state of the pod. An event of the pod removes the two (refer to
-	// currentPod).
+	// read is the last read of the pod from the API server (refer to
+	// currentPod). answer is the newest read that showed the state of the pod.
+	// The cache can be older than answer: refer to knownPodLocked.
 	read, answer *podRead
+	// unconfirmed is the time of the last request that got the last known
+	// address, because the API server did not answer. It is zero after an
+	// answer to a later read (refer to confirmLeases).
+	unconfirmed time.Time
 
 	// creating is true from the start request until the informer shows
 	// the pod.
@@ -436,8 +438,8 @@ var failureReasons = map[string]bool{"failed": true, "start_error": true, "not_r
 
 // New makes a Manager. Call Run to start it.
 func New(cfg Config) (*Manager, error) {
-	if cfg.Client == nil || cfg.Namespace == "" || cfg.Image == "" || cfg.Policies == nil {
-		return nil, errors.New("kube: client, namespace, image, and policies are necessary")
+	if cfg.Client == nil || cfg.ConfirmClient == nil || cfg.Namespace == "" || cfg.Image == "" || cfg.Policies == nil {
+		return nil, errors.New("kube: client, confirm client, namespace, image, and policies are necessary")
 	}
 	if err := cfg.Network.validate(cfg.Namespace); err != nil {
 		return nil, err
@@ -480,9 +482,6 @@ func New(cfg Config) (*Manager, error) {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
-	}
-	if cfg.ConfirmClient == nil {
-		cfg.ConfirmClient = cfg.Client
 	}
 	m := &Manager{
 		cfg:           cfg,
@@ -585,6 +584,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	// the reaper and the workers read the field, and they start after this.
 	m.started = m.now()
 	go m.reportPodWatch(ctx)
+	go m.confirmLeases(ctx)
 	m.startResetWorkers(ctx)
 	// One run of the reaper before the first test: it makes the network
 	// policy of the namespace, and it examines the network policies of the
@@ -789,15 +789,13 @@ func (m *Manager) podChanged(obj any, deleted bool) {
 	}
 	m.mu.Lock()
 	if st := m.sandboxes[pod.Name]; st != nil {
-		// The cache has a newer state now than the reads from before.
-		st.read, st.answer = nil, nil
 		// The pod stops: a warren process decided it, or a person or
 		// Kubernetes deletes it. Give the notice to the leases of this
 		// process. A lease that has the notice already gets no second one.
 		if _, decided := pod.Annotations[AnnotationStopReason]; decided || deleted || pod.DeletionTimestamp != nil {
 			m.announceLocked(pod.Name, pod.UID, pod.Annotations[AnnotationStopReason])
 		}
-		m.announceMovedLocked(pod)
+		m.announceMovedLocked(pod.Name)
 		if deleted {
 			if st.deleting == pod.UID {
 				st.deleting = ""
@@ -878,11 +876,14 @@ func (m *Manager) stateLocked(name string) *state {
 }
 
 // dropLocked removes the state of a sandbox that has no pod, no lease, and
-// no operation in progress. The caller must hold m.mu.
+// no operation in progress. An answer that the pod is gone keeps the state for
+// goneTime: the cache can show an older pod of the sandbox in that time (refer
+// to cacheBehind). The caller must hold m.mu.
 func (m *Manager) dropLocked(name string) {
 	st := m.sandboxes[name]
 	if st != nil && len(st.leases) == 0 && !st.starting && !st.creating && st.deleting == "" &&
-		!st.resetting && !st.volumeBusy && m.pod(name) == nil {
+		!st.resetting && !st.volumeBusy && m.pod(name) == nil &&
+		(st.answer == nil || !st.answer.gone() || m.now().Sub(st.answer.started) > goneTime) {
 		delete(m.sandboxes, name)
 	}
 }
@@ -1060,8 +1061,9 @@ func (m *Manager) tryAcquire(ctx context.Context, name string, req backend.Reque
 	// The cache can be older than the cluster, and the address of the pod can
 	// belong to a different sandbox now. From here, pod is the newest state
 	// that warren can get. Nothing goes to the address before this line. A pod
-	// that the API server does not confirm gives no lease, and warren deletes
-	// nothing because of that: the pod watch gives the correct state later.
+	// that the API server does not confirm gives no lease, unless the API
+	// server does not answer (refer to currentPod). Warren deletes nothing
+	// because of that: the pod watch gives the correct state later.
 	if pod = m.currentPod(ctx, name, pod.UID); pod == nil {
 		m.cfg.Logger.Debug("sandbox not usable at this time", "sandbox", name, "error", errPodChanged.Error())
 		return nil, nil
@@ -1216,9 +1218,10 @@ type lease struct {
 	// uid is the UID of the pod of the lease. A stop of a different pod
 	// with the same name gives no notice to the lease.
 	uid types.UID
-	// done closes when warren decides to stop the pod, or when the pod
-	// stops. cause is the text for the client, and announced is true after
-	// done closed. The caller must hold m.mu for cause and announced.
+	// done closes when warren decides to stop the pod, when the pod stops,
+	// or when the pod has a new address. cause is the text for the client,
+	// and announced is true after done closed. The caller must hold m.mu for
+	// cause and announced.
 	done      chan struct{}
 	cause     string
 	announced bool

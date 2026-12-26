@@ -366,7 +366,7 @@ func TestNamespaceWithPodsOfADifferentOwner(t *testing.T) {
 	client := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "database-0", Namespace: testNamespace}})
 	cfg := func() Config {
 		return Config{
-			Client: client, Namespace: testNamespace, Image: "example.test/terminal:1",
+			Client: client, ConfirmClient: client, Namespace: testNamespace, Image: "example.test/terminal:1",
 			Policies: policy.NewStore(testPolicies(t)), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 			Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
 		}

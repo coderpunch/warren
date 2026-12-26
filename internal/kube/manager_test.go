@@ -105,10 +105,11 @@ func newTestEnv(t *testing.T, mod func(*Config)) *testEnv {
 	e.strictPodPatches()
 
 	cfg := Config{
-		Client:    e.client,
-		Namespace: testNamespace,
-		Image:     "example.test/terminal:1",
-		Policies:  policy.NewStore(testPolicies(t)),
+		Client:        e.client,
+		ConfirmClient: e.client,
+		Namespace:     testNamespace,
+		Image:         "example.test/terminal:1",
+		Policies:      policy.NewStore(testPolicies(t)),
 		Network: NetworkConfig{
 			WarrenNamespace: "warren-system",
 			WarrenPodLabels: map[string]string{"app.kubernetes.io/name": "warren"},

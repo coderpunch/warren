@@ -109,8 +109,9 @@ func TestReadinessWithACacheThatIsNotComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := fake.NewSimpleClientset()
 	m, err := New(Config{
-		Client: fake.NewSimpleClientset(), Namespace: testNamespace, Image: "example.test/terminal:1",
+		Client: client, ConfirmClient: client, Namespace: testNamespace, Image: "example.test/terminal:1",
 		Policies: policy.NewStore(set), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Network: NetworkConfig{WarrenNamespace: "warren-system", WarrenPodLabels: map[string]string{"app": "warren"}},
 	})

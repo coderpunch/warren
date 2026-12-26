@@ -23,6 +23,7 @@ import (
 
 	"github.com/coderpunch/warren/internal/api"
 	"github.com/coderpunch/warren/internal/auth"
+	"github.com/coderpunch/warren/internal/metrics"
 	"github.com/coderpunch/warren/internal/policy"
 	"github.com/coderpunch/warren/internal/server"
 	"github.com/coderpunch/warren/internal/template"
@@ -241,8 +242,6 @@ func TestPodName(t *testing.T) {
 	}
 }
 
-// The flag --max-lifetime has the time form of Go and a minimum of 1m. The
-// flag replaces the variable.
 // The reads that confirm a pod must not wait for a limit of the request rate:
 // each one has a time limit of 2 seconds. With the limit of the other client,
 // 400 requests need 6 seconds.
@@ -282,6 +281,34 @@ func TestConfirmClientHasNoRateLimit(t *testing.T) {
 	}
 }
 
+// The backend gets all its clients: kube.New returns an error if one is absent.
+// The start of warren does not need an answer of the Kubernetes API here.
+func TestKubeBackendHasAllClients(t *testing.T) {
+	srv := httptest.NewServer(nil)
+	srv.Close()
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	kubeconfig := "apiVersion: v1\nkind: Config\ncurrent-context: c\n" +
+		"clusters: [{name: c, cluster: {server: \"" + srv.URL + "\"}}]\n" +
+		"contexts: [{name: c, context: {cluster: c}}]\n"
+	if err := os.WriteFile(path, []byte(kubeconfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := parseFlags(append(append([]string{}, base...), "--kubeconfig", path, "--warren-namespace", "warren-system"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := policy.Parse([]byte("policies:\n  - {id: a, name: A, scope: user}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &template.Source{File: policy.NewStore(set)}
+	if m, err := kubeBackend(c, source, slog.New(slog.DiscardHandler), metrics.New("test")); err != nil || m == nil {
+		t.Errorf("kubeBackend: %v", err)
+	}
+}
+
+// The flag --max-lifetime has the time form of Go and a minimum of 1m. The
+// flag replaces the variable.
 func TestMaxLifetimeFlag(t *testing.T) {
 	c, err := parseFlags(base)
 	if err != nil || c.maxLifetime != 0 {
